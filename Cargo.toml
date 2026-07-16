@@ -1,0 +1,40 @@
+[package]
+name = "clairity"
+version = "0.1.0"
+edition = "2021"
+description = "A REST service for semantic document analysis using LLM backends"
+
+[dependencies]
+# Web framework
+axum = "0.7"
+tokio = { version = "1.0", features = ["full"] }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+
+# HTTP client (with native-tls to avoid OpenSSL)
+reqwest = { version = "0.12", features = ["json", "native-tls-vendored"] }
+
+# HTML preprocessing (simple regex-based)
+regex = "1.10"
+
+# Error handling
+thiserror = "1.0"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Environment variables
+dotenvy = "0.15"
+
+# Async trait support
+async-trait = "0.1"
+
+[dev-dependencies]
+# Testing
+http = "1.0"
+tower = { version = "0.4", features = ["util"] }
+tower-http = { version = "0.5", features = ["add-extension"] }

@@ -1,0 +1,136 @@
+//! Prompt engineering for the Clairity service.
+//!
+//! This module handles building prompts for LLM analysis.
+
+use crate::models::{AnalysisConfig, Document, FieldType};
+
+mod templates;
+
+use templates::SCHEMA;
+
+/// Prompt builder for LLM analysis.
+#[derive(Debug, Clone)]
+pub struct PromptBuilder;
+
+impl Default for PromptBuilder {
+    fn default() -> Self {
+        Self
+    }
+}
+
+impl PromptBuilder {
+    /// Create a new prompt builder.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Build a prompt for document analysis.
+    /// 
+    /// # Arguments
+    /// * `document` - The document to analyze.
+    /// * `config` - Analysis configuration.
+    /// 
+    /// # Returns
+    /// The full prompt string to send to the LLM.
+    pub fn build_prompt(&self, document: &Document, config: &AnalysisConfig) -> String {
+        // Check if filtering is enabled
+        if let Some(filter) = &config.filter {
+            if filter.enabled {
+                // Build two-step prompt with filtering
+                return self.build_filtered_prompt(document, config, filter);
+            }
+        }
+
+        // Build standard prompt
+        self.build_standard_prompt(document, config)
+    }
+
+    /// Build a standard prompt (no filtering).
+    fn build_standard_prompt(&self, document: &Document, config: &AnalysisConfig) -> String {
+        let cleaned_text = document.text.clone();
+        // TODO: Use preprocessor to clean the document
+
+        format!(
+            "{}\n{}\n{}",
+            self.build_schema_section(config),
+            self.build_instructions_section(),
+            cleaned_text
+        )
+    }
+
+    /// Build a two-step prompt with filtering.
+    fn build_filtered_prompt(
+        &self,
+        document: &Document,
+        config: &AnalysisConfig,
+        filter: &crate::models::FilterConfig,
+    ) -> String {
+        // For filtering, we only use the first 1-2 paragraphs (~500 tokens)
+        let preview = self.get_document_preview(&document.text, 500);
+
+        format!(
+            "{}\n{}\n{}\n{}",
+            self.build_filter_step(&filter.types, &filter.topics),
+            self.build_schema_section(config),
+            self.build_instructions_section(),
+            preview
+        )
+    }
+
+    /// Get a preview of the document (first N tokens).
+    fn get_document_preview(&self, text: &str, max_chars: usize) -> String {
+        // Simple implementation: take first max_chars characters
+        // TODO: Improve with proper token counting
+        text.chars().take(max_chars).collect()
+    }
+
+    /// Build the filter step instructions.
+    fn build_filter_step(&self, allowed_types: &[String], allowed_topics: &[String]) -> String {
+        let type_check = self.build_type_check(allowed_types);
+        let topic_check = self.build_topic_check(allowed_topics);
+        format!(
+            "Analyze the following document in two steps:\n\n---\n[STEP 1: FILTER]\n{}\n{}\n",
+            type_check, topic_check
+        )
+    }
+
+    /// Build type check instructions.
+    fn build_type_check(&self, allowed_types: &[String]) -> String {
+        format!(
+            "Determine the document type. If type is NOT in {:?}, return ONLY this TOML:\n\n```toml\n[error]\nmessage = \"Document not in list of permitted type or topic\"\ntype = \"detected_type | null\"\ntopic = \"detected_topic | null\"\n```\n",
+            allowed_types
+        )
+    }
+
+    /// Build topic check instructions.
+    fn build_topic_check(&self, allowed_topics: &[String]) -> String {
+        format!(
+            "Determine the primary topic. If topic is NOT in {:?}, return the same error TOML as above.\nOtherwise, proceed to STEP 2.\n",
+            allowed_topics
+        )
+    }
+
+    /// Build the schema section of the prompt.
+    fn build_schema_section(&self, config: &AnalysisConfig) -> String {
+        // If specific fields are requested, filter the schema
+        if let Some(ref _fields) = config.fields {
+            // TODO: Implement field filtering
+            // let filtered_schema = self.filter_schema_by_fields(fields);
+            format!("Analyze the following document according to this schema:\n\n---\n[SCHEMA]\n{}", SCHEMA)
+        } else {
+            format!("Analyze the following document according to this schema:\n\n---\n[SCHEMA]\n{}", SCHEMA)
+        }
+    }
+
+    /// Filter the schema to only include requested fields.
+    #[allow(unused)]
+    fn filter_schema_by_fields(&self, fields: &[FieldType]) -> String {
+        // TODO: Implement field filtering
+        SCHEMA.to_string()
+    }
+
+    /// Build the instructions section of the prompt.
+    fn build_instructions_section(&self) -> String {
+        templates::INSTRUCTIONS.to_string()
+    }
+}
