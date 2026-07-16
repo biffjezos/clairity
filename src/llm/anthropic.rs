@@ -8,6 +8,15 @@ use crate::models::{AnalysisConfig, Document};
 
 use super::{BackendType, LlmBackend, LlmError};
 
+/// A message for the Anthropic API request.
+#[derive(Debug, Serialize)]
+struct RequestMessage {
+    /// The role of the message ("user" or "assistant").
+    role: String,
+    /// The content of the message.
+    content: String,
+}
+
 /// Anthropic API request body.
 #[derive(Debug, Serialize)]
 struct AnthropicRequest {
@@ -16,16 +25,16 @@ struct AnthropicRequest {
     /// Maximum tokens to generate.
     max_tokens: u32,
     /// The messages in the conversation.
-    messages: Vec<AnthropicMessage>,
+    messages: Vec<RequestMessage>,
 }
 
-/// A message in the Anthropic API.
+/// A content block in the Anthropic API response.
 #[derive(Debug, Serialize, Deserialize)]
-struct AnthropicMessage {
-    /// The role of the message ("user" or "assistant").
-    role: String,
-    /// The content of the message.
-    content: String,
+struct ContentBlock {
+    /// The type of content block (e.g., "text").
+    r#type: String,
+    /// The text content.
+    text: String,
 }
 
 /// Anthropic API response.
@@ -33,8 +42,8 @@ struct AnthropicMessage {
 struct AnthropicResponse {
     /// The type of response (should be "message").
     r#type: String,
-    /// The message content.
-    message: AnthropicMessage,
+    /// The content blocks in the response.
+    content: Vec<ContentBlock>,
 }
 
 /// Anthropic backend for LLM analysis.
@@ -70,7 +79,7 @@ impl LlmBackend for AnthropicBackend {
         let request = AnthropicRequest {
             model: self.model.clone(),
             max_tokens: 4096, // Default to a high value for full analysis
-            messages: vec![AnthropicMessage {
+            messages: vec![RequestMessage {
                 role: "user".to_string(),
                 content: prompt.to_string(),
             }],
@@ -111,7 +120,15 @@ impl LlmBackend for AnthropicBackend {
             return Err(LlmError::backend("Unexpected response type"));
         }
 
-        Ok(response_body.message.content)
+        let text_content = response_body
+            .content
+            .iter()
+            .find(|block| block.r#type == "text")
+            .ok_or_else(|| LlmError::backend("No text content in response"))?
+            .text
+            .clone();
+
+        Ok(text_content)
     }
 
     fn backend_type(&self) -> BackendType {
