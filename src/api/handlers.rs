@@ -167,7 +167,7 @@ fn clean_json_response(response: &str) -> String {
     cleaned.trim().to_string()
 }
 
-/// Fetch content from a URL.
+/// Fetch and extract content from a URL using readability.
 async fn fetch_url_content(url: &str) -> Result<String, String> {
     let client = reqwest::Client::new();
     let response = client
@@ -181,8 +181,65 @@ async fn fetch_url_content(url: &str) -> Result<String, String> {
         return Err(format!("HTTP {}: {}", response.status(), url));
     }
 
-    response
+    let html = response
         .text()
         .await
-        .map_err(|e| format!("Failed to read response body: {}", e))
+        .map_err(|e| format!("Failed to read response body: {}", e))?;
+
+    // Try to extract article content using readability
+    extract_article_content(&html, url)
+}
+
+/// Extract article content from HTML using readability algorithm.
+fn extract_article_content(html: &str, url: &str) -> Result<String, String> {
+    use std::io::Cursor;
+
+    // Parse URL for readability extractor
+    let parsed_url = url::Url::parse(url).map_err(|e| format!("Invalid URL: {}", e))?;
+
+    // Create a cursor from the HTML string for readability extractor
+    let mut cursor = Cursor::new(html);
+
+    match readability::extractor::extract(&mut cursor, &parsed_url) {
+        Ok(product) => {
+            // Return the extracted article content
+            Ok(product.content)
+        }
+        Err(e) => {
+            eprintln!("Readability extraction failed: {}, falling back to scraper", e);
+            // Fall back to scraper-based extraction
+            extract_with_scraper(html).or_else(|_| {
+                // If both fail, just strip HTML tags
+                eprintln!("Scraper extraction failed, using raw HTML with tag stripping");
+                Ok(html.to_string())
+            })
+        }
+    }
+}
+
+/// Extract article content using scraper library (fallback method).
+fn extract_with_scraper(html: &str) -> Result<String, String> {
+    use scraper::Html;
+
+    let document = Html::parse_document(html);
+
+    // Try to find article tag first
+    let selector = scraper::Selector::parse("article").map_err(|_| "Failed to parse selector")?;
+    if let Some(article) = document.select(&selector).next() {
+        return Ok(article.inner_html());
+    }
+
+    // Fall back to main tag
+    let selector = scraper::Selector::parse("main").map_err(|_| "Failed to parse selector")?;
+    if let Some(main) = document.select(&selector).next() {
+        return Ok(main.inner_html());
+    }
+
+    // Fall back to article class or id
+    let selector = scraper::Selector::parse("[class*='article']").map_err(|_| "Failed to parse selector")?;
+    if let Some(elem) = document.select(&selector).next() {
+        return Ok(elem.inner_html());
+    }
+
+    Err("Could not extract article content with scraper".to_string())
 }

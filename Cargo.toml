@@ -17,8 +17,11 @@ toml = "0.8"
 # HTTP client - latest version with rustls
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 
-# HTML preprocessing - latest version
+# HTML preprocessing and content extraction
 regex = "1"
+readability = "0.2"
+scraper = "0.19"
+url = "2"
 
 # Error handling - latest version
 thiserror = "2"
