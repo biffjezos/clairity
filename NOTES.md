@@ -24,7 +24,7 @@
   - If `format` is `"html"` or detected as HTML → strip tags (keep text).
   - If `format` is `"txt"` or `"markdown"` → leave as-is.
   - If `format` is missing → auto-detect (e.g., check for `<html>` tags).
-- **Implementation**: Uses `html2text` crate for HTML → plain text conversion.
+- **Implementation**: Uses simple regex-based HTML tag removal (no external dependencies).
 
 ### 5. LLM Backend Abstraction
 - **Trait-Based**: The `LlmBackend` trait allows for multiple backends (OpenAI, Anthropic, etc.).
@@ -69,66 +69,42 @@
 
 ---
 
-## Schema Evolution
-
-### v1 (Initial)
-- Basic fields: `title`, `summary`, `type`, `entities`, `stance`, `confidence`.
-
-### v2 (Q&A Focus)
-- Added: `questions`, `answers`, `unanswered`, `problems`, `solves`, `raises`.
-- Focus: Document quality and problem-solving context.
-
-### v3 (Meta Fields)
-- Added: `methods`, `results`, `limitations`, `[meta]` section.
-- Purpose: Transparency and debugging.
-
-### v4 (Claims Field)
-- Added: `claims` (assertions/arguments).
-- Purpose: Distinguish subjective claims from objective facts/solutions.
-
----
-
-## Testing
-
-### Test Documents
-1. **Opinion Piece**: [CNN Article on Affordability](https://edition.cnn.com/2026/07/16/business/people-economy-inflation-childcare-housing-jobs)
-   - Type: Opinion
-   - Topic: Economics
-   - Result: Full analysis (permitted).
-
-2. **Sports News**: [Argentina vs. England World Cup](https://www.theverge.com/policy/966438/eu-google-android-ai-interoperability-search-data-dma)
-   - Type: News
-   - Topic: Sports
-   - Result: Rejected (not in allowed topics).
-
-3. **Economic Analysis**: [Conscious Capitalism](https://www.shortform.com/blog/the-solution-to-capitalism/)
-   - Type: Opinion
-   - Topic: Economics
-   - Result: Full analysis (permitted).
-
----
-
-## Future Work
+## Pending Work (Next Steps)
 
 ### High Priority
-- [ ] Implement rate limiting and quota management.
-- [ ] Add authentication (client-token, access-token).
-- [ ] Support for local LLM backends (e.g., Ollama).
+- [ ] Add authentication middleware (client-token, access-token)
+- [ ] Implement rate limiting and quota management
+- [ ] Add local LLM backends (e.g., Ollama)
 
 ### Medium Priority
-- [ ] Add streaming responses for large documents.
-- [ ] Implement caching for repeated requests.
-- [ ] Add health checks and monitoring.
+- [ ] Implement streaming responses for large documents
+- [ ] Add caching for repeated requests
+- [ ] Add health checks and monitoring (basic health endpoint added)
 
 ### Low Priority
-- [ ] Support for additional output formats (e.g., XML, CSV).
-- [ ] Add a playground UI for testing prompts.
-- [ ] Implement batch processing for multiple documents.
+- [ ] Support for additional output formats (e.g., XML, CSV)
+- [ ] Add a playground UI for testing prompts
+- [ ] Implement batch processing for multiple documents
+- [ ] Improve HTML preprocessing (currently uses simple regex)
+
+---
+
+## Deployment Checklist
+
+- [x] Dockerfile for containerized deployment
+- [x] .dockerignore for optimal Docker builds
+- [x] Health check endpoint (`/health`)
+- [x] Railway deployment instructions in README
+- [x] Environment variable configuration
+- [ ] Railway deployment testing
+- [ ] First successful request verification
 
 ---
 
 ## Known Limitations
+
 1. **`claims` vs. `answers` Overlap**: The LLM may struggle to distinguish between assertions and solutions in some cases.
 2. **Token Usage**: Full analysis is token-intensive; filtering helps but isn't a silver bullet.
 3. **Prompt Ambiguity**: Without examples, the LLM may interpret fields inconsistently.
 4. **Error Handling**: Malformed LLM responses are aborted; no retry logic yet.
+5. **HTML Preprocessing**: Currently uses simple regex-based stripping which may not handle all edge cases.

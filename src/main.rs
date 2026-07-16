@@ -10,8 +10,8 @@ mod models;
 mod preprocessing;
 mod prompt;
 
-use api::handlers::analyze_handler;
-use axum::{Router, routing::post};
+use api::create_router;
+use axum::Router;
 use std::net::SocketAddr;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -30,12 +30,10 @@ async fn main() {
     // Load configuration
     let config = config::AppConfig::load().expect("Failed to load configuration");
     let port = config.port;
-    tracing::info!("Configuration loaded");
+    tracing::info!("Configuration loaded, starting on port {}", port);
 
     // Build the router
-    let app = Router::new()
-        .route("/analyze", post(analyze_handler))
-        .with_state(std::sync::Arc::new(config));
+    let app = create_router(config);
 
     // Start the server
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

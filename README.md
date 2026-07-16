@@ -9,6 +9,7 @@ A REST service for semantic document analysis using LLM backends. Clairity recei
 - **Structured Analysis**: Extracts questions, answers, claims, entities, problems, and more
 - **Flexible Output**: Supports both JSON and TOML response formats
 - **Type/Topic Filtering**: Optional two-step filtering to reject off-topic documents early
+- **Health Check**: `/health` endpoint for monitoring
 
 ## Schema
 
@@ -60,7 +61,7 @@ The service analyzes documents and extracts the following fields:
 - Rust 1.70+
 - Cargo
 
-### Installation
+### Local Development
 
 1. Clone the repository:
    ```bash
@@ -68,42 +69,74 @@ The service analyzes documents and extracts the following fields:
    cd clairity
    ```
 
-2. Build the project:
+2. Create a `.env` file:
    ```bash
-   cargo build --release
+   cp .env.example .env
+   # Edit .env with your API keys
    ```
 
-### Configuration
-
-Create a `.env` file with your LLM provider API keys:
-
-```env
-# LLM Backend Configuration
-LLM_BACKEND=openai  # or "anthropic"
-LLM_API_KEY=your-api-key-here
-LLM_MODEL=gpt-4  # or "claude-3-sonnet-20240229"
-LLM_TIMEOUT=30  # timeout in seconds
-
-# Server Configuration
-PORT=3000
-RUST_LOG=info
-```
-
-### Running the Service
-
-```bash
-cargo run
-```
+3. Build and run:
+   ```bash
+   cargo run
+   ```
 
 The service will start on `http://localhost:3000`.
 
+## Deployment
+
+### Railway.app
+
+1. **Connect your GitHub repository** to Railway
+2. **Set environment variables** in Railway:
+   - `LLM_BACKEND`: `openai` or `anthropic`
+   - `LLM_API_KEY`: Your LLM provider API key
+   - `LLM_MODEL`: Model to use (e.g., `gpt-4`, `claude-3-sonnet-20240229`)
+   - `LLM_TIMEOUT`: Request timeout in seconds (default: 30)
+   - `PORT`: Port to listen on (default: 3000)
+   - `RUST_LOG`: Log level (default: `info`)
+
+3. **Deploy**: Railway will automatically:
+   - Detect the Dockerfile
+   - Build the Docker image
+   - Deploy the service
+
+4. **Test**: Once deployed, test with:
+   ```bash
+   curl -X POST https://your-app.railway.app/analyze \
+     -H "Content-Type: application/json" \
+     -d '{"document": {"text": "Test document"}, "analysis": {}, "processing": {}}'
+   ```
+
+### Docker (Manual)
+
+1. Build the Docker image:
+   ```bash
+   docker build -t clairity .
+   ```
+
+2. Run the container:
+   ```bash
+   docker run -p 3000:3000 \
+     -e LLM_BACKEND=openai \
+     -e LLM_API_KEY=your-key \
+     -e LLM_MODEL=gpt-4 \
+     clairity
+   ```
+
 ## API Usage
 
-### Endpoint
+### Endpoints
+
+| Method | Endpoint  | Description                    |
+|--------|-----------|--------------------------------|
+| POST   | `/analyze` | Analyze a document             |
+| GET    | `/health`  | Health check (returns `{"status": "ok"}`) |
+
+### Analyze Request
 
 **POST** `/analyze`
 
-### Request Body
+#### Request Body
 
 ```json
 {
@@ -135,7 +168,7 @@ The service will start on `http://localhost:3000`.
 }
 ```
 
-### Response (Success)
+#### Response (Success)
 
 ```json
 {
@@ -178,7 +211,7 @@ The service will start on `http://localhost:3000`.
 }
 ```
 
-### Response (Error)
+#### Response (Error)
 
 ```json
 {
@@ -192,32 +225,65 @@ The service will start on `http://localhost:3000`.
 
 ```
 clairity/
-├── Cargo.toml           # Project configuration
-├── README.md            # This file
-├── IMPLEMENTATION_PLAN.md # Development plan
-├── NOTES.md             # Design decisions and notes
+├── Cargo.toml                 # Project configuration
+├── Cargo.lock                 # Dependency lock file
+├── Dockerfile                 # Docker configuration
+├── .dockerignore              # Docker ignore patterns
+├── README.md                  # This file
+├── .env.example               # Environment variables template
+├── IMPLEMENTATION_PLAN.md     # Development plan
+├── NOTES.md                   # Design decisions and notes
 └── src/
-    ├── main.rs           # Entry point
-    ├── lib.rs            # Library exports
-    ├── config.rs         # Configuration management
+    ├── main.rs                # Entry point
+    ├── lib.rs                 # Library exports
+    ├── config.rs              # Configuration management
     ├── api/
-    │   ├── mod.rs        # Axum router
-    │   ├── handlers.rs   # HTTP handlers
-    │   └── middleware.rs  # Middleware (future)
+    │   ├── mod.rs             # Router configuration
+    │   ├── handlers.rs        # HTTP request handlers
+    │   └── middleware.rs      # Middleware (future)
     ├── models/
-    │   ├── mod.rs        # Model exports
-    │   ├── request.rs    # Request models
-    │   └── analysis.rs   # Response models
+    │   ├── mod.rs             # Model exports
+    │   ├── request.rs         # Request models
+    │   └── analysis.rs        # Response models
     ├── llm/
-    │   ├── mod.rs        # LLM backend trait
-    │   ├── error.rs      # LLM error types
-    │   ├── openai.rs     # OpenAI backend
-    │   └── anthropic.rs  # Anthropic backend
+    │   ├── mod.rs             # LLM backend trait
+    │   ├── error.rs           # LLM error types
+    │   ├── openai.rs          # OpenAI backend
+    │   └── anthropic.rs       # Anthropic backend
     ├── preprocessing/
-    │   └── mod.rs        # Document preprocessing
+    │   └── mod.rs             # Document preprocessing
     └── prompt/
-        ├── mod.rs        # Prompt builder
-        └── templates.rs   # Prompt templates
+        ├── mod.rs             # Prompt builder
+        └── templates.rs       # Prompt templates
+└── tests/
+    └── integration_test.rs    # Integration tests
+```
+
+## Configuration
+
+### Environment Variables
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `LLM_BACKEND` | No | `openai` | LLM backend to use (`openai` or `anthropic`) |
+| `LLM_API_KEY` | Yes | - | API key for the selected LLM backend |
+| `LLM_MODEL` | No | `gpt-4` (OpenAI) / `claude-3-sonnet-20240229` (Anthropic) | Model to use |
+| `LLM_TIMEOUT` | No | `30` | Request timeout in seconds |
+| `PORT` | No | `3000` | Port to listen on |
+| `RUST_LOG` | No | `info` | Log level (`debug`, `info`, `warn`, `error`) |
+
+### Example `.env` File
+
+```env
+# LLM Backend Configuration
+LLM_BACKEND=openai
+LLM_API_KEY=sk-...
+LLM_MODEL=gpt-4
+LLM_TIMEOUT=30
+
+# Server Configuration
+PORT=3000
+RUST_LOG=info
 ```
 
 ## Testing
@@ -227,6 +293,12 @@ Run the tests with:
 ```bash
 cargo test
 ```
+
+All integration tests should pass:
+- Preprocessing tests
+- Prompt building tests
+- Model serialization tests
+- Configuration tests
 
 ## License
 

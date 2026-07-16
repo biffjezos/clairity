@@ -16,6 +16,11 @@ use crate::{
     prompt::PromptBuilder,
 };
 
+/// Health check handler.
+pub async fn health_handler() -> impl IntoResponse {
+    (StatusCode::OK, Json(serde_json::json!({"status": "ok"})))
+}
+
 /// Handler for the `/analyze` endpoint.
 pub async fn analyze_handler(
     State(config): State<Arc<AppConfig>>,
