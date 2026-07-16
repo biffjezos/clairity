@@ -2,6 +2,8 @@
 //!
 //! This module handles cleaning and preparing documents for LLM analysis.
 
+pub mod links;
+
 use crate::models::{Document, StripMarkupMode};
 
 /// Preprocessor for document text.
