@@ -1,0 +1,166 @@
+//! Request models for the Clairity API.
+//!
+//! This module defines the structures for incoming analysis requests.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// The root request body for the `/analyze` endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalysisRequest {
+    /// The document to analyze.
+    pub document: Document,
+    /// Configuration for the analysis.
+    pub analysis: AnalysisConfig,
+    /// Configuration for document preprocessing.
+    #[serde(default)]
+    pub processing: ProcessingConfig,
+    /// Custom prompt instructions (optional).
+    #[serde(default)]
+    pub prompt: PromptConfig,
+}
+
+/// The document to be analyzed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Document {
+    /// Raw text of the document.
+    pub text: String,
+    /// Optional format hint (e.g., "html", "markdown", "txt").
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Optional metadata (e.g., URL, author).
+    #[serde(default)]
+    pub metadata: HashMap<String, String>,
+}
+
+/// Configuration for the analysis.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalysisConfig {
+    /// List of fields to extract (null = all fields).
+    #[serde(default)]
+    pub fields: Option<Vec<FieldType>>,
+    /// Output format: "json" or "toml".
+    #[serde(default = "default_output_format")]
+    pub output_format: String,
+    /// Enable two-step filtering (type/topic check).
+    #[serde(default)]
+    pub filter: Option<FilterConfig>,
+}
+
+impl Default for AnalysisConfig {
+    fn default() -> Self {
+        Self {
+            fields: None,
+            output_format: default_output_format(),
+            filter: None,
+        }
+    }
+}
+
+fn default_output_format() -> String {
+    "json".to_string()
+}
+
+/// Configuration for document preprocessing.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProcessingConfig {
+    /// Strip markup: "auto", true, or false.
+    #[serde(default = "default_strip_markup")]
+    pub strip_markup: StripMarkupMode,
+    /// Enable embedding (future use).
+    #[serde(default)]
+    pub embed: bool,
+}
+
+fn default_strip_markup() -> StripMarkupMode {
+    StripMarkupMode::Auto
+}
+
+/// Mode for stripping markup from documents.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StripMarkupMode {
+    Auto,
+    True,
+    False,
+}
+
+impl Default for StripMarkupMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+/// Custom prompt instructions.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PromptConfig {
+    /// System-level instructions.
+    #[serde(default)]
+    pub system: Option<String>,
+    /// Additional instructions for the LLM.
+    #[serde(default)]
+    pub instructions: Option<String>,
+}
+
+/// Fields that can be requested for analysis.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldType {
+    Title,
+    Summary,
+    Type,
+    Questions,
+    Answers,
+    Unanswered,
+    Claims,
+    ProblemsSolved,
+    ProblemsDiscussed,
+    ProblemsRaised,
+    Solves,
+    Raises,
+    Entities,
+    Stance,
+    Confidence,
+    Assumptions,
+    Prerequisites,
+    Methods,
+    Results,
+    Limitations,
+    Meta,
+}
+
+/// Configuration for two-step filtering.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FilterConfig {
+    /// Enable filtering.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Allowed document types.
+    #[serde(default = "default_allowed_types")]
+    pub types: Vec<String>,
+    /// Allowed document topics.
+    #[serde(default = "default_allowed_topics")]
+    pub topics: Vec<String>,
+}
+
+fn default_allowed_types() -> Vec<String> {
+    vec![
+        "news".to_string(),
+        "blog".to_string(),
+        "opinion".to_string(),
+        "research".to_string(),
+        "tutorial".to_string(),
+        "faq".to_string(),
+    ]
+}
+
+fn default_allowed_topics() -> Vec<String> {
+    vec![
+        "economics".to_string(),
+        "finance".to_string(),
+        "technology".to_string(),
+        "policy".to_string(),
+        "society".to_string(),
+        "business".to_string(),
+    ]
+}

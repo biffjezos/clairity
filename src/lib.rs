@@ -1,0 +1,10 @@
+// Clairity: Core library for semantic document analysis
+//
+// This module exports all public interfaces for the Clairity service.
+
+pub mod api;
+pub mod config;
+pub mod llm;
+pub mod models;
+pub mod preprocessing;
+pub mod prompt;
