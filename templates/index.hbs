@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clairity — Semantic Search</title>
+  <link href="/static/bootstrap.min.css" rel="stylesheet">
+  <link href="/static/style.css" rel="stylesheet">
+</head>
+<body class="d-flex flex-column min-vh-100">
+
+  <header>
+    <nav class="navbar navbar-expand">
+      <div class="container">
+        <a class="navbar-brand" href="/">CLAIRITY</a>
+        <span class="navbar-text hero-tagline d-none d-md-inline">
+          search by what a page answers, not just what it mentions
+        </span>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container py-5 flex-grow-1">
+    <div class="row justify-content-center mb-5">
+      <div class="col-lg-8 text-center">
+        <h1 class="display-6 mb-2">Ask a question.</h1>
+        <p class="hero-tagline mb-4">Search indexed pages by what they solve, claim, and answer.</p>
+        <form class="search-form" action="/" method="get">
+          <div class="input-group input-group-lg">
+            <input
+              type="text"
+              class="form-control"
+              name="q"
+              value="{{query}}"
+              placeholder="How do I avoid...">
+            <button class="btn btn-search" type="submit">Search</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div class="row justify-content-center">
+      <div class="col-lg-8">
+
+        {{#unless search_available}}
+          <p class="empty-state text-center">
+            Search isn't available yet — set <code>MONGODB_URI</code> to enable indexing and search.
+          </p>
+        {{/unless}}
+
+        {{#if has_query}}
+          {{#if search_available}}
+            <p class="hero-tagline mb-4 text-center">{{result_label}} for &ldquo;{{query}}&rdquo;</p>
+
+            {{#if results}}
+              {{#each results}}
+                <div class="card mb-3">
+                  <div class="card-body">
+                    <h5 class="card-title">
+                      <a href="{{this.url}}" target="_blank" rel="noopener noreferrer">{{this.title}}</a>
+                    </h5>
+                    <div class="mb-2">
+                      {{#if this.type}}<span class="badge badge-type me-1">{{this.type}}</span>{{/if}}
+                      {{#if this.topic}}<span class="badge badge-topic">{{this.topic}}</span>{{/if}}
+                    </div>
+                    <p class="card-text">{{this.summary}}</p>
+                    <div class="result-url">{{this.url}}</div>
+                  </div>
+                </div>
+              {{/each}}
+            {{else}}
+              <p class="no-results text-center">No indexed pages answer that yet.</p>
+            {{/if}}
+          {{/if}}
+        {{/if}}
+
+      </div>
+    </div>
+  </main>
+
+  <footer class="container py-4 text-center small">
+    <p class="mb-0">Clairity — semantic document analysis</p>
+  </footer>
+
+  <script src="/static/bootstrap.bundle.min.js"></script>
+</body>
+</html>
