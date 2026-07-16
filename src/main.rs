@@ -5,13 +5,13 @@
 
 mod api;
 mod config;
+mod db;
 mod llm;
 mod models;
 mod preprocessing;
 mod prompt;
 
 use api::create_router;
-use axum::Router;
 use std::net::SocketAddr;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -32,8 +32,27 @@ async fn main() {
     let port = config.port;
     tracing::info!("Configuration loaded, starting on port {}", port);
 
+    // Connect to MongoDB if configured. Storage/search/crawler are disabled
+    // (not fatal) if this is unset or the connection fails, so the core
+    // /analyze endpoint keeps working without a database.
+    let db = if let Some(db_config) = &config.db {
+        match db::Store::connect(db_config).await {
+            Ok(store) => {
+                tracing::info!("Connected to MongoDB database '{}'", db_config.database);
+                Some(store)
+            }
+            Err(e) => {
+                tracing::error!("Failed to connect to MongoDB: {}. Storage/search/crawler disabled.", e);
+                None
+            }
+        }
+    } else {
+        tracing::warn!("MONGODB_URI not set. Storage/search/crawler disabled.");
+        None
+    };
+
     // Build the router
-    let app = create_router(config);
+    let app = create_router(config, db);
 
     // Start the server
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

@@ -63,6 +63,9 @@ pub struct DocumentAnalysis {
     /// Document type (e.g., "news", "blog", "opinion").
     #[serde(default)]
     pub r#type: Option<String>,
+    /// Primary topic (e.g., "technology", "finance").
+    #[serde(default)]
+    pub topic: Option<String>,
 
     // Core Q&A and Problem-Solving Fields
     /// Questions raised (explicit or implicit).
