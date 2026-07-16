@@ -49,7 +49,11 @@ pub const INSTRUCTIONS: &str = r#"[INSTRUCTIONS]
    - Otherwise, leave as null.
 3. For 'claims', include only assertions or arguments (e.g., "X is the best solution").
    Do not include verifiable facts (e.g., "The book was published in 2020") or direct answers (use 'answers' for those).
-4. If a field cannot be determined, use null for strings or [] for arrays.
-5. Be precise. Only extract information explicitly stated or strongly implied.
-6. Return ONLY valid JSON matching the schema above. Do not include any text before or after the JSON.
+4. CRITICAL - For ALL array fields (questions, answers, claims, etc.):
+   - Use EMPTY ARRAY [] if no items found, NEVER use null
+   - Use ["item"] for single item, ["item1", "item2"] for multiple
+5. For string fields (title, summary, owner, stance):
+   - Use null if the value cannot be determined
+6. Be precise. Only extract information explicitly stated or strongly implied.
+7. Return ONLY valid JSON matching the schema above. Do not include any text before or after the JSON.
 // NOTE: Future improvement - Consider prioritizing Q&A and problem-solving fields if token limits are a concern."#;
