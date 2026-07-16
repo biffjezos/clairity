@@ -97,7 +97,7 @@ impl PromptBuilder {
     /// Build type check instructions.
     fn build_type_check(&self, allowed_types: &[String]) -> String {
         format!(
-            "Determine the document type. If type is NOT in {:?}, return ONLY this TOML:\n\n```toml\n[error]\nmessage = \"Document not in list of permitted type or topic\"\ntype = \"detected_type | null\"\ntopic = \"detected_topic | null\"\n```\n",
+            "Determine the document type. If type is NOT in {:?}, return ONLY this JSON:\n\n```json\n{{\n  \"error\": \"Document not in list of permitted type or topic\",\n  \"detected_type\": null,\n  \"detected_topic\": null\n}}\n```\n",
             allowed_types
         )
     }
@@ -105,7 +105,7 @@ impl PromptBuilder {
     /// Build topic check instructions.
     fn build_topic_check(&self, allowed_topics: &[String]) -> String {
         format!(
-            "Determine the primary topic. If topic is NOT in {:?}, return the same error TOML as above.\nOtherwise, proceed to STEP 2.\n",
+            "Determine the primary topic. If topic is NOT in {:?}, return the same error JSON as above.\nOtherwise, proceed to STEP 2.\n",
             allowed_topics
         )
     }
