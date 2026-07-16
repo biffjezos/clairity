@@ -20,6 +20,50 @@ pub struct AppConfig {
     pub db: Option<DbConfig>,
     /// Crawler configuration.
     pub crawler: CrawlerConfig,
+    /// API authentication (access tokens, origin allow-list, quota) configuration.
+    pub auth: AuthConfig,
+}
+
+/// API authentication configuration: access tokens, an optional Origin
+/// allow-list, and a per-token request quota.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthConfig {
+    /// Whether `/analyze` and `/search` require a bearer token at all.
+    #[serde(default)]
+    pub enabled: bool,
+    /// If set, requests carrying an `Origin` header must match this value
+    /// exactly (requests without an `Origin` header, i.e. non-browser
+    /// clients, are unaffected by this check).
+    #[serde(default)]
+    pub allowed_origin: Option<String>,
+    /// How long an issued token remains valid.
+    #[serde(default = "default_token_ttl_secs")]
+    pub token_ttl_secs: i64,
+    /// Maximum requests a single token may make within `quota_window_secs`.
+    #[serde(default = "default_max_requests_per_token")]
+    pub max_requests_per_token: u32,
+    /// Length of the sliding quota window, in seconds.
+    #[serde(default = "default_quota_window_secs")]
+    pub quota_window_secs: i64,
+    /// Maximum tokens a single client IP may obtain within `quota_window_secs`.
+    #[serde(default = "default_max_tokens_per_ip")]
+    pub max_tokens_per_ip: u32,
+}
+
+fn default_token_ttl_secs() -> i64 {
+    3600
+}
+
+fn default_max_requests_per_token() -> u32 {
+    30
+}
+
+fn default_quota_window_secs() -> i64 {
+    3600
+}
+
+fn default_max_tokens_per_ip() -> u32 {
+    5
 }
 
 /// MongoDB configuration.
@@ -149,6 +193,29 @@ impl AppConfig {
                 .map_err(|_| "Invalid CRAWL_INTERVAL_SECS value".to_string())?,
         };
 
+        let auth = AuthConfig {
+            enabled: env::var("API_AUTH_ENABLED")
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(false),
+            allowed_origin: env::var("ALLOWED_ORIGIN").ok(),
+            token_ttl_secs: env::var("TOKEN_TTL_SECS")
+                .unwrap_or_else(|_| "3600".to_string())
+                .parse::<i64>()
+                .map_err(|_| "Invalid TOKEN_TTL_SECS value".to_string())?,
+            max_requests_per_token: env::var("MAX_REQUESTS_PER_TOKEN")
+                .unwrap_or_else(|_| "30".to_string())
+                .parse::<u32>()
+                .map_err(|_| "Invalid MAX_REQUESTS_PER_TOKEN value".to_string())?,
+            quota_window_secs: env::var("QUOTA_WINDOW_SECS")
+                .unwrap_or_else(|_| "3600".to_string())
+                .parse::<i64>()
+                .map_err(|_| "Invalid QUOTA_WINDOW_SECS value".to_string())?,
+            max_tokens_per_ip: env::var("MAX_TOKENS_PER_IP")
+                .unwrap_or_else(|_| "5".to_string())
+                .parse::<u32>()
+                .map_err(|_| "Invalid MAX_TOKENS_PER_IP value".to_string())?,
+        };
+
         Ok(Self {
             llm: LlmConfig {
                 backend_type,
@@ -160,6 +227,7 @@ impl AppConfig {
             log_level,
             db,
             crawler,
+            auth,
         })
     }
 }
@@ -181,6 +249,14 @@ impl Default for AppConfig {
                 max_indexed_pages: default_max_indexed_pages(),
                 scope: default_crawl_scope(),
                 interval_secs: default_crawl_interval(),
+            },
+            auth: AuthConfig {
+                enabled: false,
+                allowed_origin: None,
+                token_ttl_secs: default_token_ttl_secs(),
+                max_requests_per_token: default_max_requests_per_token(),
+                quota_window_secs: default_quota_window_secs(),
+                max_tokens_per_ip: default_max_tokens_per_ip(),
             },
         }
     }

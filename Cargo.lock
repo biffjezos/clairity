@@ -310,6 +310,7 @@ dependencies = [
  "handlebars",
  "http 1.4.2",
  "mongodb",
+ "rand 0.8.7",
  "readability",
  "regex",
  "reqwest 0.12.28",

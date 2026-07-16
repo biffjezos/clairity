@@ -140,6 +140,14 @@ fn test_config_loading() {
             scope: clairity::config::CrawlScope::Internal,
             interval_secs: 60,
         },
+        auth: clairity::config::AuthConfig {
+            enabled: false,
+            allowed_origin: None,
+            token_ttl_secs: 3600,
+            max_requests_per_token: 30,
+            quota_window_secs: 3600,
+            max_tokens_per_ip: 5,
+        },
     };
 
     assert_eq!(config.port, 3000);

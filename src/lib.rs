@@ -3,6 +3,7 @@
 // This module exports all public interfaces for the Clairity service.
 
 pub mod api;
+pub mod auth;
 pub mod config;
 pub mod crawler;
 pub mod db;
