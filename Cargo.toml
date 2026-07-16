@@ -43,6 +43,13 @@ futures = "0.3"
 # Date/time handling
 chrono = { version = "0.4", features = ["serde"] }
 
+# Server-rendered search UI
+handlebars = "6"
+
+[build-dependencies]
+# SCSS -> CSS compilation at build time (pure Rust, no Node required)
+grass = "0.13"
+
 [dev-dependencies]
 # Testing - latest versions
 http = "1"

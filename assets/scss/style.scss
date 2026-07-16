@@ -1,0 +1,140 @@
+// Clairity search UI theme: dark, blueish, space-like, "enlightenment".
+// Layered on top of Bootstrap 5 (loaded separately) - this file only
+// restyles existing Bootstrap classes, no custom component markup.
+
+$bg-void: #05070f;
+$accent-cyan: #5ee7ff;
+$accent-violet: #9b8cff;
+$text-primary: #e8f1ff;
+$text-muted: #8fa3c0;
+$glow-cyan: rgba(94, 231, 255, 0.35);
+$glow-violet: rgba(155, 140, 255, 0.3);
+
+body {
+  min-height: 100vh;
+  color: $text-primary;
+  background:
+    radial-gradient(ellipse at 20% -10%, rgba(94, 231, 255, 0.12), transparent 45%),
+    radial-gradient(ellipse at 100% 0%, rgba(155, 140, 255, 0.10), transparent 40%),
+    radial-gradient(ellipse at 50% 100%, rgba(94, 231, 255, 0.06), transparent 50%),
+    $bg-void;
+  background-attachment: fixed;
+}
+
+a {
+  color: $accent-cyan;
+}
+
+.navbar {
+  background: rgba(11, 18, 32, 0.75) !important;
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid rgba(94, 231, 255, 0.15);
+
+  .navbar-brand {
+    letter-spacing: 0.08em;
+    font-weight: 600;
+    background: linear-gradient(90deg, $accent-cyan, $accent-violet);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+}
+
+.hero-tagline {
+  color: $text-muted;
+  letter-spacing: 0.02em;
+}
+
+.search-form {
+  .form-control {
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(94, 231, 255, 0.25);
+    color: $text-primary;
+
+    &:focus {
+      background: rgba(255, 255, 255, 0.05);
+      border-color: $accent-cyan;
+      box-shadow: 0 0 0 0.2rem $glow-cyan;
+      color: $text-primary;
+    }
+
+    &::placeholder {
+      color: $text-muted;
+    }
+  }
+
+  .btn-search {
+    background: linear-gradient(90deg, $accent-cyan, $accent-violet);
+    border: none;
+    color: $bg-void;
+    font-weight: 600;
+
+    &:hover,
+    &:focus {
+      filter: brightness(1.12);
+      color: $bg-void;
+    }
+  }
+}
+
+.card {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(94, 231, 255, 0.15);
+  backdrop-filter: blur(6px);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
+
+  &:hover {
+    border-color: rgba(94, 231, 255, 0.4);
+    box-shadow: 0 0 24px $glow-cyan;
+    transform: translateY(-2px);
+  }
+
+  .card-title a {
+    color: $text-primary;
+    text-decoration: none;
+
+    &:hover {
+      color: $accent-cyan;
+    }
+  }
+
+  .card-text {
+    color: $text-muted;
+  }
+}
+
+.badge-type {
+  background: rgba(155, 140, 255, 0.18);
+  color: $accent-violet;
+  border: 1px solid rgba(155, 140, 255, 0.4);
+}
+
+.badge-topic {
+  background: rgba(94, 231, 255, 0.12);
+  color: $accent-cyan;
+  border: 1px solid rgba(94, 231, 255, 0.4);
+}
+
+.result-url {
+  color: $text-muted;
+  font-size: 0.8rem;
+  word-break: break-all;
+}
+
+.empty-state,
+.no-results {
+  color: $text-muted;
+}
+
+footer {
+  color: $text-muted;
+  border-top: 1px solid rgba(94, 231, 255, 0.1);
+
+  a {
+    text-decoration: none;
+
+    &:hover {
+      text-decoration: underline;
+    }
+  }
+}
