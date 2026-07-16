@@ -22,6 +22,23 @@ pub struct AnalysisResult {
     pub status: String,
     /// The structured analysis result.
     pub result: DocumentAnalysis,
+    /// Debug information (included when debug mode is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug: Option<DebugInfo>,
+}
+
+/// Debug information for troubleshooting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebugInfo {
+    /// The raw LLM response before parsing.
+    #[serde(default)]
+    pub llm_response: String,
+    /// Whether the response was successfully parsed as JSON.
+    #[serde(default)]
+    pub parse_success: bool,
+    /// Any parsing errors.
+    #[serde(default)]
+    pub parse_error: Option<String>,
 }
 
 impl Default for AnalysisResult {
@@ -29,6 +46,7 @@ impl Default for AnalysisResult {
         Self {
             status: "success".to_string(),
             result: DocumentAnalysis::default(),
+            debug: None,
         }
     }
 }

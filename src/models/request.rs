@@ -18,6 +18,9 @@ pub struct AnalysisRequest {
     /// Custom prompt instructions (optional).
     #[serde(default)]
     pub prompt: PromptConfig,
+    /// Enable debug mode to include raw LLM responses.
+    #[serde(default)]
+    pub debug: bool,
 }
 
 /// The document to be analyzed.
