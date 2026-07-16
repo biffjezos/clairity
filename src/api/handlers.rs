@@ -1,7 +1,7 @@
 //! HTTP request handlers for the Clairity API.
 
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -10,13 +10,79 @@ use axum::{
 use crate::{
     api::SharedState,
     db::StoredPage,
-    models::{AnalysisRequest, AnalysisResponse, AnalysisResult, DebugInfo},
+    models::{
+        AnalysisRequest, AnalysisResponse, AnalysisResult, DebugInfo, SearchQuery, SearchResponse,
+        SearchResult,
+    },
     pipeline,
 };
 
 /// Health check handler.
 pub async fn health_handler() -> impl IntoResponse {
     (StatusCode::OK, Json(serde_json::json!({"status": "ok"})))
+}
+
+/// Handler for the `GET /search` endpoint.
+pub async fn search_handler(
+    State(state): State<SharedState>,
+    Query(params): Query<SearchQuery>,
+) -> impl IntoResponse {
+    let query = params.q.trim();
+    if query.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(AnalysisResponse::Error(crate::models::AnalysisError::new(
+                "Query parameter 'q' cannot be empty",
+                None,
+            ))),
+        )
+            .into_response();
+    }
+
+    let Some(db) = &state.db else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(AnalysisResponse::Error(crate::models::AnalysisError::new(
+                "Search is not available: no database configured",
+                None,
+            ))),
+        )
+            .into_response();
+    };
+
+    let limit = params.limit.unwrap_or(10).clamp(1, 50);
+
+    match db.search(query, limit).await {
+        Ok(pages) => {
+            let results: Vec<SearchResult> = pages
+                .into_iter()
+                .map(|page| SearchResult {
+                    url: page.url,
+                    title: page.title,
+                    summary: page.summary,
+                    r#type: page.r#type,
+                    topic: page.topic,
+                })
+                .collect();
+
+            let response = SearchResponse {
+                status: "success".to_string(),
+                query: query.to_string(),
+                count: results.len(),
+                results,
+            };
+
+            (StatusCode::OK, Json(response)).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(AnalysisResponse::Error(crate::models::AnalysisError::new(
+                format!("Search failed: {}", e),
+                None,
+            ))),
+        )
+            .into_response(),
+    }
 }
 
 /// Handler for the `/analyze` endpoint.
