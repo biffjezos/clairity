@@ -1,0 +1,170 @@
+//! Shared analysis pipeline used by both the `/analyze` handler and the
+//! background crawler bot, so the two paths can't drift apart.
+
+use crate::llm::{create_backend, LlmConfig};
+use crate::models::{AnalysisConfig, Document, DocumentAnalysis, StripMarkupMode};
+use crate::preprocessing::links::{extract_links, LinkSet};
+use crate::preprocessing::Preprocessor;
+use crate::prompt::PromptBuilder;
+
+/// Result of fetching a URL: the extracted article text plus the links
+/// discovered on the page before readability stripped them away.
+pub struct FetchedPage {
+    pub content: String,
+    pub links: LinkSet,
+}
+
+/// Fetch a URL, extract its internal/external links from the raw HTML, then
+/// extract article content using readability (falling back to scraper, then
+/// raw tag-stripped HTML).
+pub async fn fetch_url_content(url: &str) -> Result<FetchedPage, String> {
+    let client = reqwest::Client::new();
+    let response = client
+        .get(url)
+        .header("User-Agent", "Clairity/1.0")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch URL: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}: {}", response.status(), url));
+    }
+
+    let html = response
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read response body: {}", e))?;
+
+    let parsed_url = url::Url::parse(url).map_err(|e| format!("Invalid URL: {}", e))?;
+
+    // Extract links from the raw HTML before readability strips everything
+    // down to article content.
+    let links = extract_links(&html, &parsed_url);
+
+    let content = extract_article_content(&html, &parsed_url)?;
+
+    Ok(FetchedPage { content, links })
+}
+
+/// Extract article content from HTML using the readability algorithm.
+fn extract_article_content(html: &str, parsed_url: &url::Url) -> Result<String, String> {
+    use std::io::Cursor;
+
+    let mut cursor = Cursor::new(html);
+
+    match readability::extractor::extract(&mut cursor, parsed_url) {
+        Ok(product) => Ok(product.content),
+        Err(e) => {
+            eprintln!("Readability extraction failed: {}, falling back to scraper", e);
+            extract_with_scraper(html).or_else(|_| {
+                eprintln!("Scraper extraction failed, using raw HTML with tag stripping");
+                Ok(html.to_string())
+            })
+        }
+    }
+}
+
+/// Extract article content using the scraper library (fallback method).
+fn extract_with_scraper(html: &str) -> Result<String, String> {
+    use scraper::Html;
+
+    let document = Html::parse_document(html);
+
+    let selector = scraper::Selector::parse("article").map_err(|_| "Failed to parse selector")?;
+    if let Some(article) = document.select(&selector).next() {
+        return Ok(article.inner_html());
+    }
+
+    let selector = scraper::Selector::parse("main").map_err(|_| "Failed to parse selector")?;
+    if let Some(main) = document.select(&selector).next() {
+        return Ok(main.inner_html());
+    }
+
+    let selector =
+        scraper::Selector::parse("[class*='article']").map_err(|_| "Failed to parse selector")?;
+    if let Some(elem) = document.select(&selector).next() {
+        return Ok(elem.inner_html());
+    }
+
+    Err("Could not extract article content with scraper".to_string())
+}
+
+/// Clean an LLM response by removing markdown code fences and extra whitespace.
+pub fn clean_json_response(response: &str) -> String {
+    let mut cleaned = response.trim().to_string();
+
+    if cleaned.starts_with("```json") {
+        cleaned = cleaned[7..].to_string();
+    } else if cleaned.starts_with("```") {
+        cleaned = cleaned[3..].to_string();
+    }
+
+    if cleaned.ends_with("```") {
+        cleaned = cleaned[..cleaned.len() - 3].to_string();
+    }
+
+    cleaned.trim().to_string()
+}
+
+/// Outcome of running a document through the LLM analysis pipeline.
+pub struct AnalysisOutcome {
+    pub parsed: DocumentAnalysis,
+    pub raw_response: String,
+    pub parse_error: Option<String>,
+}
+
+/// Preprocess, prompt, call the LLM, and parse the response for a single document.
+pub async fn run_analysis(
+    llm_config: &LlmConfig,
+    document: &Document,
+    analysis_config: &AnalysisConfig,
+    strip_markup: Option<StripMarkupMode>,
+) -> Result<AnalysisOutcome, String> {
+    let backend = create_backend(llm_config)
+        .await
+        .map_err(|e| format!("Failed to create LLM backend: {}", e))?;
+
+    let preprocessor = Preprocessor::default();
+    let cleaned_text = preprocessor.clean_document(document, strip_markup);
+
+    let prompt_builder = PromptBuilder::new();
+    let prompt = prompt_builder.build_prompt(document, analysis_config);
+
+    let cleaned_document = Document {
+        text: cleaned_text,
+        url: document.url.clone(),
+        format: document.format.clone(),
+        metadata: document.metadata.clone(),
+    };
+
+    let response = backend
+        .analyze(&prompt, &cleaned_document, analysis_config)
+        .await
+        .map_err(|e| format!("LLM error: {}", e))?;
+
+    let cleaned_response = clean_json_response(&response);
+    let (parsed, parse_error) = match serde_json::from_str::<DocumentAnalysis>(&cleaned_response) {
+        Ok(parsed) => (parsed, None),
+        Err(e) => {
+            eprintln!("Failed to parse LLM response as JSON: {}", e);
+            eprintln!(
+                "Raw response (first 500 chars): {}",
+                &response[..response.len().min(500)]
+            );
+            eprintln!(
+                "Cleaned response (first 500 chars): {}",
+                &cleaned_response[..cleaned_response.len().min(500)]
+            );
+            (
+                DocumentAnalysis::default(),
+                Some(format!("JSON parse error: {}", e)),
+            )
+        }
+    };
+
+    Ok(AnalysisOutcome {
+        parsed,
+        raw_response: response,
+        parse_error,
+    })
+}

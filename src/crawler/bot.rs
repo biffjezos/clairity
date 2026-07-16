@@ -1,0 +1,120 @@
+//! Background crawler bot.
+//!
+//! Periodically pops one URL off the crawl queue, runs it through the same
+//! analysis pipeline as `/analyze`, stores the result, and enqueues newly
+//! discovered links. Intended to be spawned as a background tokio task.
+
+use std::time::Duration;
+
+use crate::api::SharedState;
+use crate::db::{Store, StoredPage};
+use crate::models::{AnalysisConfig, Document};
+use crate::pipeline;
+
+/// Run the crawler loop until the process exits.
+///
+/// No-op if `CRAWLER_ENABLED` is not set, or if no database is configured
+/// (there would be nowhere to store results).
+pub async fn run(state: SharedState) {
+    if !state.config.crawler.enabled {
+        tracing::info!("Crawler bot disabled (CRAWLER_ENABLED not set)");
+        return;
+    }
+
+    let Some(db) = state.db.clone() else {
+        tracing::warn!("Crawler bot enabled but no database configured; not starting");
+        return;
+    };
+
+    tracing::info!(
+        "Crawler bot starting: interval={}s, scope={:?}, max_indexed_pages={}",
+        state.config.crawler.interval_secs,
+        state.config.crawler.scope,
+        state.config.crawler.max_indexed_pages,
+    );
+
+    let mut interval = tokio::time::interval(Duration::from_secs(state.config.crawler.interval_secs));
+
+    loop {
+        interval.tick().await;
+        if let Err(e) = crawl_one(&state, &db).await {
+            tracing::warn!("Crawler tick failed: {}", e);
+        }
+    }
+}
+
+/// Process a single tick: pop one URL from the queue, analyze it, and store
+/// the result, respecting the max-indexed-pages safeguard.
+async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
+    let indexed_count = db.count().await?;
+    if indexed_count >= state.config.crawler.max_indexed_pages {
+        tracing::debug!(
+            "Crawler paused: {} pages indexed, at MAX_INDEXED_PAGES={}",
+            indexed_count,
+            state.config.crawler.max_indexed_pages
+        );
+        return Ok(());
+    }
+
+    let Some(url) = state.crawl_queue.dequeue() else {
+        return Ok(()); // Nothing queued this tick.
+    };
+
+    if state.crawl_queue.is_seen(&url) {
+        return Ok(());
+    }
+    state.crawl_queue.mark_seen(&url);
+
+    tracing::info!("Crawling {}", url);
+
+    let fetched = match pipeline::fetch_url_content(&url).await {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!("Failed to fetch {}: {}", url, e);
+            return Ok(());
+        }
+    };
+
+    let document = Document {
+        text: fetched.content,
+        url: Some(url.clone()),
+        format: Some("html".to_string()),
+        metadata: Default::default(),
+    };
+
+    let outcome = match pipeline::run_analysis(
+        &state.config.llm,
+        &document,
+        &AnalysisConfig::default(),
+        None,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::warn!("Failed to analyze {}: {}", url, e);
+            return Ok(());
+        }
+    };
+
+    if let Some(parse_error) = &outcome.parse_error {
+        tracing::warn!("Failed to parse analysis for {}: {}", url, parse_error);
+        return Ok(());
+    }
+
+    let page = StoredPage::from_analysis(
+        url.clone(),
+        outcome.parsed,
+        fetched.links.internal.clone(),
+        fetched.links.external.clone(),
+    );
+    db.upsert(&page).await?;
+
+    state.crawl_queue.enqueue_links(
+        &fetched.links.internal,
+        &fetched.links.external,
+        state.config.crawler.scope,
+    );
+
+    Ok(())
+}

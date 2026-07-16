@@ -1,8 +1,10 @@
-//! In-memory crawl queue and seen-list.
+//! In-memory crawl queue and seen-list, plus the background crawler bot.
 //!
-//! This state is intentionally not persisted: it's rebuilt from scratch on
-//! every restart (seeded by whatever URLs get analyzed or discovered next),
-//! keeping the crawler simple and bounded in memory.
+//! The queue state is intentionally not persisted: it's rebuilt from scratch
+//! on every restart (seeded by whatever URLs get analyzed or discovered
+//! next), keeping the crawler simple and bounded in memory.
+
+pub mod bot;
 
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet, VecDeque};
