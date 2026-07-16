@@ -4,6 +4,8 @@
 
 pub mod analysis;
 pub mod request;
+pub mod search;
 
 pub use analysis::*;
 pub use request::*;
+pub use search::*;

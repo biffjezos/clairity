@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::config::AppConfig;
 use crate::crawler::CrawlQueue;
 use crate::db::Store;
-use handlers::{analyze_handler, health_handler};
+use handlers::{analyze_handler, health_handler, search_handler};
 
 /// Shared application state passed to all handlers and the background crawler.
 pub struct AppState {
@@ -38,6 +38,7 @@ pub fn build_state(config: AppConfig, db: Option<Store>) -> SharedState {
 pub fn create_router(state: SharedState) -> Router {
     Router::new()
         .route("/analyze", axum::routing::post(analyze_handler))
+        .route("/search", axum::routing::get(search_handler))
         .route("/health", axum::routing::get(health_handler))
         .with_state(state)
 }
