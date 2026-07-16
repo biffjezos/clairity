@@ -5,36 +5,36 @@ edition = "2021"
 description = "A REST service for semantic document analysis using LLM backends"
 
 [dependencies]
-# Web framework
-axum = "0.7"
-tokio = { version = "1.0", features = ["full"] }
+# Web framework - latest version
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
 
-# Serialization
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# Serialization - latest versions
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
 
-# HTTP client (with native-tls to avoid OpenSSL)
-reqwest = { version = "0.12", features = ["json", "native-tls-vendored"] }
+# HTTP client - latest version with rustls
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 
-# HTML preprocessing (simple regex-based)
-regex = "1.10"
+# HTML preprocessing - latest version
+regex = "1"
 
-# Error handling
-thiserror = "1.0"
+# Error handling - latest version
+thiserror = "2"
 
-# Logging
+# Logging - latest versions
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# Environment variables
+# Environment variables - latest version
 dotenvy = "0.15"
 
-# Async trait support
+# Async trait support - latest version
 async-trait = "0.1"
 
 [dev-dependencies]
-# Testing
-http = "1.0"
+# Testing - latest versions
+http = "1"
 tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.5", features = ["add-extension"] }

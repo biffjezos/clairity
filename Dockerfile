@@ -1,11 +1,12 @@
 # Dockerfile for Clairity REST Service
 # Multi-stage build for production deployment on Railway
+# Uses latest Rust and dependencies
 
 # ============================================================================
 # Build stage: Compile the Rust application
 # ============================================================================
-# Using rust:1.75-slim to support Cargo lock file version 4
-FROM rust:1.75-slim AS builder
+# Using latest Rust image to ensure compatibility with all dependencies
+FROM rust:latest AS builder
 
 # Install required build dependencies
 RUN apt-get update && \
@@ -27,7 +28,7 @@ RUN cargo build --release
 FROM debian:stable-slim
 
 # Install runtime dependencies
-# Note: Using libssl3 instead of libssl1.1 (which is no longer in Debian stable)
+# Note: Using libssl3 for Debian stable
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates libssl3 curl && \
     rm -rf /var/lib/apt/lists/*
