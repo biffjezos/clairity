@@ -36,6 +36,13 @@ dotenvy = "0.15"
 # Async trait support - latest version
 async-trait = "0.1"
 
+# Database - MongoDB driver
+mongodb = "3"
+futures = "0.3"
+
+# Date/time handling
+chrono = { version = "0.4", features = ["serde"] }
+
 [dev-dependencies]
 # Testing - latest versions
 http = "1"

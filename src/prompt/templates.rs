@@ -7,6 +7,7 @@ Return a JSON object with this structure:
   "title": "Main title or headline (null if none)",
   "summary": "Concise 1-3 sentence summary",
   "type": "One of: news, blog, tutorial, opinion, research, faq, other, or null",
+  "topic": "Primary topic in a couple words (e.g., technology, finance, health) or null",
   "questions": ["List of questions raised (explicit or implicit)"],
   "answers": ["List of overall answers/solutions provided"],
   "unanswered": ["List of open questions (explicit or implied)"],

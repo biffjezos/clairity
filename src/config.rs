@@ -16,6 +16,70 @@ pub struct AppConfig {
     /// Log level.
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    /// Database configuration (optional; storage/search/crawler disabled if unset).
+    pub db: Option<DbConfig>,
+    /// Crawler configuration.
+    pub crawler: CrawlerConfig,
+}
+
+/// MongoDB configuration.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DbConfig {
+    /// MongoDB connection URI.
+    pub uri: String,
+    /// Database name.
+    pub database: String,
+}
+
+/// Crawl scope: which links the crawler bot is allowed to follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CrawlScope {
+    Internal,
+    External,
+    Both,
+}
+
+impl std::str::FromStr for CrawlScope {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "internal" => Ok(Self::Internal),
+            "external" => Ok(Self::External),
+            "both" => Ok(Self::Both),
+            _ => Err(format!("Invalid CRAWL_SCOPE value: {}", s)),
+        }
+    }
+}
+
+/// Crawler configuration.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CrawlerConfig {
+    /// Whether the background crawler bot is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Maximum number of pages to index before the crawler stops.
+    #[serde(default = "default_max_indexed_pages")]
+    pub max_indexed_pages: u64,
+    /// Which links the crawler is allowed to follow.
+    #[serde(default = "default_crawl_scope")]
+    pub scope: CrawlScope,
+    /// Seconds between crawl ticks.
+    #[serde(default = "default_crawl_interval")]
+    pub interval_secs: u64,
+}
+
+fn default_max_indexed_pages() -> u64 {
+    500
+}
+
+fn default_crawl_scope() -> CrawlScope {
+    CrawlScope::Internal
+}
+
+fn default_crawl_interval() -> u64 {
+    60
 }
 
 fn default_port() -> u16 {
@@ -61,6 +125,30 @@ impl AppConfig {
         let log_level = env::var("RUST_LOG")
             .unwrap_or_else(|_| "info".to_string());
 
+        // Database is optional: storage/search/crawler features are disabled if unset,
+        // but the core /analyze endpoint keeps working without it.
+        let db = env::var("MONGODB_URI").ok().map(|uri| DbConfig {
+            uri,
+            database: env::var("MONGODB_DATABASE").unwrap_or_else(|_| "clairity".to_string()),
+        });
+
+        let crawler = CrawlerConfig {
+            enabled: env::var("CRAWLER_ENABLED")
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(false),
+            max_indexed_pages: env::var("MAX_INDEXED_PAGES")
+                .unwrap_or_else(|_| "500".to_string())
+                .parse::<u64>()
+                .map_err(|_| "Invalid MAX_INDEXED_PAGES value".to_string())?,
+            scope: env::var("CRAWL_SCOPE")
+                .unwrap_or_else(|_| "internal".to_string())
+                .parse::<CrawlScope>()?,
+            interval_secs: env::var("CRAWL_INTERVAL_SECS")
+                .unwrap_or_else(|_| "60".to_string())
+                .parse::<u64>()
+                .map_err(|_| "Invalid CRAWL_INTERVAL_SECS value".to_string())?,
+        };
+
         Ok(Self {
             llm: LlmConfig {
                 backend_type,
@@ -70,6 +158,8 @@ impl AppConfig {
             },
             port,
             log_level,
+            db,
+            crawler,
         })
     }
 }
@@ -85,6 +175,13 @@ impl Default for AppConfig {
             },
             port: 3000,
             log_level: "info".to_string(),
+            db: None,
+            crawler: CrawlerConfig {
+                enabled: false,
+                max_indexed_pages: default_max_indexed_pages(),
+                scope: default_crawl_scope(),
+                interval_secs: default_crawl_interval(),
+            },
         }
     }
 }

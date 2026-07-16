@@ -5,9 +5,7 @@
 use clairity::{
     config::AppConfig,
     llm::{BackendType, LlmConfig},
-    models::{AnalysisRequest, Document, ProcessingConfig, StripMarkupMode},
 };
-use std::sync::Arc;
 
 /// Test that the preprocessing module works correctly.
 #[test]
@@ -20,6 +18,7 @@ fn test_preprocessing() {
     // Test HTML stripping
     let html_doc = Document {
         text: "<html><body><p>Hello <strong>world</strong>!</p></body></html>".to_string(),
+        url: None,
         format: Some("html".to_string()),
         metadata: Default::default(),
     };
@@ -33,6 +32,7 @@ fn test_preprocessing() {
     // Test plain text (no stripping)
     let plain_doc = Document {
         text: "Plain text document".to_string(),
+        url: None,
         format: None,
         metadata: Default::default(),
     };
@@ -43,6 +43,7 @@ fn test_preprocessing() {
     // Test explicit strip
     let html_doc2 = Document {
         text: "<div>Test</div>".to_string(),
+        url: None,
         format: None,
         metadata: Default::default(),
     };
@@ -62,6 +63,7 @@ fn test_prompt_builder() {
 
     let doc = Document {
         text: "This is a test document.".to_string(),
+        url: None,
         format: None,
         metadata: Default::default(),
     };
@@ -90,6 +92,7 @@ fn test_model_serialization() {
     let request = AnalysisRequest {
         document: Document {
             text: "Test document".to_string(),
+            url: None,
             format: Some("html".to_string()),
             metadata: [("url".to_string(), "http://example.com".to_string())]
                 .iter()
@@ -102,6 +105,7 @@ fn test_model_serialization() {
             embed: false,
         },
         prompt: Default::default(),
+        debug: false,
     };
 
     // Serialize to JSON
@@ -129,6 +133,13 @@ fn test_config_loading() {
         },
         port: 3000,
         log_level: "info".to_string(),
+        db: None,
+        crawler: clairity::config::CrawlerConfig {
+            enabled: false,
+            max_indexed_pages: 500,
+            scope: clairity::config::CrawlScope::Internal,
+            interval_secs: 60,
+        },
     };
 
     assert_eq!(config.port, 3000);

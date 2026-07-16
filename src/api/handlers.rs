@@ -6,10 +6,10 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use std::sync::Arc;
 
 use crate::{
-    config::AppConfig,
+    api::SharedState,
+    db::StoredPage,
     llm::create_backend,
     models::{AnalysisRequest, AnalysisResponse, AnalysisResult, DocumentAnalysis, Document, DebugInfo},
     preprocessing::Preprocessor,
@@ -23,9 +23,24 @@ pub async fn health_handler() -> impl IntoResponse {
 
 /// Handler for the `/analyze` endpoint.
 pub async fn analyze_handler(
-    State(config): State<Arc<AppConfig>>,
+    State(state): State<SharedState>,
     Json(mut request): Json<AnalysisRequest>,
 ) -> impl IntoResponse {
+    // If this URL was already analyzed and stored, serve it from the cache
+    // instead of paying for another LLM call.
+    if !request.debug {
+        if let (Some(url), Some(db)) = (&request.document.url, &state.db) {
+            if let Ok(Some(cached)) = db.find_by_url(url).await {
+                let result = AnalysisResult {
+                    status: "success".to_string(),
+                    result: cached.analysis,
+                    debug: None,
+                };
+                return (StatusCode::OK, Json(AnalysisResponse::Success(Box::new(result))));
+            }
+        }
+    }
+
     // Fetch content from URL if provided
     if let Some(url) = &request.document.url {
         match fetch_url_content(url).await {
@@ -63,7 +78,7 @@ pub async fn analyze_handler(
     }
 
     // Create the LLM backend
-    let backend = match create_backend(&config.llm).await {
+    let backend = match create_backend(&state.config.llm).await {
         Ok(b) => b,
         Err(e) => {
             return (
@@ -128,6 +143,17 @@ pub async fn analyze_handler(
             )
         }
     };
+
+    // Persist successful analyses of URL documents so they can be served from
+    // the cache and found via search.
+    if parse_error.is_none() {
+        if let (Some(url), Some(db)) = (&request.document.url, &state.db) {
+            let page = StoredPage::from_analysis(url.clone(), parsed_result.clone());
+            if let Err(e) = db.upsert(&page).await {
+                eprintln!("Failed to store analysis for {}: {}", url, e);
+            }
+        }
+    }
 
     let debug_info = if request.debug {
         Some(DebugInfo {
