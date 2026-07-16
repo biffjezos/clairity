@@ -26,11 +26,11 @@ impl Preprocessor {
     }
 
     /// Clean a document according to its format and the requested mode.
-    /// 
+    ///
     /// # Arguments
     /// * `document` - The document to clean.
     /// * `mode` - Override the default strip_markup mode (optional).
-    /// 
+    ///
     /// # Returns
     /// The cleaned document text.
     pub fn clean_document(
@@ -42,7 +42,7 @@ impl Preprocessor {
         let text = &document.text;
         let format = document.format.as_deref();
 
-        match mode {
+        let cleaned = match mode {
             StripMarkupMode::True => self.strip_markup(text),
             StripMarkupMode::False => text.clone(),
             StripMarkupMode::Auto => {
@@ -52,6 +52,14 @@ impl Preprocessor {
                     text.clone()
                 }
             }
+        };
+
+        // Truncate to max 50KB to avoid sending huge documents
+        // ~50KB is roughly 10k-15k tokens which is reasonable
+        if cleaned.len() > 50_000 {
+            cleaned[..50_000].to_string() + "\n\n[Document truncated - exceeded 50KB limit]"
+        } else {
+            cleaned
         }
     }
 
@@ -72,6 +80,13 @@ impl Preprocessor {
 
     /// Strip HTML markup from text using a simple approach.
     fn strip_markup(&self, text: &str) -> String {
+        // First, remove script and style tags and their content
+        let text = self.remove_tags_with_content(text, &["script", "style"]);
+
+        // Remove HTML comments
+        let text = self.remove_comments(&text);
+
+        // Remove HTML tags
         let mut result = String::new();
         let mut in_tag = false;
 
@@ -91,9 +106,51 @@ impl Preprocessor {
                 }
             }
         }
-        
-        // Clean up multiple spaces
-        result.split_whitespace().collect::<Vec<_>>().join(" ")
+
+        // Clean up multiple spaces and decode HTML entities
+        let result = result.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.decode_html_entities(&result)
+    }
+
+    /// Remove tags with their content (e.g., script, style).
+    fn remove_tags_with_content(&self, text: &str, tags: &[&str]) -> String {
+        let mut result = text.to_string();
+        for tag in tags {
+            let open_tag = format!("<{}", tag);
+            let close_tag = format!("</{}>", tag);
+            while let Some(start) = result.to_lowercase().find(&open_tag.to_lowercase()) {
+                if let Some(end) = result[start..].to_lowercase().find(&close_tag.to_lowercase()) {
+                    result.drain(start..start + end + close_tag.len());
+                } else {
+                    break;
+                }
+            }
+        }
+        result
+    }
+
+    /// Remove HTML comments.
+    fn remove_comments(&self, text: &str) -> String {
+        let mut result = text.to_string();
+        while let Some(start) = result.find("<!--") {
+            if let Some(end) = result[start..].find("-->") {
+                result.drain(start..start + end + 3);
+            } else {
+                break;
+            }
+        }
+        result
+    }
+
+    /// Decode common HTML entities.
+    fn decode_html_entities(&self, text: &str) -> String {
+        text.replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
     }
 }
 
@@ -114,6 +171,7 @@ mod tests {
         let preprocessor = Preprocessor::default();
         let document = Document {
             text: "<html><body>Test</body></html>".to_string(),
+            url: None,
             format: None,
             metadata: Default::default(),
         };
@@ -126,6 +184,7 @@ mod tests {
         let preprocessor = Preprocessor::default();
         let document = Document {
             text: "Plain text document".to_string(),
+            url: None,
             format: None,
             metadata: Default::default(),
         };
@@ -138,6 +197,7 @@ mod tests {
         let preprocessor = Preprocessor::default();
         let document = Document {
             text: "<p>Test</p>".to_string(),
+            url: None,
             format: Some("html".to_string()),
             metadata: Default::default(),
         };
