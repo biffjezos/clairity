@@ -4,7 +4,8 @@
 # ============================================================================
 # Build stage: Compile the Rust application
 # ============================================================================
-FROM rust:1.70-slim AS builder
+# Using rust:1.75-slim to support Cargo lock file version 4
+FROM rust:1.75-slim AS builder
 
 # Install required build dependencies
 RUN apt-get update && \
