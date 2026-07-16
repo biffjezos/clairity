@@ -4,6 +4,7 @@
 // It initializes the Axum router, loads configuration, and starts the server.
 
 mod api;
+mod auth;
 mod config;
 mod crawler;
 mod db;

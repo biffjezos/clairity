@@ -9,10 +9,11 @@ pub mod ui;
 use axum::Router;
 use std::sync::Arc;
 
+use crate::auth::AuthStore;
 use crate::config::AppConfig;
 use crate::crawler::CrawlQueue;
 use crate::db::Store;
-use handlers::{analyze_handler, health_handler, search_handler};
+use handlers::{analyze_handler, health_handler, search_handler, token_handler};
 use ui::{bootstrap_css_handler, bootstrap_js_handler, style_handler, ui_handler};
 
 /// Shared application state passed to all handlers and the background crawler.
@@ -25,6 +26,8 @@ pub struct AppState {
     pub crawl_queue: CrawlQueue,
     /// Registered Handlebars templates for the search UI.
     pub templates: handlebars::Handlebars<'static>,
+    /// API access token issuance and quota tracking.
+    pub auth: AuthStore,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -41,12 +44,26 @@ pub fn build_state(config: AppConfig, db: Option<Store>) -> SharedState {
         db,
         crawl_queue: CrawlQueue::new(),
         templates,
+        auth: AuthStore::new(),
     })
 }
 
 /// Create the Axum router with all routes, backed by the given shared state.
+///
+/// `/analyze` and `/search` are gated by `middleware::require_api_auth`
+/// (a bearer token + quota check, inert unless API_AUTH_ENABLED=true).
+/// Everything else - the UI, static assets, health check, and token
+/// issuance itself - stays open.
 pub fn create_router(state: SharedState) -> Router {
-    Router::new()
+    let protected = Router::new()
+        .route("/analyze", axum::routing::post(analyze_handler))
+        .route("/search", axum::routing::get(search_handler))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::require_api_auth,
+        ));
+
+    let public = Router::new()
         .route("/", axum::routing::get(ui_handler))
         .route("/static/style.css", axum::routing::get(style_handler))
         .route("/static/bootstrap.min.css", axum::routing::get(bootstrap_css_handler))
@@ -54,8 +71,8 @@ pub fn create_router(state: SharedState) -> Router {
             "/static/bootstrap.bundle.min.js",
             axum::routing::get(bootstrap_js_handler),
         )
-        .route("/analyze", axum::routing::post(analyze_handler))
-        .route("/search", axum::routing::get(search_handler))
         .route("/health", axum::routing::get(health_handler))
-        .with_state(state)
+        .route("/token", axum::routing::post(token_handler));
+
+    protected.merge(public).with_state(state)
 }

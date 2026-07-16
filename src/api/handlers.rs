@@ -2,17 +2,18 @@
 
 use axum::{
     extract::{Query, State},
-    http::StatusCode,
+    http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
 
 use crate::{
     api::SharedState,
+    auth::IssueError,
     db::StoredPage,
     models::{
-        AnalysisRequest, AnalysisResponse, AnalysisResult, DebugInfo, SearchQuery, SearchResponse,
-        SearchResult,
+        AnalysisError, AnalysisRequest, AnalysisResponse, AnalysisResult, DebugInfo, SearchQuery,
+        SearchResponse, SearchResult,
     },
     pipeline,
 };
@@ -20,6 +21,79 @@ use crate::{
 /// Health check handler.
 pub async fn health_handler() -> impl IntoResponse {
     (StatusCode::OK, Json(serde_json::json!({"status": "ok"})))
+}
+
+/// Extract the client's IP for the token-issuance rate limit. Prefers
+/// `X-Forwarded-For` (Railway and most reverse proxies set this), falling
+/// back to a shared "unknown" bucket if it's absent.
+fn client_id(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Handler for the `POST /token` endpoint: issues a short-lived bearer
+/// token for calling `/analyze` and `/search`.
+pub async fn token_handler(State(state): State<SharedState>, headers: HeaderMap) -> impl IntoResponse {
+    if !state.config.auth.enabled {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(AnalysisResponse::Error(AnalysisError::new(
+                "API authentication is not enabled",
+                None,
+            ))),
+        )
+            .into_response();
+    }
+
+    if let Some(allowed_origin) = &state.config.auth.allowed_origin {
+        if let Some(origin) = headers.get(header::ORIGIN) {
+            match origin.to_str() {
+                Ok(origin_str) if origin_str == allowed_origin => {}
+                _ => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(AnalysisResponse::Error(AnalysisError::new(
+                            "Origin not allowed",
+                            None,
+                        ))),
+                    )
+                        .into_response()
+                }
+            }
+        }
+    }
+
+    let client_id = client_id(&headers);
+
+    match state.auth.issue(
+        &client_id,
+        state.config.auth.token_ttl_secs,
+        state.config.auth.max_tokens_per_ip,
+        state.config.auth.quota_window_secs,
+    ) {
+        Ok((token, expires_in)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "access_token": token,
+                "token_type": "Bearer",
+                "expires_in": expires_in,
+            })),
+        )
+            .into_response(),
+        Err(IssueError::RateLimited) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(AnalysisResponse::Error(AnalysisError::new(
+                "Too many tokens issued for this client; try again later",
+                None,
+            ))),
+        )
+            .into_response(),
+    }
 }
 
 /// Handler for the `GET /search` endpoint.
