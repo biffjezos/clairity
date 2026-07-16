@@ -42,13 +42,15 @@ pub async fn analyze_handler(
     }
 
     // Fetch content from URL if provided
+    let mut discovered_links: Option<crate::preprocessing::links::LinkSet> = None;
     if let Some(url) = &request.document.url {
         match fetch_url_content(url).await {
-            Ok(content) => {
-                request.document.text = content;
+            Ok(fetched) => {
+                request.document.text = fetched.content;
                 if request.document.format.is_none() {
                     request.document.format = Some("html".to_string());
                 }
+                discovered_links = Some(fetched.links);
             }
             Err(e) => {
                 return (
@@ -145,10 +147,19 @@ pub async fn analyze_handler(
     };
 
     // Persist successful analyses of URL documents so they can be served from
-    // the cache and found via search.
+    // the cache and found via search. Discovered links are stored too, so a
+    // crawler can seed its queue from indexed pages.
     if parse_error.is_none() {
         if let (Some(url), Some(db)) = (&request.document.url, &state.db) {
-            let page = StoredPage::from_analysis(url.clone(), parsed_result.clone());
+            let (internal_links, external_links) = discovered_links
+                .map(|links| (links.internal, links.external))
+                .unwrap_or_default();
+            let page = StoredPage::from_analysis(
+                url.clone(),
+                parsed_result.clone(),
+                internal_links,
+                external_links,
+            );
             if let Err(e) = db.upsert(&page).await {
                 eprintln!("Failed to store analysis for {}: {}", url, e);
             }
@@ -193,8 +204,16 @@ fn clean_json_response(response: &str) -> String {
     cleaned.trim().to_string()
 }
 
-/// Fetch and extract content from a URL using readability.
-async fn fetch_url_content(url: &str) -> Result<String, String> {
+/// Result of fetching a URL: the extracted article text plus the links
+/// discovered on the page before readability stripped them away.
+struct FetchedPage {
+    content: String,
+    links: crate::preprocessing::links::LinkSet,
+}
+
+/// Fetch a URL, extract its internal/external links from the raw HTML, then
+/// extract article content using readability.
+async fn fetch_url_content(url: &str) -> Result<FetchedPage, String> {
     let client = reqwest::Client::new();
     let response = client
         .get(url)
@@ -212,21 +231,25 @@ async fn fetch_url_content(url: &str) -> Result<String, String> {
         .await
         .map_err(|e| format!("Failed to read response body: {}", e))?;
 
-    // Try to extract article content using readability
-    extract_article_content(&html, url)
+    let parsed_url = url::Url::parse(url).map_err(|e| format!("Invalid URL: {}", e))?;
+
+    // Extract links from the raw HTML before readability strips everything
+    // down to article content.
+    let links = crate::preprocessing::links::extract_links(&html, &parsed_url);
+
+    let content = extract_article_content(&html, &parsed_url)?;
+
+    Ok(FetchedPage { content, links })
 }
 
 /// Extract article content from HTML using readability algorithm.
-fn extract_article_content(html: &str, url: &str) -> Result<String, String> {
+fn extract_article_content(html: &str, parsed_url: &url::Url) -> Result<String, String> {
     use std::io::Cursor;
-
-    // Parse URL for readability extractor
-    let parsed_url = url::Url::parse(url).map_err(|e| format!("Invalid URL: {}", e))?;
 
     // Create a cursor from the HTML string for readability extractor
     let mut cursor = Cursor::new(html);
 
-    match readability::extractor::extract(&mut cursor, &parsed_url) {
+    match readability::extractor::extract(&mut cursor, parsed_url) {
         Ok(product) => {
             // Return the extracted article content
             Ok(product.content)

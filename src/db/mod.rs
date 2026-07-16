@@ -28,13 +28,25 @@ pub struct StoredPage {
     #[serde(default)]
     pub claims: Vec<String>,
     pub analysis: DocumentAnalysis,
+    /// Links to other pages on the same host, discovered on this page.
+    #[serde(default)]
+    pub internal_links: Vec<String>,
+    /// Links to other hosts, discovered on this page.
+    #[serde(default)]
+    pub external_links: Vec<String>,
     pub fetched_at: DateTime<Utc>,
     pub status: String,
 }
 
 impl StoredPage {
-    /// Build a stored page from a URL and its analysis result.
-    pub fn from_analysis(url: String, analysis: DocumentAnalysis) -> Self {
+    /// Build a stored page from a URL, its analysis result, and the links
+    /// discovered on the page.
+    pub fn from_analysis(
+        url: String,
+        analysis: DocumentAnalysis,
+        internal_links: Vec<String>,
+        external_links: Vec<String>,
+    ) -> Self {
         Self {
             url,
             title: analysis.title.clone(),
@@ -45,6 +57,8 @@ impl StoredPage {
             answers: analysis.answers.clone(),
             claims: analysis.claims.clone(),
             analysis,
+            internal_links,
+            external_links,
             fetched_at: Utc::now(),
             status: "indexed".to_string(),
         }
