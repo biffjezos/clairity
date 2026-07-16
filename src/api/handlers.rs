@@ -146,23 +146,36 @@ pub async fn analyze_handler(
         }
     };
 
+    let (internal_links, external_links) = discovered_links
+        .map(|links| (links.internal, links.external))
+        .unwrap_or_default();
+
     // Persist successful analyses of URL documents so they can be served from
-    // the cache and found via search. Discovered links are stored too, so a
-    // crawler can seed its queue from indexed pages.
+    // the cache and found via search.
     if parse_error.is_none() {
         if let (Some(url), Some(db)) = (&request.document.url, &state.db) {
-            let (internal_links, external_links) = discovered_links
-                .map(|links| (links.internal, links.external))
-                .unwrap_or_default();
             let page = StoredPage::from_analysis(
                 url.clone(),
                 parsed_result.clone(),
-                internal_links,
-                external_links,
+                internal_links.clone(),
+                external_links.clone(),
             );
             if let Err(e) = db.upsert(&page).await {
                 eprintln!("Failed to store analysis for {}: {}", url, e);
             }
+        }
+    }
+
+    // Feed discovered links into the crawl queue and mark this page as seen,
+    // so the background crawler bot can pick them up later.
+    if state.config.crawler.enabled {
+        if let Some(url) = &request.document.url {
+            state.crawl_queue.mark_seen(url);
+            state.crawl_queue.enqueue_links(
+                &internal_links,
+                &external_links,
+                state.config.crawler.scope,
+            );
         }
     }
 

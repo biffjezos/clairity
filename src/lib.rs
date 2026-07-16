@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod config;
+pub mod crawler;
 pub mod db;
 pub mod llm;
 pub mod models;
