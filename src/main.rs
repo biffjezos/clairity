@@ -5,13 +5,14 @@
 
 mod api;
 mod config;
+mod crawler;
 mod db;
 mod llm;
 mod models;
 mod preprocessing;
 mod prompt;
 
-use api::create_router;
+use api::{build_state, create_router};
 use std::net::SocketAddr;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -51,8 +52,10 @@ async fn main() {
         None
     };
 
-    // Build the router
-    let app = create_router(config, db);
+    // Build shared state (config + storage + in-memory crawl queue) and the router.
+    // A clone of `state` is kept for the background crawler bot (added in a later phase).
+    let state = build_state(config, db);
+    let app = create_router(state.clone());
 
     // Start the server
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
