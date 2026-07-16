@@ -8,5 +8,6 @@ pub mod crawler;
 pub mod db;
 pub mod llm;
 pub mod models;
+pub mod pipeline;
 pub mod preprocessing;
 pub mod prompt;

@@ -9,6 +9,7 @@ mod crawler;
 mod db;
 mod llm;
 mod models;
+mod pipeline;
 mod preprocessing;
 mod prompt;
 
@@ -53,9 +54,12 @@ async fn main() {
     };
 
     // Build shared state (config + storage + in-memory crawl queue) and the router.
-    // A clone of `state` is kept for the background crawler bot (added in a later phase).
     let state = build_state(config, db);
     let app = create_router(state.clone());
+
+    // Spawn the background crawler bot. It's a no-op unless CRAWLER_ENABLED=true
+    // and a database is configured (see crawler::bot::run).
+    tokio::spawn(crawler::bot::run(state.clone()));
 
     // Start the server
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
