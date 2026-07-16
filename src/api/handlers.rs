@@ -115,11 +115,13 @@ pub async fn analyze_handler(
     };
 
     // Parse the response as JSON
-    let (parsed_result, parse_error) = match serde_json::from_str::<DocumentAnalysis>(&response) {
+    let cleaned_response = clean_json_response(&response);
+    let (parsed_result, parse_error) = match serde_json::from_str::<DocumentAnalysis>(&cleaned_response) {
         Ok(parsed) => (parsed, None),
         Err(e) => {
             eprintln!("Failed to parse LLM response as JSON: {}", e);
-            eprintln!("Raw response: {}", &response);
+            eprintln!("Raw response (first 500 chars): {}", &response[..response.len().min(500)]);
+            eprintln!("Cleaned response (first 500 chars): {}", &cleaned_response[..cleaned_response.len().min(500)]);
             (
                 DocumentAnalysis::default(),
                 Some(format!("JSON parse error: {}", e)),
@@ -144,6 +146,25 @@ pub async fn analyze_handler(
     };
 
     (StatusCode::OK, Json(AnalysisResponse::Success(Box::new(result))))
+}
+
+/// Clean JSON response by removing markdown code fences and extra whitespace.
+fn clean_json_response(response: &str) -> String {
+    let mut cleaned = response.trim().to_string();
+
+    // Remove markdown code fences
+    if cleaned.starts_with("```json") {
+        cleaned = cleaned[7..].to_string();
+    } else if cleaned.starts_with("```") {
+        cleaned = cleaned[3..].to_string();
+    }
+
+    if cleaned.ends_with("```") {
+        cleaned = cleaned[..cleaned.len() - 3].to_string();
+    }
+
+    // Trim again after removing fences
+    cleaned.trim().to_string()
 }
 
 /// Fetch content from a URL.
