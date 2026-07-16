@@ -109,27 +109,37 @@ impl LlmBackend for OpenAiBackend {
         .map_err(|e| LlmError::api(e.to_string()))?;
 
         let status = response.status();
+        
+        // If the response is not successful, return the error message
         if !status.is_success() {
-            let error_msg = response
+            let error_body = response
                 .text()
                 .await
                 .unwrap_or_else(|_| "Unknown error".to_string());
             return Err(LlmError::api(format!(
-                "HTTP {}: {}",
-                status, error_msg
+                "OpenAI API returned error (HTTP {}): {}",
+                status, error_body
             )));
         }
 
-        let response_body: OpenAiResponse = response
-            .json()
-            .await
-            .map_err(|e| LlmError::parse(e.to_string()))?;
+        // Only try to parse as success response if status is 200
+        let response_body: OpenAiResponse = match response.json::<OpenAiResponse>().await {
+            Ok(body) => body,
+            Err(e) => {
+                // If parsing fails, get the raw text for debugging
+                let raw_text = response.text().await.unwrap_or_else(|_| "Empty response".to_string());
+                return Err(LlmError::parse(format!(
+                    "Failed to parse OpenAI response. Error: {}, Response: {}",
+                    e, raw_text
+                )));
+            }
+        };
 
         let content = response_body
             .choices
             .first()
             .map(|choice| choice.message.content.clone())
-            .ok_or_else(|| LlmError::backend("No content in response"))?;
+            .ok_or_else(|| LlmError::backend("No content in OpenAI response"))?;
 
         Ok(content)
     }
