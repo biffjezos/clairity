@@ -26,8 +26,9 @@ RUN cargo build --release
 FROM debian:stable-slim
 
 # Install runtime dependencies
+# Note: Using libssl3 instead of libssl1.1 (which is no longer in Debian stable)
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates libssl1.1 curl && \
+    apt-get install -y --no-install-recommends ca-certificates libssl3 curl && \
     rm -rf /var/lib/apt/lists/*
 
 # Create a non-root user for security
