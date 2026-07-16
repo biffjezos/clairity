@@ -1,53 +1,57 @@
 # Dockerfile for Clairity REST Service
-# Multi-stage build for smaller final image
+# Multi-stage build for production deployment on Railway
 
-# Build stage
+# ============================================================================
+# Build stage: Compile the Rust application
+# ============================================================================
 FROM rust:1.70-slim AS builder
 
-# Install build dependencies
-RUN apt-get update && apt-get install -y \
-    pkg-config \
-    libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
+# Install required build dependencies
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends pkg-config libssl-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+# Set up build directory
+WORKDIR /usr/src/clairity
 
 # Copy all source files
-WORKDIR /usr/src/clairity
 COPY . .
 
-# Build in release mode
+# Build the application in release mode
 RUN cargo build --release
 
-# Runtime stage
+# ============================================================================
+# Runtime stage: Minimal image with only the binary
+# ============================================================================
 FROM debian:stable-slim
 
 # Install runtime dependencies
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    libssl1.1 \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates libssl1.1 curl && \
+    rm -rf /var/lib/apt/lists/*
 
-# Create non-root user for security
-RUN useradd -r -u 1000 -g root appuser && \
+# Create a non-root user for security
+RUN groupadd -r appuser && \
+    useradd -r -g appuser -u 1000 appuser && \
     mkdir -p /home/appuser && \
-    chown appuser:root /home/appuser
+    chown appuser:appuser /home/appuser
 
-# Set up working directory
+# Set working directory
 WORKDIR /home/appuser
 
-# Copy binary from builder
-COPY --from=builder /usr/src/clairity/target/release/clairity /usr/local/bin/clairity
+# Copy the compiled binary from the builder stage
+COPY --from=builder --chown=appuser:appuser /usr/src/clairity/target/release/clairity /usr/local/bin/clairity
 
-# Copy all application files (including config, docs, etc.)
-COPY --chown=appuser:root . .
+# Copy all application files (config, docs, etc.)
+COPY --chown=appuser:appuser . .
 
-# Expose port
+# Expose the port the app runs on
 EXPOSE 3000
 
-# Health check
+# Health check endpoint
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD curl -f http://localhost:3000/health || exit 1
 
-# Run the application
+# Switch to non-root user and run
 USER appuser
 CMD ["clairity"]
