@@ -77,12 +77,13 @@ pub async fn analyze_handler(
     let response = match backend.analyze(&prompt, &cleaned_document, &request.analysis).await {
         Ok(res) => res,
         Err(e) => {
+            // Return the actual error message to help with debugging
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(AnalysisResponse::Error(
                     crate::models::AnalysisError::new(
                         format!("LLM error: {}", e),
-                        None,
+                        Some(format!("Backend: {:?}, Model: {}", backend.backend_type(), backend.model())),
                     ),
                 )),
             );
