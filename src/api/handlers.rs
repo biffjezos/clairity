@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::{
     config::AppConfig,
     llm::create_backend,
-    models::{AnalysisRequest, AnalysisResponse, AnalysisResult, DocumentAnalysis, Document},
+    models::{AnalysisRequest, AnalysisResponse, AnalysisResult, DocumentAnalysis, Document, DebugInfo},
     preprocessing::Preprocessor,
     prompt::PromptBuilder,
 };
@@ -114,45 +114,33 @@ pub async fn analyze_handler(
         }
     };
 
-    // Parse the response (JSON or TOML)
-    // For now, we'll create a basic DocumentAnalysis with the raw response
-    // In a real implementation, we would:
-    // 1. Parse the response into DocumentAnalysis
-    // 2. Validate required fields
-    // 3. Convert to the requested output format
-    
-    // Try to parse as JSON first
-    let parsed_result = if let Ok(parsed) = serde_json::from_str::<DocumentAnalysis>(&response) {
-        parsed
-    } else {
-        // If parsing fails, create a basic result with the raw response
-        // This is a placeholder for the actual parsing logic
-        DocumentAnalysis {
-            title: None,
-            summary: None,
-            r#type: None,
-            questions: vec![],
-            answers: vec![],
-            unanswered: vec![],
-            claims: vec![],
-            problems: Default::default(),
-            solves: vec![],
-            raises: vec![],
-            entities: Default::default(),
-            stance: None,
-            confidence: None,
-            assumptions: vec![],
-            prerequisites: vec![],
-            methods: vec![],
-            results: vec![],
-            limitations: vec![],
-            meta: Default::default(),
+    // Parse the response as JSON
+    let (parsed_result, parse_error) = match serde_json::from_str::<DocumentAnalysis>(&response) {
+        Ok(parsed) => (parsed, None),
+        Err(e) => {
+            eprintln!("Failed to parse LLM response as JSON: {}", e);
+            eprintln!("Raw response: {}", &response);
+            (
+                DocumentAnalysis::default(),
+                Some(format!("JSON parse error: {}", e)),
+            )
         }
+    };
+
+    let debug_info = if request.debug {
+        Some(DebugInfo {
+            llm_response: response.clone(),
+            parse_success: parse_error.is_none(),
+            parse_error,
+        })
+    } else {
+        None
     };
 
     let result = AnalysisResult {
         status: "success".to_string(),
         result: parsed_result,
+        debug: debug_info,
     };
 
     (StatusCode::OK, Json(AnalysisResponse::Success(Box::new(result))))
