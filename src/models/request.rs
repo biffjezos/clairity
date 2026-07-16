@@ -23,12 +23,16 @@ pub struct AnalysisRequest {
 /// The document to be analyzed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document {
-    /// Raw text of the document.
+    /// Raw text of the document (optional if url is provided).
+    #[serde(default)]
     pub text: String,
+    /// Optional URL to fetch the document from.
+    #[serde(default)]
+    pub url: Option<String>,
     /// Optional format hint (e.g., "html", "markdown", "txt").
     #[serde(default)]
     pub format: Option<String>,
-    /// Optional metadata (e.g., URL, author).
+    /// Optional metadata (e.g., author, source).
     #[serde(default)]
     pub metadata: HashMap<String, String>,
 }

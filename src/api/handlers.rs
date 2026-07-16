@@ -24,8 +24,31 @@ pub async fn health_handler() -> impl IntoResponse {
 /// Handler for the `/analyze` endpoint.
 pub async fn analyze_handler(
     State(config): State<Arc<AppConfig>>,
-    Json(request): Json<AnalysisRequest>,
+    Json(mut request): Json<AnalysisRequest>,
 ) -> impl IntoResponse {
+    // Fetch content from URL if provided
+    if let Some(url) = &request.document.url {
+        match fetch_url_content(url).await {
+            Ok(content) => {
+                request.document.text = content;
+                if request.document.format.is_none() {
+                    request.document.format = Some("html".to_string());
+                }
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(AnalysisResponse::Error(
+                        crate::models::AnalysisError::new(
+                            format!("Failed to fetch URL: {}", e),
+                            None,
+                        ),
+                    )),
+                );
+            }
+        }
+    }
+
     // Validate the request
     if request.document.text.is_empty() {
         return (
@@ -69,6 +92,7 @@ pub async fn analyze_handler(
     // Update the document with cleaned text
     let cleaned_document = Document {
         text: cleaned_text,
+        url: request.document.url.clone(),
         format: request.document.format.clone(),
         metadata: request.document.metadata.clone(),
     };
@@ -132,4 +156,24 @@ pub async fn analyze_handler(
     };
 
     (StatusCode::OK, Json(AnalysisResponse::Success(Box::new(result))))
+}
+
+/// Fetch content from a URL.
+async fn fetch_url_content(url: &str) -> Result<String, String> {
+    let client = reqwest::Client::new();
+    let response = client
+        .get(url)
+        .header("User-Agent", "Clairity/1.0")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch URL: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}: {}", response.status(), url));
+    }
+
+    response
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read response body: {}", e))
 }
