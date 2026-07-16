@@ -85,6 +85,17 @@ impl LlmBackend for AnthropicBackend {
             }],
         };
 
+        eprintln!(
+            "Anthropic backend: model={}, api_key_len={}, api_key_start={}",
+            self.model,
+            self.api_key.len(),
+            if self.api_key.len() > 10 {
+                &self.api_key[..10]
+            } else {
+                "too short"
+            }
+        );
+
         let response = tokio::time::timeout(
             self.timeout,
             self.client
