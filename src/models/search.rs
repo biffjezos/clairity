@@ -61,3 +61,10 @@ pub struct PagesResponse {
     pub count: usize,
     pub pages: Vec<PageOverview>,
 }
+
+/// Query parameters accepted by `DELETE /pages`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeletePageQuery {
+    /// The exact URL of the page to remove from the index.
+    pub url: String,
+}

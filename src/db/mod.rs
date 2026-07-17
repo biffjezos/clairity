@@ -140,6 +140,16 @@ impl Store {
             .map_err(|e| format!("Failed to query page: {}", e))
     }
 
+    /// Delete a page by URL. Returns whether a page was actually removed.
+    pub async fn delete_by_url(&self, url: &str) -> Result<bool, String> {
+        let result = self
+            .pages
+            .delete_one(doc! { "url": url })
+            .await
+            .map_err(|e| format!("Failed to delete page: {}", e))?;
+        Ok(result.deleted_count > 0)
+    }
+
     /// List indexed pages, most recently fetched first. Unlike `search`,
     /// this doesn't require a text query - it's a plain overview/browse.
     pub async fn list_pages(&self, limit: i64, skip: u64) -> Result<Vec<StoredPage>, String> {

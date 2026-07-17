@@ -12,8 +12,9 @@ use crate::{
     auth::IssueError,
     db::StoredPage,
     models::{
-        AnalysisError, AnalysisRequest, AnalysisResponse, AnalysisResult, DebugInfo, PageOverview,
-        PagesQuery, PagesResponse, SearchQuery, SearchResponse, SearchResult,
+        AnalysisError, AnalysisRequest, AnalysisResponse, AnalysisResult, DebugInfo,
+        DeletePageQuery, PageOverview, PagesQuery, PagesResponse, SearchQuery, SearchResponse,
+        SearchResult,
     },
     pipeline,
 };
@@ -232,6 +233,49 @@ pub async fn pages_handler(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(AnalysisResponse::Error(AnalysisError::new(
                 format!("Failed to list pages: {}", e),
+                None,
+            ))),
+        )
+            .into_response(),
+    }
+}
+
+/// Handler for the `DELETE /pages` endpoint: removes a single indexed page
+/// by exact URL. Useful for cleaning up junk that shouldn't have been
+/// crawled (e.g. infrastructure-injected links like Cloudflare's `/cdn-cgi/`).
+pub async fn delete_page_handler(
+    State(state): State<SharedState>,
+    Query(params): Query<DeletePageQuery>,
+) -> impl IntoResponse {
+    let Some(db) = &state.db else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(AnalysisResponse::Error(AnalysisError::new(
+                "Cannot delete: no database configured",
+                None,
+            ))),
+        )
+            .into_response();
+    };
+
+    match db.delete_by_url(&params.url).await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"status": "success", "deleted": params.url})),
+        )
+            .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(AnalysisResponse::Error(AnalysisError::new(
+                "No indexed page found with that URL",
+                None,
+            ))),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(AnalysisResponse::Error(AnalysisError::new(
+                format!("Failed to delete page: {}", e),
                 None,
             ))),
         )
