@@ -248,8 +248,8 @@ impl QdrantStore {
 
         let parsed: QueryResponse = serde_json::from_str(&body).map_err(|e| {
             format!(
-                "Failed to parse Qdrant search response: {} - body: {}",
-                e, body
+                "Failed to parse Qdrant search response: {} - HTTP status: {} - body: {:?}",
+                e, status, body
             )
         })?;
 

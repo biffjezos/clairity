@@ -431,6 +431,7 @@ pub async fn rebuild_queue_handler(State(state): State<SharedState>) -> impl Int
 /// exactly where it left off.
 pub async fn pause_crawler_handler(State(state): State<SharedState>) -> impl IntoResponse {
     state.crawl_queue.pause();
+    persist_crawler_paused(&state, true).await;
     state.events.push("(admin)", "crawler paused", None);
     Redirect::to("/admin")
 }
@@ -438,8 +439,21 @@ pub async fn pause_crawler_handler(State(state): State<SharedState>) -> impl Int
 /// `POST /api/admin/crawler/resume`: resume a paused crawler bot.
 pub async fn resume_crawler_handler(State(state): State<SharedState>) -> impl IntoResponse {
     state.crawl_queue.resume();
+    persist_crawler_paused(&state, false).await;
     state.events.push("(admin)", "crawler resumed", None);
     Redirect::to("/admin")
+}
+
+/// Persist the pause/resume toggle so it survives a restart/redeploy -
+/// otherwise `CrawlQueue::paused` (in-memory only) would silently reset to
+/// "running" every time, regardless of what an admin had deliberately set.
+async fn persist_crawler_paused(state: &SharedState, paused: bool) {
+    let Some(db) = &state.db else { return };
+    let mut settings = db.load_settings().await.unwrap_or_default();
+    settings.crawler_paused = paused;
+    if let Err(e) = db.save_settings(&settings).await {
+        eprintln!("Failed to persist crawler pause state: {}", e);
+    }
 }
 
 /// `GET /admin/settings`: seeding controls (with the force-reindex/
@@ -522,6 +536,12 @@ pub async fn update_settings_handler(
     Form(form): Form<SettingsForm>,
 ) -> impl IntoResponse {
     if let Some(db) = &state.db {
+        // Preserve crawler_paused as-is - it's not a field on this form
+        // (it's set via the separate pause/resume admin buttons), so a
+        // fresh Settings literal built purely from form fields would
+        // otherwise silently reset it to false on every settings save.
+        let crawler_paused = db.load_settings().await.unwrap_or_default().crawler_paused;
+
         let allowed_languages = form
             .allowed_languages
             .split(',')
@@ -549,6 +569,7 @@ pub async fn update_settings_handler(
             max_content_words: form.max_content_words,
             oversized_document_action,
             search_mode,
+            crawler_paused,
         };
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save settings: {}", e);
