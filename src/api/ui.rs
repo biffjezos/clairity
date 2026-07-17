@@ -85,9 +85,20 @@ pub async fn ui_handler(
 
     let results: Vec<UiResult> = if has_query {
         if let Some(db) = &state.db {
-            match db.search(&trimmed, 20).await {
-                Ok(pages) => pages
+            match db.search(&trimmed, 60).await {
+                Ok(mut pages) => {
+                    pages.sort_by(|a, b| {
+                        let score_a = a.score.unwrap_or(1.0)
+                            * crate::api::handlers::quality_multiplier(&a.analysis);
+                        let score_b = b.score.unwrap_or(1.0)
+                            * crate::api::handlers::quality_multiplier(&b.analysis);
+                        score_b
+                            .partial_cmp(&score_a)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    pages
                     .into_iter()
+                    .take(20)
                     .map(|page| UiResult {
                         url: page.url,
                         title: page.title.unwrap_or_else(|| "Untitled".to_string()),
@@ -109,7 +120,8 @@ pub async fn ui_handler(
                             Some(page.analysis.entities.authors.join(", "))
                         },
                     })
-                    .collect(),
+                    .collect()
+                }
                 Err(e) => {
                     eprintln!("UI search failed: {}", e);
                     Vec::new()

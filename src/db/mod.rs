@@ -36,6 +36,12 @@ pub struct StoredPage {
     pub external_links: Vec<String>,
     pub fetched_at: DateTime<Utc>,
     pub status: String,
+    /// MongoDB's text relevance score. Only present when this page came
+    /// back from `search()` - `None` for lookups by URL, listings, etc.
+    /// Skipped on serialization so `upsert` never writes a `score: null`
+    /// field into the stored document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
 }
 
 impl StoredPage {
@@ -61,6 +67,7 @@ impl StoredPage {
             external_links,
             fetched_at: Utc::now(),
             status: "indexed".to_string(),
+            score: None,
         }
     }
 }
@@ -111,8 +118,18 @@ impl Store {
             .options(IndexOptions::builder().unique(true).build())
             .build();
 
+        self.pages
+            .create_index(unique_url_index)
+            .await
+            .map_err(|e| format!("Failed to create url index: {}", e))?;
+
+        // MongoDB allows only one text index per collection. If an earlier
+        // version of this index (missing `url`) already exists, creating
+        // the new one fails with an option conflict - drop the old one
+        // and retry rather than erroring out permanently.
         let text_index = IndexModel::builder()
             .keys(doc! {
+                "url": "text",
                 "title": "text",
                 "summary": "text",
                 "questions": "text",
@@ -121,14 +138,17 @@ impl Store {
             })
             .build();
 
-        self.pages
-            .create_index(unique_url_index)
-            .await
-            .map_err(|e| format!("Failed to create url index: {}", e))?;
-        self.pages
-            .create_index(text_index)
-            .await
-            .map_err(|e| format!("Failed to create text index: {}", e))?;
+        if let Err(e) = self.pages.create_index(text_index.clone()).await {
+            tracing::warn!(
+                "Failed to create text index ({}), dropping any existing text index and retrying",
+                e
+            );
+            self.drop_existing_text_index().await;
+            self.pages
+                .create_index(text_index)
+                .await
+                .map_err(|e| format!("Failed to create text index after retry: {}", e))?;
+        }
 
         let unique_pattern_index = IndexModel::builder()
             .keys(doc! { "pattern": 1 })
@@ -140,6 +160,33 @@ impl Store {
             .map_err(|e| format!("Failed to create pattern index: {}", e))?;
 
         Ok(())
+    }
+
+    /// Find and drop whatever text index currently exists on `pages`, if
+    /// any. MongoDB's text indexes all collapse to the same internal key
+    /// shape (`_fts`/`_ftsx`) regardless of which fields they cover, so
+    /// this is how we detect one without knowing its generated name ahead
+    /// of time.
+    async fn drop_existing_text_index(&self) {
+        let mut cursor = match self.pages.list_indexes().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("Failed to list indexes while looking for text index: {}", e);
+                return;
+            }
+        };
+
+        while let Ok(Some(index)) = cursor.try_next().await {
+            if index.keys.get("_fts").is_some() {
+                if let Some(name) = index.options.as_ref().and_then(|o| o.name.clone()) {
+                    if let Err(e) = self.pages.drop_index(name.clone()).await {
+                        tracing::warn!("Failed to drop old text index '{}': {}", name, e);
+                    } else {
+                        tracing::info!("Dropped old text index '{}'", name);
+                    }
+                }
+            }
+        }
     }
 
     /// Add a crawl exclusion pattern. A no-op (not an error) if it already exists.
@@ -275,8 +322,21 @@ impl Store {
             .map_err(|e| format!("Failed to count pages: {}", e))
     }
 
-    /// Full-text search over indexed pages, ranked by relevance.
+    /// Full-text search over indexed pages, ranked by relevance. Falls
+    /// back to a substring match (url/title/summary) when the text index
+    /// finds nothing - `$text` only matches whole words/stems, so a
+    /// partial word, a slug fragment, or something oddly tokenized would
+    /// otherwise silently return zero results even when it's obviously in
+    /// the data.
     pub async fn search(&self, query: &str, limit: i64) -> Result<Vec<StoredPage>, String> {
+        let results = self.text_search(query, limit).await?;
+        if !results.is_empty() {
+            return Ok(results);
+        }
+        self.substring_search(query, limit).await
+    }
+
+    async fn text_search(&self, query: &str, limit: i64) -> Result<Vec<StoredPage>, String> {
         let filter = doc! { "$text": { "$search": query } };
         // A projection containing only the $meta score field puts MongoDB
         // into inclusion mode, silently dropping every other field (title,
@@ -308,6 +368,36 @@ impl Store {
             .limit(limit)
             .await
             .map_err(|e| format!("Failed to search pages: {}", e))?;
+
+        let mut results = Vec::new();
+        while let Some(page) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read search results: {}", e))?
+        {
+            results.push(page);
+        }
+        Ok(results)
+    }
+
+    /// Case-insensitive substring match against url/title/summary, used
+    /// when `text_search` finds nothing.
+    async fn substring_search(&self, query: &str, limit: i64) -> Result<Vec<StoredPage>, String> {
+        let pattern = regex::escape(query);
+        let filter = doc! {
+            "$or": [
+                { "url": { "$regex": &pattern, "$options": "i" } },
+                { "title": { "$regex": &pattern, "$options": "i" } },
+                { "summary": { "$regex": &pattern, "$options": "i" } },
+            ]
+        };
+
+        let mut cursor = self
+            .pages
+            .find(filter)
+            .limit(limit)
+            .await
+            .map_err(|e| format!("Failed to search pages (substring fallback): {}", e))?;
 
         let mut results = Vec::new();
         while let Some(page) = cursor
