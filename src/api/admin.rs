@@ -120,17 +120,29 @@ pub struct ExclusionForm {
 #[derive(Debug, Deserialize)]
 pub struct SeedForm {
     pub urls: String,
+    /// Which of the two submit buttons was clicked: "force" re-indexes
+    /// already-indexed URLs from scratch, anything else (the default,
+    /// "skip") leaves them alone.
+    #[serde(default)]
+    pub mode: String,
 }
 
 /// `POST /admin/seed`: parse one or more URLs (one per line, or
-/// comma-separated) out of a textarea, and queue whichever aren't already
-/// indexed or excluded. Doesn't call the LLM itself - it just seeds the
-/// crawl queue; the background crawler bot (already running on its own
-/// timer, see CRAWLER_ENABLED) picks queued URLs up on its next ticks.
+/// comma-separated) out of a textarea, and queue whichever aren't excluded.
+/// Doesn't call the LLM itself - it just seeds the crawl queue; the
+/// background crawler bot (already running on its own timer, see
+/// CRAWLER_ENABLED) picks queued URLs up on its next ticks.
+///
+/// In "skip" mode (default), a URL already present in the index is left
+/// alone. In "force" mode, an already-indexed URL is deleted first (so the
+/// crawler's own already-indexed check doesn't just skip it again) and its
+/// in-memory seen-state is cleared, so it gets fetched and analyzed fresh.
 pub async fn seed_handler(
     State(state): State<SharedState>,
     Form(form): Form<SeedForm>,
 ) -> impl IntoResponse {
+    let force = form.mode == "force";
+
     let candidates: Vec<String> = form
         .urls
         .split(|c: char| c == '\n' || c == '\r' || c == ',')
@@ -160,21 +172,31 @@ pub async fn seed_handler(
         }
         if let Some(db) = &state.db {
             if matches!(db.find_by_url(&normalized).await, Ok(Some(_))) {
-                continue; // Already indexed - nothing new to do.
+                if !force {
+                    continue; // Already indexed - nothing new to do.
+                }
+                if let Err(e) = db.delete_by_url(&normalized).await {
+                    tracing::warn!("Failed to delete {} for forced re-index: {}", normalized, e);
+                }
             }
         }
         to_queue.push(normalized);
     }
 
-    let queued = state.crawl_queue.seed(&to_queue);
+    let queued = if force {
+        state.crawl_queue.force_seed(&to_queue)
+    } else {
+        state.crawl_queue.seed(&to_queue)
+    };
 
     state.events.push(
         "(admin)",
-        "seeded queue",
+        if force { "seeded queue (force re-index)" } else { "seeded queue" },
         Some(format!(
-            "{} queued, {} skipped (already indexed, excluded, or invalid) of {} submitted",
+            "{} queued, {} skipped (excluded or invalid{}) of {} submitted",
             queued,
             candidates.len() - queued,
+            if force { "" } else { ", or already indexed" },
             candidates.len()
         )),
     );

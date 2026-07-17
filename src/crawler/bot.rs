@@ -27,6 +27,19 @@ pub async fn run(state: SharedState) {
         return;
     };
 
+    // The crawl queue is in-memory only and doesn't survive a restart -
+    // rebuild it from links already captured on indexed pages, so a deploy
+    // doesn't silently lose whatever was queued but not yet processed
+    // (this used to require a manual "rebuild queue" click in /admin).
+    match crate::crawler::rebuild_queue_from_index(&state).await {
+        Ok((indexed, queued)) => tracing::info!(
+            "Startup queue rebuild: {} indexed pages scanned, {} URLs queued",
+            indexed,
+            queued
+        ),
+        Err(e) => tracing::warn!("Startup queue rebuild failed: {}", e),
+    }
+
     tracing::info!(
         "Crawler bot starting: interval={}s, scope={:?}, max_indexed_pages={}",
         state.config.crawler.interval_secs,
@@ -70,6 +83,17 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
     if crate::crawler::is_excluded(&url, &exclusions) {
         tracing::info!("Skipping {} (matches an admin exclusion pattern)", url);
         state.events.push(url.as_str(), "skipped: excluded", None);
+        return Ok(());
+    }
+
+    // Check the DB directly, not just the in-memory seen-list: the queue
+    // and seen-list don't survive a restart, so a URL can end up queued
+    // again (e.g. rediscovered as a link, or re-seeded) while it's already
+    // indexed. Checking here - before any fetch or LLM call - guarantees
+    // an already-indexed page is never re-processed regardless of whether
+    // the in-memory seen-list happens to know about it.
+    if matches!(db.find_by_url(&url).await, Ok(Some(_))) {
+        state.events.push(url.as_str(), "skipped: already indexed", None);
         return Ok(());
     }
 

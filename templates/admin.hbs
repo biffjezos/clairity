@@ -93,12 +93,16 @@
               <label for="seed-urls" class="form-label hero-tagline small mb-1">Seed new URLs to crawl</label>
               <textarea id="seed-urls" name="urls" class="form-control form-control-sm mb-2" rows="3"
                         placeholder="https://example.com/article-one&#10;https://example.com/article-two"></textarea>
-              <button class="btn btn-search btn-sm" type="submit">Add to queue</button>
+              <div class="btn-group" role="group">
+                <button class="btn btn-search btn-sm" type="submit" name="mode" value="skip">Add to queue (skip already indexed)</button>
+                <button class="btn btn-outline-warning btn-sm" type="submit" name="mode" value="force">Add to queue (force re-index)</button>
+              </div>
             </form>
             <p class="hero-tagline small mb-0 mt-2">
-              One URL per line (or comma-separated). Already-indexed and excluded URLs are skipped. This
-              only queues them - the crawler bot above (when enabled) picks them up on its own schedule,
-              no separate "start" needed.
+              One URL per line (or comma-separated). Excluded URLs are always skipped. "Skip already
+              indexed" leaves existing pages alone; "force re-index" deletes and re-crawls them from
+              scratch. Either way this only queues them - the crawler bot above (when enabled) picks
+              them up on its own schedule, no separate "start" needed.
             </p>
           </div>
         </div>

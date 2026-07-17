@@ -24,8 +24,9 @@ pub struct RequestStats {
     pub pages_failed: AtomicU64,
 }
 
-/// A point-in-time snapshot of `RequestStats`, suitable for serializing.
-#[derive(Debug, Clone, Serialize)]
+/// A point-in-time snapshot of `RequestStats`, suitable for serializing (or
+/// persisting - see `Store::load_stats`/`save_stats`).
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct RequestStatsSnapshot {
     pub analyze_requests: u64,
     pub search_requests: u64,
@@ -48,6 +49,38 @@ impl RequestStats {
             pages_indexed: self.pages_indexed.load(Ordering::Relaxed),
             pages_skipped: self.pages_skipped.load(Ordering::Relaxed),
             pages_failed: self.pages_failed.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Seed the counters from a previously-persisted snapshot (see
+    /// `Store::load_stats`), so a restart resumes counting instead of
+    /// starting back at zero.
+    pub fn restore(&self, snapshot: &RequestStatsSnapshot) {
+        self.analyze_requests.store(snapshot.analyze_requests, Ordering::Relaxed);
+        self.search_requests.store(snapshot.search_requests, Ordering::Relaxed);
+        self.tokens_issued.store(snapshot.tokens_issued, Ordering::Relaxed);
+        self.pages_indexed.store(snapshot.pages_indexed, Ordering::Relaxed);
+        self.pages_skipped.store(snapshot.pages_skipped, Ordering::Relaxed);
+        self.pages_failed.store(snapshot.pages_failed, Ordering::Relaxed);
+    }
+}
+
+/// How often to flush the in-memory counters to the database.
+const STATS_FLUSH_INTERVAL_SECS: u64 = 30;
+
+/// Periodically persist request counters to the database's `meta`
+/// collection, so a restart resumes counting instead of resetting to zero.
+/// No-op if no database is configured.
+pub async fn run_stats_flush_loop(state: crate::api::SharedState) {
+    let Some(db) = state.db.clone() else {
+        return;
+    };
+
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(STATS_FLUSH_INTERVAL_SECS));
+    loop {
+        interval.tick().await;
+        if let Err(e) = db.save_stats(&state.stats.snapshot()).await {
+            tracing::warn!("Failed to persist request stats: {}", e);
         }
     }
 }

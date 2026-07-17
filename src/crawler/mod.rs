@@ -173,6 +173,32 @@ impl CrawlQueue {
         }
         added
     }
+
+    /// Like `seed`, but for a forced re-index: clears each URL from the
+    /// seen-list first, so a URL crawled earlier in this process's lifetime
+    /// (and therefore still marked seen) gets dequeued and processed again
+    /// instead of being silently skipped. Still avoids adding the same URL
+    /// twice within the same call or on top of what's already queued.
+    pub fn force_seed(&self, urls: &[String]) -> usize {
+        let mut todo = self.todo.lock().unwrap();
+        let mut seen = self.seen.lock().unwrap();
+        let mut already_queued: HashSet<String> = todo.iter().cloned().collect();
+
+        let mut added = 0;
+        for url in urls {
+            seen.remove(url);
+            if todo.len() >= MAX_QUEUE_SIZE {
+                break;
+            }
+            if already_queued.contains(url) {
+                continue;
+            }
+            todo.push_back(url.clone());
+            already_queued.insert(url.clone());
+            added += 1;
+        }
+        added
+    }
 }
 
 impl Default for CrawlQueue {
@@ -258,6 +284,17 @@ mod tests {
         let urls = strings(&["https://a.com/1", "https://a.com/2", "https://a.com/2"]);
         assert_eq!(queue.seed(&urls), 1);
         assert_eq!(queue.queue_len(), 1);
+    }
+
+    #[test]
+    fn force_seed_bypasses_seen_but_not_already_queued() {
+        let queue = CrawlQueue::new();
+        queue.mark_seen("https://a.com/1");
+
+        let urls = strings(&["https://a.com/1", "https://a.com/2", "https://a.com/2"]);
+        assert_eq!(queue.force_seed(&urls), 2);
+        assert_eq!(queue.queue_len(), 2);
+        assert!(!queue.is_seen("https://a.com/1"));
     }
 
     #[test]
