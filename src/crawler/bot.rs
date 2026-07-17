@@ -217,7 +217,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String) -> Result<(), S
         format: Some("html".to_string()),
         metadata: Default::default(),
     };
-    let cleaned_document = pipeline::preprocess_document(&document, None);
+    let mut cleaned_document = pipeline::preprocess_document(&document, None);
 
     // Pages with too little extracted content (after stripping HTML) are
     // usually overview/listing/category pages rather than real articles -
@@ -266,6 +266,53 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String) -> Result<(), S
             state.config.crawler.scope,
         );
         return Ok(());
+    }
+
+    if pipeline::exceeds_word_limit(word_count, settings.max_content_words) {
+        if settings.oversized_document_action == "truncate" {
+            state.events.push(
+                url.as_str(),
+                "truncated for size",
+                Some(format!("{} words -> {}", word_count, settings.max_content_words)),
+            );
+            cleaned_document.text =
+                pipeline::truncate_to_word_limit(&cleaned_document.text, settings.max_content_words);
+        } else {
+            tracing::info!(
+                "Skipping {} ({} words, over max_content_words={}) - storing as link_only, queuing its links",
+                url,
+                word_count,
+                settings.max_content_words
+            );
+            state.stats.pages_skipped.fetch_add(1, Ordering::Relaxed);
+            state.events.push(
+                url.as_str(),
+                "skipped: oversized document",
+                Some(format!("{} words > max {}", word_count, settings.max_content_words)),
+            );
+
+            let page = StoredPage::from_analysis(
+                canonical_url.clone(),
+                DocumentAnalysis::default(),
+                fetched.links.internal.clone(),
+                fetched.links.external.clone(),
+                &settings,
+            );
+            match db.upsert(&page).await {
+                Ok(()) => state.events.push(url.as_str(), "stored in db (link_only)", None),
+                Err(e) => {
+                    tracing::warn!("Failed to store oversized page {}: {}", canonical_url, e);
+                    state.events.push(url.as_str(), "store failed", Some(e));
+                }
+            }
+
+            state.crawl_queue.enqueue_links(
+                &fetched.links.internal,
+                &fetched.links.external,
+                state.config.crawler.scope,
+            );
+            return Ok(());
+        }
     }
 
     state.events.push(url.as_str(), "analyzing", None);

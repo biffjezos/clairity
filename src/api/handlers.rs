@@ -456,10 +456,67 @@ pub async fn analyze_handler(
         );
     }
 
-    let cleaned_document = pipeline::preprocess_document(
+    let mut cleaned_document = pipeline::preprocess_document(
         &request.document,
         Some(request.processing.strip_markup.clone()),
     );
+
+    let settings = if let Some(db) = &state.db {
+        db.load_settings().await.unwrap_or_default()
+    } else {
+        crate::db::Settings::default()
+    };
+
+    let word_count = cleaned_document.text.split_whitespace().count();
+    if pipeline::exceeds_word_limit(word_count, settings.max_content_words) {
+        if settings.oversized_document_action == "truncate" {
+            state.events.push(
+                event_subject.as_str(),
+                "truncated for size",
+                Some(format!("{} words -> {}", word_count, settings.max_content_words)),
+            );
+            cleaned_document.text =
+                pipeline::truncate_to_word_limit(&cleaned_document.text, settings.max_content_words);
+        } else {
+            state.events.push(
+                event_subject.as_str(),
+                "rejected: oversized document",
+                Some(format!("{} words > max {}", word_count, settings.max_content_words)),
+            );
+
+            // Still store a link_only stub keyed by URL (if there is one),
+            // so a repeat request for the same oversized URL is served
+            // from that record instead of re-fetching and re-rejecting it
+            // every time - same reasoning as the crawler's own handling.
+            if let (Some(url), Some(db)) = (&request.document.url, &state.db) {
+                let (internal_links, external_links) = discovered_links
+                    .as_ref()
+                    .map(|links| (links.internal.clone(), links.external.clone()))
+                    .unwrap_or_default();
+                let page = StoredPage::from_analysis(
+                    url.clone(),
+                    crate::models::DocumentAnalysis::default(),
+                    internal_links,
+                    external_links,
+                    &settings,
+                );
+                if let Err(e) = db.upsert(&page).await {
+                    eprintln!("Failed to store oversized page {}: {}", url, e);
+                }
+            }
+
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(AnalysisResponse::Error(AnalysisError::new(
+                    format!(
+                        "Document has {} words, exceeding the configured limit of {}. Analysis was skipped rather than run on a partial document - configure this in /admin/settings.",
+                        word_count, settings.max_content_words
+                    ),
+                    None,
+                ))),
+            );
+        }
+    }
 
     state.events.push(event_subject.as_str(), "analyzing", None);
     let outcome = match pipeline::run_analysis(&state.config.llm, &cleaned_document, &request.analysis)

@@ -44,7 +44,7 @@ impl Preprocessor {
         let text = &document.text;
         let format = document.format.as_deref();
 
-        let cleaned = match mode {
+        match mode {
             StripMarkupMode::True => self.strip_markup(text),
             StripMarkupMode::False => text.clone(),
             StripMarkupMode::Auto => {
@@ -54,15 +54,14 @@ impl Preprocessor {
                     text.clone()
                 }
             }
-        };
-
-        // Truncate to max 50KB to avoid sending huge documents
-        // ~50KB is roughly 10k-15k tokens which is reasonable
-        if cleaned.len() > 50_000 {
-            cleaned[..50_000].to_string() + "\n\n[Document truncated - exceeded 50KB limit]"
-        } else {
-            cleaned
         }
+
+        // Oversized-document handling (word-count limit, skip-or-truncate)
+        // lives downstream in the pipeline - see
+        // pipeline::exceeds_word_limit/truncate_to_word_limit and
+        // Settings::max_content_words/oversized_document_action - not here.
+        // This used to also byte-slice at 50KB, which could panic if that
+        // offset fell inside a multi-byte UTF-8 character.
     }
 
     /// Check if the text appears to be HTML.

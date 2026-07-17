@@ -85,6 +85,45 @@
 
           <hr class="my-3">
 
+          <div class="row g-3">
+            <div class="col-md-6">
+              <label for="max-content-words" class="form-label hero-tagline small mb-1">
+                Max words in an extracted document
+              </label>
+              <input type="number" min="0" step="1" id="max-content-words"
+                     name="max_content_words" class="form-control form-control-sm"
+                     value="{{max_content_words}}">
+              <p class="hero-tagline small mb-0 mt-1">
+                0 = unlimited. Otherwise, a document whose cleaned text exceeds this many words is
+                handled per the choice on the right instead of being analyzed as-is.
+              </p>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label hero-tagline small mb-1 d-block">
+                When a document is over the limit
+              </label>
+              <div class="form-check">
+                <input type="radio" class="form-check-input" id="oversized-skip"
+                       name="oversized_document_action" value="skip"
+                       {{#unless oversized_action_is_truncate}}checked{{/unless}}>
+                <label class="form-check-label hero-tagline small" for="oversized-skip">
+                  Skip analysis (recommended) - store as <code>link_only</code>, keep its links, spend no
+                  LLM call on a document too big to judge reliably.
+                </label>
+              </div>
+              <div class="form-check">
+                <input type="radio" class="form-check-input" id="oversized-truncate"
+                       name="oversized_document_action" value="truncate"
+                       {{#if oversized_action_is_truncate}}checked{{/if}}>
+                <label class="form-check-label hero-tagline small" for="oversized-truncate">
+                  Truncate to the word limit and analyze the partial document anyway.
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <hr class="my-3">
+
           <div class="form-check">
             <input type="checkbox" class="form-check-input" id="random-order" name="random_order"
                    value="true" {{#if random_order}}checked{{/if}}>
