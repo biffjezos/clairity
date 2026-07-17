@@ -178,6 +178,7 @@ pub async fn search_handler(
                 .into_iter()
                 .map(|page| SearchResult {
                     caveats: caveats_from_analysis(&page.analysis),
+                    authors: page.analysis.entities.authors.clone(),
                     url: page.url,
                     title: page.title,
                     summary: page.summary,
@@ -234,6 +235,7 @@ pub async fn pages_handler(
                 .into_iter()
                 .map(|page| PageOverview {
                     caveats: caveats_from_analysis(&page.analysis),
+                    authors: page.analysis.entities.authors.clone(),
                     url: page.url,
                     title: page.title,
                     summary: page.summary,

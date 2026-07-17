@@ -145,7 +145,11 @@ pub struct Problems {
 /// Entities section of the analysis.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Entities {
-    /// All people mentioned.
+    /// The document's own author(s) (byline), if identifiable. Distinct
+    /// from `people` - authors are not repeated there.
+    #[serde(default)]
+    pub authors: Vec<String>,
+    /// All people mentioned (excluding the document's own author(s)).
     #[serde(default)]
     pub people: Vec<String>,
     /// Inferred owner (from pronouns or metadata).

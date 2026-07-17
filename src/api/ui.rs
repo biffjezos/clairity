@@ -35,6 +35,7 @@ struct UiResult {
     topic: Option<String>,
     confidence_pct: Option<i64>,
     caveat: Option<String>,
+    authors: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,6 +103,11 @@ pub async fn ui_handler(
                             .first()
                             .or_else(|| page.analysis.meta.warnings.first())
                             .cloned(),
+                        authors: if page.analysis.entities.authors.is_empty() {
+                            None
+                        } else {
+                            Some(page.analysis.entities.authors.join(", "))
+                        },
                     })
                     .collect(),
                 Err(e) => {
@@ -185,6 +191,7 @@ mod tests {
                 topic: Some("technology".to_string()),
                 confidence_pct: Some(85),
                 caveat: Some("No empirical evidence provided.".to_string()),
+                authors: Some("Jane Doe".to_string()),
             }],
         };
 
