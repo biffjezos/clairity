@@ -10,6 +10,7 @@ use mongodb::options::{ClientOptions, IndexOptions};
 use mongodb::{Client, Collection, IndexModel};
 use serde::{Deserialize, Serialize};
 
+use crate::admin::RequestStatsSnapshot;
 use crate::config::DbConfig;
 use crate::models::DocumentAnalysis;
 
@@ -117,7 +118,14 @@ pub struct ExcludedPattern {
 pub struct Store {
     pages: Collection<StoredPage>,
     excluded_patterns: Collection<ExcludedPattern>,
+    /// Small collection of singleton documents for things that don't fit
+    /// `pages`/`excluded_patterns` - currently just the persisted request
+    /// counters (see `load_stats`/`save_stats`).
+    meta: Collection<mongodb::bson::Document>,
 }
+
+/// `_id` of the persisted request-counters document in the `meta` collection.
+const STATS_DOC_ID: &str = "request_stats";
 
 impl Store {
     /// Connect to MongoDB and ensure required indexes exist.
@@ -134,13 +142,86 @@ impl Store {
         let pages: Collection<StoredPage> = database.collection("pages");
         let excluded_patterns: Collection<ExcludedPattern> =
             database.collection("excluded_patterns");
+        let meta: Collection<mongodb::bson::Document> = database.collection("meta");
 
         let store = Self {
             pages,
             excluded_patterns,
+            meta,
         };
         store.ensure_indexes().await?;
+        store.backfill_untitled_status().await;
         Ok(store)
+    }
+
+    /// Load the persisted request counters, if any (defaults to all zero
+    /// for a fresh database).
+    pub async fn load_stats(&self) -> Result<RequestStatsSnapshot, String> {
+        let doc = self
+            .meta
+            .find_one(doc! { "_id": STATS_DOC_ID })
+            .await
+            .map_err(|e| format!("Failed to load stats: {}", e))?;
+        let Some(doc) = doc else {
+            return Ok(RequestStatsSnapshot::default());
+        };
+        Ok(RequestStatsSnapshot {
+            analyze_requests: doc.get_i64("analyze_requests").unwrap_or(0) as u64,
+            search_requests: doc.get_i64("search_requests").unwrap_or(0) as u64,
+            tokens_issued: doc.get_i64("tokens_issued").unwrap_or(0) as u64,
+            pages_indexed: doc.get_i64("pages_indexed").unwrap_or(0) as u64,
+            pages_skipped: doc.get_i64("pages_skipped").unwrap_or(0) as u64,
+            pages_failed: doc.get_i64("pages_failed").unwrap_or(0) as u64,
+        })
+    }
+
+    /// Persist the current request counters, overwriting whatever was
+    /// stored before.
+    pub async fn save_stats(&self, stats: &RequestStatsSnapshot) -> Result<(), String> {
+        self.meta
+            .update_one(
+                doc! { "_id": STATS_DOC_ID },
+                doc! { "$set": {
+                    "analyze_requests": stats.analyze_requests as i64,
+                    "search_requests": stats.search_requests as i64,
+                    "tokens_issued": stats.tokens_issued as i64,
+                    "pages_indexed": stats.pages_indexed as i64,
+                    "pages_skipped": stats.pages_skipped as i64,
+                    "pages_failed": stats.pages_failed as i64,
+                } },
+            )
+            .upsert(true)
+            .await
+            .map_err(|e| format!("Failed to save stats: {}", e))?;
+        Ok(())
+    }
+
+    /// Correct any page stored before the "no title -> link_only" rule
+    /// existed: a page with no title but `status: "indexed"` (from an
+    /// older version of `StoredPage::from_analysis`) would still show up
+    /// in search results. Downgrades those to `link_only` so the rule
+    /// holds for the whole index, not just pages analyzed going forward.
+    /// Safe to run on every startup - a no-op once nothing matches.
+    /// Best-effort: logged, not fatal, if it fails.
+    async fn backfill_untitled_status(&self) {
+        let result = self
+            .pages
+            .update_many(
+                doc! { "title": mongodb::bson::Bson::Null, "status": STATUS_INDEXED },
+                doc! { "$set": { "status": STATUS_LINK_ONLY } },
+            )
+            .await;
+
+        match result {
+            Ok(r) if r.modified_count > 0 => {
+                tracing::info!(
+                    "Backfilled {} untitled page(s) from indexed to link_only",
+                    r.modified_count
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("Failed to backfill untitled page status: {}", e),
+        }
     }
 
     /// Create the unique URL index and the text search index if they don't exist.

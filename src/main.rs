@@ -57,11 +57,23 @@ async fn main() {
 
     // Build shared state (config + storage + in-memory crawl queue) and the router.
     let state = build_state(config, db);
+
+    // Restore persisted request counters, if any, so a restart resumes
+    // counting instead of dropping back to zero.
+    if let Some(db) = &state.db {
+        match db.load_stats().await {
+            Ok(snapshot) => state.stats.restore(&snapshot),
+            Err(e) => tracing::warn!("Failed to load persisted request stats: {}", e),
+        }
+    }
+
     let app = create_router(state.clone());
 
     // Spawn the background crawler bot. It's a no-op unless CRAWLER_ENABLED=true
     // and a database is configured (see crawler::bot::run).
     tokio::spawn(crawler::bot::run(state.clone()));
+    // Periodically persist request counters back to the database.
+    tokio::spawn(admin::run_stats_flush_loop(state.clone()));
 
     // Start the server
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
