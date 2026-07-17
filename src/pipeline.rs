@@ -21,10 +21,18 @@ pub struct FetchedPage {
     pub final_url: String,
 }
 
-/// Fetch a URL, extract its internal/external links from the raw HTML, then
-/// extract article content using readability (falling back to scraper, then
-/// raw tag-stripped HTML).
-pub async fn fetch_url_content(url: &str) -> Result<FetchedPage, String> {
+/// The raw HTTP response body of a fetched URL, plus the canonical
+/// (post-redirect, normalized) URL it actually came from. Split out from
+/// `process_html`/`fetch_url_content` so callers can log a word count for
+/// the raw download itself, before readability extraction runs.
+pub struct FetchedHtml {
+    pub html: String,
+    pub resolved_url: url::Url,
+}
+
+/// Fetch a URL's raw HTML body, following redirects. Doesn't do any content
+/// extraction - see `process_html` for that.
+pub async fn fetch_html(url: &str) -> Result<FetchedHtml, String> {
     let client = reqwest::Client::new();
     let response = client
         .get(url)
@@ -46,17 +54,24 @@ pub async fn fetch_url_content(url: &str) -> Result<FetchedPage, String> {
         .await
         .map_err(|e| format!("Failed to read response body: {}", e))?;
 
+    Ok(FetchedHtml { html, resolved_url })
+}
+
+/// Extract internal/external links from already-fetched HTML, then extract
+/// article content using readability (falling back to scraper, then raw
+/// tag-stripped HTML).
+pub fn process_html(fetched: &FetchedHtml) -> Result<FetchedPage, String> {
     // Extract links from the raw HTML before readability strips everything
     // down to article content, resolving relative links against the actual
     // (post-redirect) location of the page.
-    let links = extract_links(&html, &resolved_url);
+    let links = extract_links(&fetched.html, &fetched.resolved_url);
 
-    let content = extract_article_content(&html, &resolved_url)?;
+    let content = extract_article_content(&fetched.html, &fetched.resolved_url)?;
 
     Ok(FetchedPage {
         content,
         links,
-        final_url: resolved_url.to_string(),
+        final_url: fetched.resolved_url.to_string(),
     })
 }
 

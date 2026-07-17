@@ -379,12 +379,39 @@ pub async fn analyze_handler(
     let mut discovered_links: Option<crate::preprocessing::links::LinkSet> = None;
     if let Some(url) = &request.document.url {
         state.events.push(event_subject.as_str(), "fetching page", None);
-        match pipeline::fetch_url_content(url).await {
+        let fetched_html = match pipeline::fetch_html(url).await {
+            Ok(f) => f,
+            Err(e) => {
+                state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
+                state
+                    .events
+                    .push(event_subject.as_str(), "fetch failed", Some(e.clone()));
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(AnalysisResponse::Error(
+                        crate::models::AnalysisError::new(
+                            format!("Failed to fetch URL: {}", e),
+                            None,
+                        ),
+                    )),
+                );
+            }
+        };
+        state.events.push(
+            event_subject.as_str(),
+            "fetched page",
+            Some(format!(
+                "{} words",
+                fetched_html.html.split_whitespace().count()
+            )),
+        );
+
+        match pipeline::process_html(&fetched_html) {
             Ok(fetched) => {
                 state.events.push(
                     event_subject.as_str(),
                     "extracted content",
-                    Some(format!("{} chars", fetched.content.len())),
+                    Some(format!("{} words", fetched.content.split_whitespace().count())),
                 );
                 request.document.text = fetched.content;
                 if request.document.format.is_none() {
@@ -398,14 +425,16 @@ pub async fn analyze_handler(
             }
             Err(e) => {
                 state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
-                state
-                    .events
-                    .push(event_subject.as_str(), "fetch failed", Some(e.clone()));
+                state.events.push(
+                    event_subject.as_str(),
+                    "content extraction failed",
+                    Some(e.clone()),
+                );
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(AnalysisResponse::Error(
                         crate::models::AnalysisError::new(
-                            format!("Failed to fetch URL: {}", e),
+                            format!("Failed to extract content: {}", e),
                             None,
                         ),
                     )),
