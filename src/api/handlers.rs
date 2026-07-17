@@ -64,7 +64,7 @@ fn client_id(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Handler for the `POST /token` endpoint: issues a short-lived bearer
+/// Handler for the `POST /api/token` endpoint: issues a short-lived bearer
 /// token for calling `/analyze` and `/search`.
 pub async fn token_handler(State(state): State<SharedState>, headers: HeaderMap) -> impl IntoResponse {
     if !state.config.auth.enabled {

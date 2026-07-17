@@ -1,8 +1,8 @@
 //! Authentication middleware for the Clairity API.
 //!
-//! Gates `/analyze` and `/search` behind a bearer token (issued via
-//! `POST /token`) and enforces a per-token request quota. Also checks the
-//! `Origin` header against `ALLOWED_ORIGIN` when the header is present.
+//! Gates `/api/analyze` and `/api/search` behind a bearer token (issued via
+//! `POST /api/token`) and enforces a per-token request quota. Also checks
+//! the `Origin` header against `ALLOWED_ORIGIN` when the header is present.
 //! Entirely inert unless `API_AUTH_ENABLED=true`.
 
 use axum::{
@@ -65,7 +65,7 @@ pub async fn require_api_auth(
     let Some(token) = token else {
         return error_response(
             StatusCode::UNAUTHORIZED,
-            "Missing bearer token. Obtain one from POST /token.",
+            "Missing bearer token. Obtain one from POST /api/token.",
         );
     };
 
@@ -82,7 +82,7 @@ pub async fn require_api_auth(
         }
         Err(TokenError::Expired) => error_response(
             StatusCode::UNAUTHORIZED,
-            "Access token expired. Obtain a new one from POST /token.",
+            "Access token expired. Obtain a new one from POST /api/token.",
         ),
         Err(TokenError::QuotaExceeded) => error_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -92,7 +92,7 @@ pub async fn require_api_auth(
 }
 
 /// Require HTTP Basic Auth matching `ADMIN_EMAIL`/`ADMIN_TOKEN` for
-/// `/admin/*` routes.
+/// `/api/admin/*` routes.
 ///
 /// Returns 404 (not 401) if the admin area isn't configured at all, so its
 /// existence isn't revealed to unauthenticated probing. When it IS

@@ -8,6 +8,7 @@ pub mod bot;
 
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::config::CrawlScope;
@@ -78,6 +79,9 @@ pub async fn rebuild_queue_from_index(
 pub struct CrawlQueue {
     todo: Mutex<VecDeque<String>>,
     seen: Mutex<HashMap<String, DateTime<Utc>>>,
+    /// When true, the bot's tick loop skips processing entirely (queue
+    /// contents are untouched, just frozen) until resumed.
+    paused: AtomicBool,
 }
 
 impl CrawlQueue {
@@ -85,7 +89,20 @@ impl CrawlQueue {
         Self {
             todo: Mutex::new(VecDeque::new()),
             seen: Mutex::new(HashMap::new()),
+            paused: AtomicBool::new(false),
         }
+    }
+
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::Relaxed);
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     /// Mark a URL as seen (visited, errored, or otherwise handled).
@@ -128,6 +145,48 @@ impl CrawlQueue {
     /// Pop the next URL to crawl, if any.
     pub fn dequeue(&self) -> Option<String> {
         self.todo.lock().unwrap().pop_front()
+    }
+
+    /// Pop up to `max` URLs, each from a distinct domain (host), preserving
+    /// FIFO order among what's selected. Anything skipped (a same-domain
+    /// duplicate this round, or an unparseable URL) stays in the queue in
+    /// its original relative order for next time.
+    ///
+    /// With `max == 1` this is exactly equivalent to `dequeue()` - the
+    /// existing one-page-per-tick behavior - since domain grouping only
+    /// matters once more than one slot is available. `max > 1` is how
+    /// MAX_CONCURRENT_DOMAINS lets several different sites get crawled in
+    /// the same tick without any one of them being crawled more than once
+    /// per tick.
+    pub fn dequeue_batch_distinct_domains(&self, max: usize) -> Vec<String> {
+        let mut todo = self.todo.lock().unwrap();
+        if max == 0 {
+            return Vec::new();
+        }
+
+        let mut selected = Vec::with_capacity(max);
+        let mut selected_hosts: HashSet<String> = HashSet::new();
+        let mut remainder = VecDeque::with_capacity(todo.len());
+
+        while let Some(url) = todo.pop_front() {
+            if selected.len() >= max {
+                remainder.push_back(url);
+                continue;
+            }
+            let host = url::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_string()));
+            match host {
+                Some(h) if !selected_hosts.contains(&h) => {
+                    selected_hosts.insert(h);
+                    selected.push(url);
+                }
+                _ => remainder.push_back(url),
+            }
+        }
+
+        *todo = remainder;
+        selected
     }
 
     /// Current queue length.
@@ -295,6 +354,56 @@ mod tests {
         assert_eq!(queue.force_seed(&urls), 2);
         assert_eq!(queue.queue_len(), 2);
         assert!(!queue.is_seen("https://a.com/1"));
+    }
+
+    #[test]
+    fn dequeue_batch_with_max_one_matches_plain_dequeue() {
+        let queue = CrawlQueue::new();
+        let urls = strings(&["https://a.com/1", "https://a.com/2", "https://b.com/1"]);
+        queue.seed(&urls);
+
+        let batch = queue.dequeue_batch_distinct_domains(1);
+        assert_eq!(batch, vec!["https://a.com/1".to_string()]);
+        assert_eq!(queue.queue_len(), 2);
+    }
+
+    #[test]
+    fn dequeue_batch_picks_one_url_per_distinct_domain() {
+        let queue = CrawlQueue::new();
+        let urls = strings(&[
+            "https://a.com/1",
+            "https://a.com/2",
+            "https://b.com/1",
+            "https://c.com/1",
+        ]);
+        queue.seed(&urls);
+
+        let batch = queue.dequeue_batch_distinct_domains(2);
+        assert_eq!(batch, vec!["https://a.com/1".to_string(), "https://b.com/1".to_string()]);
+        // a.com/2 stayed behind (same-domain dup this round), c.com/1 stayed
+        // behind (past the max), both preserved for next time.
+        assert_eq!(queue.queue_len(), 2);
+        assert_eq!(queue.dequeue().as_deref(), Some("https://a.com/2"));
+        assert_eq!(queue.dequeue().as_deref(), Some("https://c.com/1"));
+    }
+
+    #[test]
+    fn dequeue_batch_returns_fewer_than_max_when_queue_is_short() {
+        let queue = CrawlQueue::new();
+        queue.seed(&strings(&["https://a.com/1"]));
+
+        assert_eq!(queue.dequeue_batch_distinct_domains(5).len(), 1);
+        assert_eq!(queue.queue_len(), 0);
+    }
+
+    #[test]
+    fn pause_and_resume_toggle_is_paused() {
+        let queue = CrawlQueue::new();
+        assert!(!queue.is_paused());
+        queue.pause();
+        assert!(queue.is_paused());
+        queue.resume();
+        assert!(!queue.is_paused());
     }
 
     #[test]

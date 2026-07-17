@@ -51,29 +51,64 @@ pub async fn run(state: SharedState) {
 
     loop {
         interval.tick().await;
-        if let Err(e) = crawl_one(&state, &db).await {
-            tracing::warn!("Crawler tick failed: {}", e);
+
+        if state.crawl_queue.is_paused() {
+            continue;
+        }
+
+        let indexed_count = match db.count().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("Crawler tick failed to count indexed pages: {}", e);
+                continue;
+            }
+        };
+        if indexed_count >= state.config.crawler.max_indexed_pages {
+            tracing::debug!(
+                "Crawler paused: {} pages indexed, at MAX_INDEXED_PAGES={}",
+                indexed_count,
+                state.config.crawler.max_indexed_pages
+            );
+            continue;
+        }
+
+        let max_concurrent_domains = db
+            .load_settings()
+            .await
+            .map(|s| s.max_concurrent_domains)
+            .unwrap_or(1);
+
+        let batch = state
+            .crawl_queue
+            .dequeue_batch_distinct_domains(max_concurrent_domains);
+        if batch.is_empty() {
+            continue;
+        }
+
+        // Process this tick's batch (one URL per distinct domain)
+        // concurrently, then wait for all of them before the next tick -
+        // bounds how many crawls are ever in flight at once to
+        // max_concurrent_domains.
+        let handles: Vec<_> = batch
+            .into_iter()
+            .map(|url| {
+                let state = state.clone();
+                let db = db.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = crawl_one(&state, &db, url.clone()).await {
+                        tracing::warn!("Crawler tick failed for {}: {}", url, e);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            let _ = handle.await;
         }
     }
 }
 
-/// Process a single tick: pop one URL from the queue, analyze it, and store
-/// the result, respecting the max-indexed-pages safeguard.
-async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
-    let indexed_count = db.count().await?;
-    if indexed_count >= state.config.crawler.max_indexed_pages {
-        tracing::debug!(
-            "Crawler paused: {} pages indexed, at MAX_INDEXED_PAGES={}",
-            indexed_count,
-            state.config.crawler.max_indexed_pages
-        );
-        return Ok(());
-    }
-
-    let Some(url) = state.crawl_queue.dequeue() else {
-        return Ok(()); // Nothing queued this tick.
-    };
-
+/// Process a single already-dequeued URL: analyze it and store the result.
+async fn crawl_one(state: &SharedState, db: &Store, url: String) -> Result<(), String> {
     if state.crawl_queue.is_seen(&url) {
         return Ok(());
     }
@@ -130,7 +165,12 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
     state.events.push(
         url.as_str(),
         "extracted content",
-        Some(format!("{} words", fetched.content.split_whitespace().count())),
+        Some(format!(
+            "{} words, {} internal / {} external links found",
+            fetched.content.split_whitespace().count(),
+            fetched.links.internal.len(),
+            fetched.links.external.len(),
+        )),
     );
 
     // Use the post-redirect, normalized URL as the identity key from here
@@ -144,6 +184,7 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
 
     // Drop excluded links before they can ever reach the queue, regardless
     // of which branch below ends up enqueueing them.
+    let links_before_exclusion = fetched.links.internal.len() + fetched.links.external.len();
     fetched
         .links
         .internal
@@ -152,6 +193,15 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
         .links
         .external
         .retain(|link| !crate::crawler::is_excluded(link, &exclusions));
+    let dropped_by_exclusion =
+        links_before_exclusion - (fetched.links.internal.len() + fetched.links.external.len());
+    if dropped_by_exclusion > 0 {
+        state.events.push(
+            url.as_str(),
+            "links dropped by exclusion rules",
+            Some(format!("{} of {}", dropped_by_exclusion, links_before_exclusion)),
+        );
+    }
 
     let document = Document {
         text: fetched.content,

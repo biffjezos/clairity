@@ -126,6 +126,28 @@ pub struct Store {
 
 /// `_id` of the persisted request-counters document in the `meta` collection.
 const STATS_DOC_ID: &str = "request_stats";
+/// `_id` of the persisted settings document in the `meta` collection.
+const SETTINGS_DOC_ID: &str = "settings";
+
+/// Admin-configurable runtime settings, persisted in the `meta` collection
+/// so they survive a restart (see `Store::load_settings`/`save_settings`).
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// How many distinct domains the crawler bot may process concurrently
+    /// per tick. 1 (the default) reproduces the original behavior - one
+    /// URL, whichever domain it's from, per tick. N > 1 lets up to N
+    /// different domains be crawled in the same tick, each still touched
+    /// at most once per tick (i.e. at most once per CRAWL_INTERVAL_SECS).
+    pub max_concurrent_domains: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            max_concurrent_domains: 1,
+        }
+    }
+}
 
 impl Store {
     /// Connect to MongoDB and ensure required indexes exist.
@@ -193,6 +215,40 @@ impl Store {
             .upsert(true)
             .await
             .map_err(|e| format!("Failed to save stats: {}", e))?;
+        Ok(())
+    }
+
+    /// Load admin-configurable runtime settings, if any (defaults if
+    /// nothing's been saved yet).
+    pub async fn load_settings(&self) -> Result<Settings, String> {
+        let doc = self
+            .meta
+            .find_one(doc! { "_id": SETTINGS_DOC_ID })
+            .await
+            .map_err(|e| format!("Failed to load settings: {}", e))?;
+        let Some(doc) = doc else {
+            return Ok(Settings::default());
+        };
+        Ok(Settings {
+            max_concurrent_domains: doc
+                .get_i64("max_concurrent_domains")
+                .unwrap_or(1)
+                .max(1) as usize,
+        })
+    }
+
+    /// Persist admin-configurable runtime settings.
+    pub async fn save_settings(&self, settings: &Settings) -> Result<(), String> {
+        self.meta
+            .update_one(
+                doc! { "_id": SETTINGS_DOC_ID },
+                doc! { "$set": {
+                    "max_concurrent_domains": settings.max_concurrent_domains as i64,
+                } },
+            )
+            .upsert(true)
+            .await
+            .map_err(|e| format!("Failed to save settings: {}", e))?;
         Ok(())
     }
 
