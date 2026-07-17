@@ -17,9 +17,18 @@ use crate::models::DocumentAnalysis;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredPage {
     pub url: String,
+    /// Note the `#[serde(default)]` on these `Option` fields: without it,
+    /// serde requires the key to be *present* (even as explicit `null`) or
+    /// deserialization fails outright - a narrow projection that omits the
+    /// key entirely would otherwise error on every row instead of just
+    /// leaving the field `None`.
+    #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default)]
     pub r#type: Option<String>,
+    #[serde(default)]
     pub topic: Option<String>,
     #[serde(default)]
     pub questions: Vec<String>,
@@ -363,24 +372,33 @@ impl Store {
     /// "economics, capitalism"), not a clean single category - this splits
     /// on commas, trims, and counts each part separately so badges are
     /// individual topics rather than raw multi-value strings.
+    ///
+    /// Queries through a raw `Document` view of the collection rather than
+    /// the typed `StoredPage` one: a projection this narrow (`topic` only)
+    /// omits every other field, including required ones like `url` and
+    /// `analysis` - deserializing that into `StoredPage` would fail on
+    /// every row (most of its fields aren't `#[serde(default)]`), silently
+    /// leaving this always empty.
     pub async fn topic_counts(&self, limit: usize) -> Result<Vec<(String, u64)>, String> {
-        let mut cursor = self
-            .pages
+        let raw: Collection<mongodb::bson::Document> = self.pages.clone_with_type();
+        let mut cursor = raw
             .find(doc! {
                 "topic": { "$ne": mongodb::bson::Bson::Null },
                 "status": STATUS_INDEXED,
             })
-            .projection(doc! { "topic": 1 })
+            .projection(doc! { "topic": 1, "_id": 0 })
             .await
             .map_err(|e| format!("Failed to fetch topics: {}", e))?;
 
         let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-        while let Some(page) = cursor
+        while let Some(doc) = cursor
             .try_next()
             .await
             .map_err(|e| format!("Failed to read topics: {}", e))?
         {
-            let Some(topic) = page.topic else { continue };
+            let Some(topic) = doc.get_str("topic").ok() else {
+                continue;
+            };
             for part in topic.split(',') {
                 let part = part.trim().to_lowercase();
                 if !part.is_empty() {
@@ -559,5 +577,28 @@ mod tests {
         };
         let page = StoredPage::from_analysis("https://a.com".to_string(), analysis, vec![], vec![]);
         assert_eq!(page.status, STATUS_LINK_ONLY);
+    }
+
+    #[test]
+    fn stored_page_deserializes_when_optional_string_keys_are_entirely_missing() {
+        // Simulates what a narrow projection (e.g. `{"topic": 1}`) returns:
+        // a document where `title`/`summary`/`type`/`topic` aren't merely
+        // null, they're absent as keys. Without `#[serde(default)]` on
+        // those fields, this fails to deserialize at all - which is
+        // exactly what silently emptied out the topic badges.
+        let doc = mongodb::bson::doc! {
+            "url": "https://a.com",
+            "questions": [],
+            "answers": [],
+            "claims": [],
+            "analysis": mongodb::bson::to_bson(&DocumentAnalysis::default()).unwrap(),
+            "internal_links": [],
+            "external_links": [],
+            "fetched_at": Utc::now().to_rfc3339(),
+            "status": "indexed",
+        };
+        let page: StoredPage = mongodb::bson::from_document(doc).expect("should deserialize");
+        assert_eq!(page.title, None);
+        assert_eq!(page.topic, None);
     }
 }
