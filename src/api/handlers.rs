@@ -359,6 +359,18 @@ pub async fn analyze_handler(
 ) -> impl IntoResponse {
     state.stats.analyze_requests.fetch_add(1, Ordering::Relaxed);
 
+    // Normalize the URL before it's used as an identity key anywhere
+    // (cache lookup, storage, crawl-queue seen-marking) - otherwise
+    // cosmetic differences like a duplicate trailing slash produce
+    // duplicate index entries for the same page.
+    if let Some(url) = &request.document.url {
+        if let Ok(parsed) = url::Url::parse(url) {
+            request.document.url = Some(
+                crate::preprocessing::links::normalize_url(&parsed).to_string(),
+            );
+        }
+    }
+
     let event_subject = request
         .document
         .url

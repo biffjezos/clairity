@@ -21,12 +21,43 @@ pub struct LinkSet {
 /// non-content (or worse, repeatedly hits Cloudflare's own infrastructure).
 const EXCLUDED_PATH_PREFIXES: &[&str] = &["/cdn-cgi/"];
 
+/// Canonicalize a URL for use as an identity key: collapses duplicate
+/// slashes in the path and strips a trailing slash (except for the root
+/// path `/`). Without this, `/post/` and `/post//` - which almost every
+/// server treats as the same resource - get indexed as two separate
+/// pages, wasting an LLM call re-analyzing what's already indexed.
+pub fn normalize_url(url: &Url) -> Url {
+    let mut normalized = url.clone();
+
+    let mut collapsed = String::with_capacity(url.path().len());
+    let mut prev_was_slash = false;
+    for c in url.path().chars() {
+        if c == '/' {
+            if !prev_was_slash {
+                collapsed.push(c);
+            }
+            prev_was_slash = true;
+        } else {
+            collapsed.push(c);
+            prev_was_slash = false;
+        }
+    }
+    if collapsed.len() > 1 && collapsed.ends_with('/') {
+        collapsed.pop();
+    }
+
+    normalized.set_path(&collapsed);
+    normalized
+}
+
 /// Extract all `<a href>` links from raw HTML, resolved against `base` and
 /// classified as internal (same host as `base`) or external.
 ///
 /// Non-http(s) schemes (mailto:, tel:, javascript:) are dropped, links
-/// matching `EXCLUDED_PATH_PREFIXES` are dropped, and fragments are
-/// stripped so `#section` anchors don't look like distinct crawl targets.
+/// matching `EXCLUDED_PATH_PREFIXES` are dropped, fragments are stripped
+/// so `#section` anchors don't look like distinct crawl targets, and URLs
+/// are normalized (see `normalize_url`) so cosmetic differences like a
+/// duplicate trailing slash don't produce duplicate crawl targets.
 pub fn extract_links(html: &str, base: &Url) -> LinkSet {
     let document = Html::parse_document(html);
     let selector = match Selector::parse("a[href]") {
@@ -59,6 +90,7 @@ pub fn extract_links(html: &str, base: &Url) -> LinkSet {
         }
 
         resolved.set_fragment(None);
+        let resolved = normalize_url(&resolved);
 
         let url_string = resolved.to_string();
         if !seen.insert(url_string.clone()) {
@@ -81,6 +113,42 @@ mod tests {
 
     fn base() -> Url {
         Url::parse("https://example.com/articles/one").unwrap()
+    }
+
+    #[test]
+    fn normalize_url_collapses_duplicate_trailing_slashes() {
+        let url = Url::parse("https://example.com/blog/post//").unwrap();
+        assert_eq!(normalize_url(&url).as_str(), "https://example.com/blog/post");
+    }
+
+    #[test]
+    fn normalize_url_strips_single_trailing_slash() {
+        let url = Url::parse("https://example.com/blog/post/").unwrap();
+        assert_eq!(normalize_url(&url).as_str(), "https://example.com/blog/post");
+    }
+
+    #[test]
+    fn normalize_url_preserves_root_path() {
+        let url = Url::parse("https://example.com/").unwrap();
+        assert_eq!(normalize_url(&url).as_str(), "https://example.com/");
+    }
+
+    #[test]
+    fn normalize_url_collapses_internal_duplicate_slashes() {
+        let url = Url::parse("https://example.com/blog//post").unwrap();
+        assert_eq!(normalize_url(&url).as_str(), "https://example.com/blog/post");
+    }
+
+    #[test]
+    fn extract_links_dedupes_cosmetically_different_urls() {
+        let html = r#"
+            <a href="/post/">A</a>
+            <a href="/post//">Same page, malformed link</a>
+        "#;
+
+        let links = extract_links(html, &base());
+        assert_eq!(links.internal.len(), 1);
+        assert_eq!(links.internal[0], "https://example.com/post");
     }
 
     #[test]
