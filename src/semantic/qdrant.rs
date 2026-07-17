@@ -53,20 +53,32 @@ struct DeletePointsRequest {
     points: Vec<u64>,
 }
 
+/// Request body for the modern Query API (`/points/query`), which
+/// replaces the older `/points/search` (still documented, but returns an
+/// empty body on at least some Qdrant Cloud clusters - the field is named
+/// `query`, not `vector`, unlike the old endpoint).
 #[derive(Debug, Serialize)]
-struct SearchRequest {
-    vector: Vec<f32>,
+struct QueryRequest {
+    query: Vec<f32>,
     limit: u64,
     with_payload: bool,
 }
 
+/// The Query API nests results one level deeper than the old `/points/search`
+/// did: `{"result": {"points": [...]}}`, not `{"result": [...]}` - matches
+/// Qdrant's own client SDKs doing `query_points(...).points`.
 #[derive(Debug, Deserialize)]
-struct SearchResponse {
-    result: Vec<SearchResultPoint>,
+struct QueryResponse {
+    result: QueryResult,
 }
 
 #[derive(Debug, Deserialize)]
-struct SearchResultPoint {
+struct QueryResult {
+    points: Vec<ScoredPoint>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScoredPoint {
     score: f32,
     /// Defensive: `Option` (with a default for a fully-missing key) rather
     /// than a required field, in case Qdrant ever returns `null` or omits
@@ -74,11 +86,11 @@ struct SearchResultPoint {
     /// deserialization for the *entire* response, silently losing every
     /// other result in the batch along with it.
     #[serde(default)]
-    payload: Option<SearchResultPayload>,
+    payload: Option<ScoredPointPayload>,
 }
 
 #[derive(Debug, Deserialize)]
-struct SearchResultPayload {
+struct ScoredPointPayload {
     url: Option<String>,
 }
 
@@ -206,14 +218,14 @@ impl QdrantStore {
     /// Nearest-neighbor search: returns `(url, similarity)` pairs, most
     /// similar first.
     pub async fn search(&self, vector: Vec<f32>, limit: u64) -> Result<Vec<(String, f32)>, String> {
-        let request = SearchRequest {
-            vector,
+        let request = QueryRequest {
+            query: vector,
             limit,
             with_payload: true,
         };
         let response = self
             .client
-            .post(format!("{}/points/search", self.collection_url()))
+            .post(format!("{}/points/query", self.collection_url()))
             .header("api-key", &self.api_key)
             .json(&request)
             .send()
@@ -234,7 +246,7 @@ impl QdrantStore {
             return Err(format!("Qdrant search HTTP {}: {}", status, body));
         }
 
-        let parsed: SearchResponse = serde_json::from_str(&body).map_err(|e| {
+        let parsed: QueryResponse = serde_json::from_str(&body).map_err(|e| {
             format!(
                 "Failed to parse Qdrant search response: {} - body: {}",
                 e, body
@@ -243,6 +255,7 @@ impl QdrantStore {
 
         Ok(parsed
             .result
+            .points
             .into_iter()
             .filter_map(|point| {
                 let url = point.payload?.url?;
