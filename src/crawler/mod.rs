@@ -17,6 +17,17 @@ use crate::config::CrawlScope;
 /// realistically be crawled.
 const MAX_QUEUE_SIZE: usize = 10_000;
 
+/// Whether `url` matches any admin-configured exclusion pattern (simple
+/// case-insensitive substring match against the full URL - deliberately
+/// unstructured so a pattern can be a domain, a path segment, or anything
+/// else an admin recognizes as junk).
+pub fn is_excluded(url: &str, patterns: &[String]) -> bool {
+    let url_lower = url.to_lowercase();
+    patterns
+        .iter()
+        .any(|p| !p.trim().is_empty() && url_lower.contains(&p.to_lowercase()))
+}
+
 /// In-memory crawl queue plus a seen-list (URL -> when it was marked seen).
 pub struct CrawlQueue {
     todo: Mutex<VecDeque<String>>,
@@ -96,6 +107,24 @@ mod tests {
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn is_excluded_matches_substrings_case_insensitively() {
+        let patterns = strings(&["wp-admin", "OTHERDOMAIN.com"]);
+
+        assert!(is_excluded(
+            "https://example.com/wp-admin/edit.php",
+            &patterns
+        ));
+        assert!(is_excluded("https://otherdomain.com/page", &patterns));
+        assert!(!is_excluded("https://example.com/articles/1", &patterns));
+    }
+
+    #[test]
+    fn is_excluded_ignores_blank_patterns() {
+        let patterns = strings(&["", "   "]);
+        assert!(!is_excluded("https://example.com/anything", &patterns));
     }
 
     #[test]

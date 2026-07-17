@@ -65,10 +65,19 @@ impl StoredPage {
     }
 }
 
+/// An admin-configured pattern: any candidate crawl URL containing this
+/// substring (case-insensitive) is never queued.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExcludedPattern {
+    pub pattern: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// MongoDB-backed store for indexed pages.
 #[derive(Clone)]
 pub struct Store {
     pages: Collection<StoredPage>,
+    excluded_patterns: Collection<ExcludedPattern>,
 }
 
 impl Store {
@@ -84,8 +93,13 @@ impl Store {
 
         let database = client.database(&config.database);
         let pages: Collection<StoredPage> = database.collection("pages");
+        let excluded_patterns: Collection<ExcludedPattern> =
+            database.collection("excluded_patterns");
 
-        let store = Self { pages };
+        let store = Self {
+            pages,
+            excluded_patterns,
+        };
         store.ensure_indexes().await?;
         Ok(store)
     }
@@ -116,7 +130,65 @@ impl Store {
             .await
             .map_err(|e| format!("Failed to create text index: {}", e))?;
 
+        let unique_pattern_index = IndexModel::builder()
+            .keys(doc! { "pattern": 1 })
+            .options(IndexOptions::builder().unique(true).build())
+            .build();
+        self.excluded_patterns
+            .create_index(unique_pattern_index)
+            .await
+            .map_err(|e| format!("Failed to create pattern index: {}", e))?;
+
         Ok(())
+    }
+
+    /// Add a crawl exclusion pattern. A no-op (not an error) if it already exists.
+    pub async fn add_exclusion(&self, pattern: &str) -> Result<(), String> {
+        let doc = ExcludedPattern {
+            pattern: pattern.to_string(),
+            created_at: Utc::now(),
+        };
+        let update_doc =
+            mongodb::bson::to_document(&doc).map_err(|e| format!("Failed to serialize: {}", e))?;
+        self.excluded_patterns
+            .update_one(
+                doc! { "pattern": pattern },
+                doc! { "$setOnInsert": update_doc },
+            )
+            .upsert(true)
+            .await
+            .map_err(|e| format!("Failed to add exclusion: {}", e))?;
+        Ok(())
+    }
+
+    /// Remove a crawl exclusion pattern. Returns whether one was removed.
+    pub async fn remove_exclusion(&self, pattern: &str) -> Result<bool, String> {
+        let result = self
+            .excluded_patterns
+            .delete_one(doc! { "pattern": pattern })
+            .await
+            .map_err(|e| format!("Failed to remove exclusion: {}", e))?;
+        Ok(result.deleted_count > 0)
+    }
+
+    /// List all configured crawl exclusion patterns.
+    pub async fn list_exclusions(&self) -> Result<Vec<String>, String> {
+        let mut cursor = self
+            .excluded_patterns
+            .find(doc! {})
+            .sort(doc! { "created_at": 1 })
+            .await
+            .map_err(|e| format!("Failed to list exclusions: {}", e))?;
+
+        let mut patterns = Vec::new();
+        while let Some(entry) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read exclusions: {}", e))?
+        {
+            patterns.push(entry.pattern);
+        }
+        Ok(patterns)
     }
 
     /// Insert or update a page, keyed by URL.

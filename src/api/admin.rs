@@ -11,9 +11,11 @@ use axum::{
     http::StatusCode,
     response::{
         sse::{Event, KeepAlive, Sse},
-        Html, IntoResponse,
+        Html, IntoResponse, Redirect,
     },
+    Form,
 };
+use serde::Deserialize;
 use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
 
 use crate::api::SharedState;
@@ -57,6 +59,12 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         })
         .collect();
 
+    let exclusions = if let Some(db) = &state.db {
+        db.list_exclusions().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let data = serde_json::json!({
         "db_configured": db_configured,
         "indexed_count": indexed_count,
@@ -71,6 +79,7 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         "stats": stats,
         "recent_pages": recent_pages,
         "recent_events": recent_events,
+        "exclusions": exclusions,
     });
 
     match state.templates.render("admin", &data) {
@@ -98,4 +107,43 @@ pub async fn admin_events_stream_handler(
     });
 
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// Form body for adding/removing an exclusion pattern.
+#[derive(Debug, Deserialize)]
+pub struct ExclusionForm {
+    pub pattern: String,
+}
+
+/// `POST /admin/exclusions`: add a crawl exclusion pattern (a substring
+/// match against candidate URLs - domain, path segment, or anything else
+/// an admin recognizes as junk not worth crawling). Redirects back to
+/// `/admin` (POST-redirect-GET, so refreshing the result page doesn't
+/// resubmit the form).
+pub async fn add_exclusion_handler(
+    State(state): State<SharedState>,
+    Form(form): Form<ExclusionForm>,
+) -> impl IntoResponse {
+    let pattern = form.pattern.trim();
+    if !pattern.is_empty() {
+        if let Some(db) = &state.db {
+            if let Err(e) = db.add_exclusion(pattern).await {
+                eprintln!("Failed to add exclusion pattern: {}", e);
+            }
+        }
+    }
+    Redirect::to("/admin")
+}
+
+/// `POST /admin/exclusions/delete`: remove a crawl exclusion pattern.
+pub async fn remove_exclusion_handler(
+    State(state): State<SharedState>,
+    Form(form): Form<ExclusionForm>,
+) -> impl IntoResponse {
+    if let Some(db) = &state.db {
+        if let Err(e) = db.remove_exclusion(&form.pattern).await {
+            eprintln!("Failed to remove exclusion pattern: {}", e);
+        }
+    }
+    Redirect::to("/admin")
 }

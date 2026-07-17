@@ -141,6 +141,37 @@
       </div>
     </div>
 
+    <div class="card mb-4">
+      <div class="card-body">
+        <h6 class="card-subtitle mb-3">Crawl exclusions</h6>
+        <p class="hero-tagline small">
+          Any candidate URL containing one of these (case-insensitive) is never queued for crawling.
+          Domains, path segments, anything - e.g. <code>cdn-cgi</code>, <code>wp-admin</code>, <code>otherdomain.com</code>.
+        </p>
+        <form class="search-form mb-3" action="/admin/exclusions" method="post">
+          <div class="input-group">
+            <input type="text" class="form-control" name="pattern" placeholder="e.g. /wp-admin/" required>
+            <button class="btn btn-search" type="submit">Add</button>
+          </div>
+        </form>
+        {{#if exclusions}}
+          <ul class="list-unstyled admin-exclusion-list">
+            {{#each exclusions}}
+              <li>
+                <span>{{this}}</span>
+                <form action="/admin/exclusions/delete" method="post">
+                  <input type="hidden" name="pattern" value="{{this}}">
+                  <button class="btn btn-sm btn-outline-danger" type="submit">Remove</button>
+                </form>
+              </li>
+            {{/each}}
+          </ul>
+        {{else}}
+          <p class="hero-tagline">No exclusion patterns configured yet.</p>
+        {{/if}}
+      </div>
+    </div>
+
   </main>
 
   <footer class="container py-4 text-center small">
