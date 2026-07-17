@@ -112,6 +112,12 @@ pub struct CrawlerConfig {
     /// Seconds between crawl ticks.
     #[serde(default = "default_crawl_interval")]
     pub interval_secs: u64,
+    /// Minimum word count a fetched page's extracted content must have to
+    /// be worth an LLM call. Pages below this (typically overview/listing/
+    /// category pages with mostly navigation links) are skipped - their
+    /// links are still enqueued, but no analysis is performed or stored.
+    #[serde(default = "default_min_content_words")]
+    pub min_content_words: usize,
 }
 
 fn default_max_indexed_pages() -> u64 {
@@ -124,6 +130,10 @@ fn default_crawl_scope() -> CrawlScope {
 
 fn default_crawl_interval() -> u64 {
     60
+}
+
+fn default_min_content_words() -> usize {
+    100
 }
 
 fn default_port() -> u16 {
@@ -191,6 +201,10 @@ impl AppConfig {
                 .unwrap_or_else(|_| "60".to_string())
                 .parse::<u64>()
                 .map_err(|_| "Invalid CRAWL_INTERVAL_SECS value".to_string())?,
+            min_content_words: env::var("MIN_CONTENT_WORDS")
+                .unwrap_or_else(|_| "100".to_string())
+                .parse::<usize>()
+                .map_err(|_| "Invalid MIN_CONTENT_WORDS value".to_string())?,
         };
 
         let auth = AuthConfig {
@@ -249,6 +263,7 @@ impl Default for AppConfig {
                 max_indexed_pages: default_max_indexed_pages(),
                 scope: default_crawl_scope(),
                 interval_secs: default_crawl_interval(),
+                min_content_words: default_min_content_words(),
             },
             auth: AuthConfig {
                 enabled: false,

@@ -75,6 +75,25 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
         }
     };
 
+    // Pages with too little extracted content are usually overview/listing/
+    // category pages rather than real articles - not worth an LLM call, but
+    // still worth crawling through for the real articles they link to.
+    let word_count = fetched.content.split_whitespace().count();
+    if word_count < state.config.crawler.min_content_words {
+        tracing::info!(
+            "Skipping {} ({} words, below MIN_CONTENT_WORDS={}) - queuing its links only",
+            url,
+            word_count,
+            state.config.crawler.min_content_words
+        );
+        state.crawl_queue.enqueue_links(
+            &fetched.links.internal,
+            &fetched.links.external,
+            state.config.crawler.scope,
+        );
+        return Ok(());
+    }
+
     let document = Document {
         text: fetched.content,
         url: Some(url.clone()),
