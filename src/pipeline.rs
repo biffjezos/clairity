@@ -92,6 +92,37 @@ pub async fn is_reachable(url: &str) -> bool {
     }
 }
 
+/// Check whether an already-indexed `url` is still reachable, and if it's
+/// confirmed dead (see `is_reachable`), prune it: the page itself, every
+/// other page's reference to it (so it stops being rediscovered and
+/// re-queued by the crawler), and its Qdrant vector if semantic search is
+/// configured. Returns whether it was pruned.
+///
+/// Deliberately re-checks `find_by_url` here rather than trusting the
+/// caller - by the time a queued verify job (see `crawler::VerifyQueue`)
+/// is actually processed, the URL may have already been deleted by
+/// something else, and there's no reason to spend a `HEAD` request on a
+/// URL that's no longer even in the index.
+pub async fn verify_and_prune_if_dead(
+    db: &crate::db::Store,
+    semantic: Option<&SemanticServices>,
+    url: &str,
+) -> Result<bool, String> {
+    if !matches!(db.find_by_url(url).await, Ok(Some(_))) {
+        return Ok(false);
+    }
+    if is_reachable(url).await {
+        return Ok(false);
+    }
+
+    db.delete_by_url(url).await?;
+    db.scrub_links_to(url).await?;
+    if let Some(semantic) = semantic {
+        semantic.qdrant.delete_point(url).await?;
+    }
+    Ok(true)
+}
+
 /// Extract internal/external links from already-fetched HTML, then extract
 /// article content using readability (falling back to scraper, then raw
 /// tag-stripped HTML).

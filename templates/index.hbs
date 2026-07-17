@@ -161,8 +161,8 @@
       });
 
       // When a searcher clicks through to a result, report the click so
-      // the server can confirm (via a HEAD request) whether the page is
-      // still there, pruning it from the index if it's actually gone.
+      // the server can queue a liveness check for it - pruned from the
+      // index later if it's confirmed gone, not checked right now.
       // sendBeacon fires without delaying or blocking the navigation the
       // click already triggered.
       document.addEventListener('click', function (e) {

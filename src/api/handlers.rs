@@ -320,48 +320,24 @@ pub async fn delete_page_handler(
 
 /// Handler for the `POST /api/link-check` endpoint: fired (via
 /// `navigator.sendBeacon`, see `templates/index.hbs`) when a searcher
-/// clicks through to a result. Confirms with a `HEAD` request whether the
-/// target is actually still there, and if it's confirmed gone, removes it
-/// from the index and scrubs it from every other page's link lists so it
-/// stops being rediscovered and re-queued by the crawler.
+/// clicks through to a result. Doesn't check anything itself - it just
+/// queues the URL onto `state.verify_queue`, deduplicated, for the crawler
+/// bot's next tick(s) to actually `HEAD`-check and prune if it's confirmed
+/// dead (see `pipeline::verify_and_prune_if_dead`). Kept this cheap and
+/// synchronous-free deliberately: this is an unauthenticated endpoint
+/// reachable by any searcher's browser on every click, so it shouldn't be
+/// the thing making an outbound network call, and repeated clicks (or
+/// deliberate hammering) on the same URL can't grow the queue past one
+/// pending entry for it.
 ///
-/// Always responds `204 No Content` regardless of outcome -
-/// `sendBeacon` doesn't read the response, and there's no reason to leak
-/// whether a given URL was indexed to an unauthenticated caller.
-///
-/// Only ever checks a URL already present in the index - never an
-/// arbitrary caller-supplied one - so this can't be used to make the
-/// server issue HEAD requests to attacker-chosen targets.
+/// Always responds `204 No Content` - `sendBeacon` doesn't read it.
 pub async fn link_check_handler(
     State(state): State<SharedState>,
     Query(params): Query<crate::models::LinkCheckQuery>,
 ) -> impl IntoResponse {
-    let Some(db) = &state.db else {
-        return StatusCode::NO_CONTENT;
-    };
-
-    if !matches!(db.find_by_url(&params.url).await, Ok(Some(_))) {
-        return StatusCode::NO_CONTENT;
+    if state.db.is_some() {
+        state.verify_queue.enqueue(&params.url);
     }
-
-    if pipeline::is_reachable(&params.url).await {
-        return StatusCode::NO_CONTENT;
-    }
-
-    if let Err(e) = db.delete_by_url(&params.url).await {
-        eprintln!("Link-check: failed to delete {}: {}", params.url, e);
-    }
-    if let Err(e) = db.scrub_links_to(&params.url).await {
-        eprintln!("Link-check: failed to scrub links to {}: {}", params.url, e);
-    }
-    if let Some(semantic) = &state.semantic {
-        if let Err(e) = semantic.qdrant.delete_point(&params.url).await {
-            eprintln!("Link-check: failed to delete Qdrant point for {}: {}", params.url, e);
-        }
-    }
-    state.crawl_queue.mark_seen(&params.url);
-    state.events.push(&params.url, "removed: dead link (confirmed via HEAD)", None);
-
     StatusCode::NO_CONTENT
 }
 

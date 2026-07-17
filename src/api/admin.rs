@@ -159,6 +159,7 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         "crawler_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
         "queue_len": state.crawl_queue.queue_len(),
         "seen_len": state.crawl_queue.seen_len(),
+        "verify_queue_len": state.verify_queue.len(),
         "max_indexed_pages": state.config.crawler.max_indexed_pages,
         "interval_secs": state.config.crawler.interval_secs,
         "min_content_words": state.config.crawler.min_content_words,

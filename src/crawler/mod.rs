@@ -19,6 +19,12 @@ use crate::config::CrawlScope;
 /// realistically be crawled.
 const MAX_QUEUE_SIZE: usize = 10_000;
 
+/// Hard cap on `VerifyQueue`, independent of `MAX_QUEUE_SIZE`. Smaller,
+/// since this only ever protects against a pathological case (nothing
+/// draining it - see `VerifyQueue`'s own doc comment) rather than normal
+/// operation.
+const MAX_VERIFY_QUEUE_SIZE: usize = 2_000;
+
 /// Whether `url` matches any admin-configured exclusion pattern (simple
 /// case-insensitive substring match against the full URL - deliberately
 /// unstructured so a pattern can be a domain, a path segment, or anything
@@ -328,6 +334,68 @@ impl Default for CrawlQueue {
     }
 }
 
+/// A small, separate queue for link-liveness checks (see
+/// `pipeline::is_reachable`/`pipeline::verify_and_prune_if_dead`), fed by
+/// `POST /api/link-check` when a searcher clicks through to a result.
+///
+/// Deliberately kept apart from `CrawlQueue` rather than tagging entries in
+/// it: a verify job targets a URL that's already indexed, which is exactly
+/// what `CrawlQueue`'s seen-list exists to exclude, and a verify job is
+/// cheap (one `HEAD` request) rather than `CrawlQueue`'s
+/// per-domain-concurrency, LLM-cost-bound scheduling. Drained by the same
+/// crawler bot tick (`crawler::bot::run`), a handful of URLs per tick, so
+/// pacing comes for free.
+pub struct VerifyQueue {
+    pending: Mutex<VecDeque<String>>,
+    /// Membership set mirroring `pending`, so `enqueue` can reject a URL
+    /// that's already waiting to be checked in O(1) - this is what makes
+    /// repeatedly clicking (or otherwise hammering `/api/link-check` for)
+    /// the same URL a no-op instead of growing the queue without bound.
+    queued: Mutex<HashSet<String>>,
+}
+
+impl VerifyQueue {
+    pub fn new() -> Self {
+        Self {
+            pending: Mutex::new(VecDeque::new()),
+            queued: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Queue a URL for a liveness check, unless one is already pending for
+    /// it.
+    pub fn enqueue(&self, url: &str) {
+        let mut queued = self.queued.lock().unwrap();
+        if queued.len() >= MAX_VERIFY_QUEUE_SIZE || !queued.insert(url.to_string()) {
+            return;
+        }
+        self.pending.lock().unwrap().push_back(url.to_string());
+    }
+
+    /// Pop up to `max` URLs to check this tick, FIFO.
+    pub fn dequeue_batch(&self, max: usize) -> Vec<String> {
+        let mut pending = self.pending.lock().unwrap();
+        let mut queued = self.queued.lock().unwrap();
+        let mut batch = Vec::with_capacity(max);
+        while batch.len() < max {
+            let Some(url) = pending.pop_front() else { break };
+            queued.remove(&url);
+            batch.push(url);
+        }
+        batch
+    }
+
+    pub fn len(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+}
+
+impl Default for VerifyQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,6 +564,36 @@ mod tests {
 
         assert_eq!(queue.dequeue_batch(1, false), vec!["https://a.com/1".to_string()]);
         assert_eq!(queue.dequeue_batch(1, true).len(), 1);
+    }
+
+    #[test]
+    fn verify_queue_dedupes_pending_urls() {
+        let queue = VerifyQueue::new();
+        queue.enqueue("https://a.com/1");
+        queue.enqueue("https://a.com/1");
+        queue.enqueue("https://a.com/1");
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn verify_queue_dequeue_batch_is_fifo_and_capped() {
+        let queue = VerifyQueue::new();
+        queue.enqueue("https://a.com/1");
+        queue.enqueue("https://a.com/2");
+        queue.enqueue("https://a.com/3");
+
+        let batch = queue.dequeue_batch(2);
+        assert_eq!(batch, vec!["https://a.com/1".to_string(), "https://a.com/2".to_string()]);
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn verify_queue_allows_re_enqueue_after_dequeue() {
+        let queue = VerifyQueue::new();
+        queue.enqueue("https://a.com/1");
+        queue.dequeue_batch(1);
+        queue.enqueue("https://a.com/1");
+        assert_eq!(queue.len(), 1);
     }
 
     #[test]
