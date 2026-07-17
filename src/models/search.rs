@@ -80,3 +80,10 @@ pub struct DeletePageQuery {
     /// The exact URL of the page to remove from the index.
     pub url: String,
 }
+
+/// Query parameters accepted by `POST /api/link-check`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LinkCheckQuery {
+    /// The URL a searcher just clicked through to.
+    pub url: String,
+}

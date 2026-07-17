@@ -24,8 +24,8 @@ use admin::{
     resume_crawler_handler, seed_handler, update_settings_handler,
 };
 use handlers::{
-    analyze_handler, crawler_status_handler, delete_page_handler, health_handler, pages_handler,
-    search_handler, token_handler,
+    analyze_handler, crawler_status_handler, delete_page_handler, health_handler,
+    link_check_handler, pages_handler, search_handler, token_handler,
 };
 use ui::{bootstrap_css_handler, bootstrap_js_handler, style_handler, ui_handler};
 
@@ -105,7 +105,9 @@ pub fn build_state(
 ///   `/api/search`, `/api/pages`, `/api/crawler/status`, `/api/token`),
 ///   gated by `middleware::require_api_auth` (a bearer token + quota check,
 ///   inert unless API_AUTH_ENABLED=true) except `/api/token` itself, which
-///   issues those tokens and so can't require one.
+///   issues those tokens and so can't require one, and `/api/link-check`,
+///   fired directly from the public search page by an anonymous searcher's
+///   browser.
 /// - `/admin/*`: the admin UI - human-browsable HTML pages (overview,
 ///   settings, login).
 /// - `/api/admin/*`: the admin actions those pages submit to (form posts,
@@ -194,6 +196,10 @@ pub fn create_router(state: SharedState) -> Router {
             axum::routing::get(bootstrap_js_handler),
         )
         .route("/health", axum::routing::get(health_handler))
+        // Fired by a searcher's browser (navigator.sendBeacon) when they
+        // click through to a result - not part of the authenticated JSON
+        // API, so it stays outside api_protected/require_api_auth.
+        .route("/api/link-check", axum::routing::post(link_check_handler))
         // Not behind require_admin_auth - this is how a session is
         // obtained in the first place (and logout, which just needs to
         // clear whatever cookie is presented, valid or not).

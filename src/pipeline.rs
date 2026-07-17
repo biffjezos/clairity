@@ -63,6 +63,35 @@ pub async fn fetch_html(url: &str) -> Result<FetchedHtml, String> {
     Ok(FetchedHtml { html, resolved_url })
 }
 
+/// Whether `url` still resolves, checked with a lightweight `HEAD` request -
+/// used to decide if a dead outbound link (reported via `/api/link-check`
+/// when a searcher clicks through to it) should be pruned from the index.
+///
+/// Deliberately conservative: only a definitive "this resource is gone"
+/// signal counts as unreachable - HTTP 404/410, or a genuine connection
+/// failure (DNS didn't resolve, connection refused - not a bare timeout,
+/// which could just mean a slow server). A HEAD-unsupported response
+/// (405/501), a bot-blocking 403, other 4xx/5xx, or a timeout all count as
+/// "still there" - none of those actually mean the page is gone, and
+/// treating them as such would prune live pages on one flaky check.
+pub async fn is_reachable(url: &str) -> bool {
+    let client = reqwest::Client::new();
+    let response = client
+        .head(url)
+        .header("User-Agent", USER_AGENT)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await;
+
+    match response {
+        Ok(resp) => {
+            let status = resp.status();
+            status != reqwest::StatusCode::NOT_FOUND && status != reqwest::StatusCode::GONE
+        }
+        Err(e) => !e.is_connect(),
+    }
+}
+
 /// Extract internal/external links from already-fetched HTML, then extract
 /// article content using readability (falling back to scraper, then raw
 /// tag-stripped HTML).

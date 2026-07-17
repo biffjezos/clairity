@@ -581,6 +581,23 @@ impl Store {
         Ok(result.deleted_count > 0)
     }
 
+    /// Remove every reference to `url` from other pages' `internal_links`/
+    /// `external_links` arrays. Used alongside `delete_by_url` when a link
+    /// is confirmed dead (see `pipeline::is_reachable`), so it doesn't keep
+    /// getting rediscovered and re-queued via other pages' links after the
+    /// dead page itself is gone. Returns how many pages were modified.
+    pub async fn scrub_links_to(&self, url: &str) -> Result<u64, String> {
+        let result = self
+            .pages
+            .update_many(
+                doc! {},
+                doc! { "$pull": { "internal_links": url, "external_links": url } },
+            )
+            .await
+            .map_err(|e| format!("Failed to scrub links to {}: {}", url, e))?;
+        Ok(result.modified_count)
+    }
+
     /// Delete every indexed page. Returns how many were removed. Used by
     /// the admin "wipe index" action - a full reset, not something the
     /// crawler or `/analyze` ever call on their own.
