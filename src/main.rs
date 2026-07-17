@@ -60,12 +60,18 @@ async fn main() {
     // as MongoDB above: semantic search layers on top of keyword search,
     // it's never required for the app to run. The vector dimension isn't
     // hardcoded to a specific Voyage model - it's learned once at startup
-    // by embedding a short probe string, so changing VOYAGE_MODEL later
-    // doesn't require a code change here.
+    // by embedding a short probe string with the *document* model (the one
+    // that sizes the collection, since every stored vector comes from it),
+    // so changing VOYAGE_EMBED_MODEL/VOYAGE_QUERY_MODEL later doesn't
+    // require a code change here. The two models must produce
+    // same-dimension, comparable vectors (Voyage documents which model
+    // families share an embedding space) - if they don't, searches will
+    // fail at the Qdrant API level with a dimension mismatch.
     let semantic = if let Some(semantic_config) = &config.semantic {
         let voyage = semantic::VoyageClient::new(
             semantic_config.voyage_api_key.clone(),
-            semantic_config.voyage_model.clone(),
+            semantic_config.voyage_embed_model.clone(),
+            semantic_config.voyage_query_model.clone(),
         );
         match voyage.embed("clairity", semantic::InputType::Document).await {
             Ok(probe_vector) => {
@@ -78,10 +84,11 @@ async fn main() {
                 match qdrant.ensure_collection().await {
                     Ok(()) => {
                         tracing::info!(
-                            "Semantic search enabled: Qdrant collection '{}', {}-dimensional vectors from Voyage model '{}'",
+                            "Semantic search enabled: Qdrant collection '{}', {}-dimensional vectors - documents via '{}', queries via '{}'",
                             semantic_config.qdrant_collection,
                             probe_vector.len(),
-                            semantic_config.voyage_model,
+                            semantic_config.voyage_embed_model,
+                            semantic_config.voyage_query_model,
                         );
                         Some(semantic::SemanticServices { voyage, qdrant })
                     }

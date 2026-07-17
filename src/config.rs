@@ -111,7 +111,17 @@ pub struct DbConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SemanticConfig {
     pub voyage_api_key: String,
-    pub voyage_model: String,
+    /// Model used to embed a page's content when it's indexed
+    /// (`VOYAGE_EMBED_MODEL`). Can differ from `voyage_query_model` - e.g.
+    /// a higher-quality (pricier) model for the one-time indexing cost, a
+    /// cheaper one for the per-search query cost - as long as both are in
+    /// the same embedding-space family (Voyage documents which model
+    /// families share a space), since a search compares one against the
+    /// other directly.
+    pub voyage_embed_model: String,
+    /// Model used to embed a search query at query time
+    /// (`VOYAGE_QUERY_MODEL`).
+    pub voyage_query_model: String,
     pub qdrant_url: String,
     pub qdrant_api_key: String,
     pub qdrant_collection: String,
@@ -237,7 +247,10 @@ impl AppConfig {
         ) {
             (Some(voyage_api_key), Some(qdrant_url), Some(qdrant_api_key)) => Some(SemanticConfig {
                 voyage_api_key,
-                voyage_model: env::var("VOYAGE_MODEL").unwrap_or_else(|_| "voyage-3.5".to_string()),
+                voyage_embed_model: env::var("VOYAGE_EMBED_MODEL")
+                    .unwrap_or_else(|_| "voyage-4-lite".to_string()),
+                voyage_query_model: env::var("VOYAGE_QUERY_MODEL")
+                    .unwrap_or_else(|_| "voyage-4-lite".to_string()),
                 qdrant_url,
                 qdrant_api_key,
                 qdrant_collection: env::var("QDRANT_COLLECTION")
