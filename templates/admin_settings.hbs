@@ -46,27 +46,97 @@
 
     <div class="card mb-4">
       <div class="card-body">
-        <h6 class="card-subtitle mb-3">Crawl concurrency</h6>
-        <form method="post" action="/api/admin/settings" class="row g-2 align-items-end">
-          <div class="col-auto">
-            <label for="max-concurrent-domains" class="form-label hero-tagline small mb-1">
-              Domains crawled at the same time
-            </label>
-            <input type="number" min="1" step="1" id="max-concurrent-domains"
-                   name="max_concurrent_domains" class="form-control form-control-sm"
-                   value="{{max_concurrent_domains}}" style="width: 8rem;">
-          </div>
-          <div class="col-auto">
-            <button class="btn btn-search btn-sm" type="submit">Save</button>
-          </div>
-        </form>
-        <p class="hero-tagline small mb-0 mt-2">
-          1 (default) means the crawler processes one URL per tick, from whichever domain is next in
-          the queue - the original behavior. A higher number lets that many <em>different</em> domains
-          be crawled concurrently each tick, while each individual domain is still touched at most once
-          per tick (every {{interval_secs}}s) - so raising this increases overall throughput across many
-          domains without hammering any single one harder.
+        <h6 class="card-subtitle mb-3">Crawler settings</h6>
+        <p class="hero-tagline small">
+          All saved together - this is the entire persisted settings document, so the form below always
+          submits every field, whether or not you changed it.
         </p>
+        <form method="post" action="/api/admin/settings">
+          <div class="row g-3">
+            <div class="col-md-6">
+              <label for="max-concurrent-domains" class="form-label hero-tagline small mb-1">
+                Domains crawled at the same time
+              </label>
+              <input type="number" min="1" step="1" id="max-concurrent-domains"
+                     name="max_concurrent_domains" class="form-control form-control-sm"
+                     value="{{max_concurrent_domains}}">
+              <p class="hero-tagline small mb-0 mt-1">
+                1 (default) = one URL per tick, original behavior. Higher = that many different domains
+                crawled concurrently each tick, each still touched at most once per tick (every
+                {{interval_secs}}s).
+              </p>
+            </div>
+            <div class="col-md-6">
+              <label for="allowed-languages" class="form-label hero-tagline small mb-1">
+                Allowed languages (comma-separated ISO codes)
+              </label>
+              <input type="text" id="allowed-languages" name="allowed_languages"
+                     class="form-control form-control-sm" placeholder="e.g. en, de"
+                     value="{{allowed_languages}}">
+              <p class="hero-tagline small mb-0 mt-1">
+                Empty (default) = no filtering, every language is indexed. Otherwise, a page whose
+                detected language isn't in this list is stored as <code>link_only</code> - kept for its
+                links, excluded from search. A page whose language couldn't be determined is never
+                filtered out by this.
+              </p>
+            </div>
+          </div>
+
+          <hr class="my-3">
+
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="random-order" name="random_order"
+                   value="true" {{#if random_order}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="random-order">
+              Pick the next URL(s) to crawl at random (per domain) instead of strict queue order. The
+              queue's own order is never changed either way - only which entry gets picked next.
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="require-title" name="require_title"
+                   value="true" {{#if require_title}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="require-title">
+              Require a title to index a page (default on). Off allows titleless pages to be indexed,
+              displayed as "Untitled".
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="count-usable-only" name="count_usable_only"
+                   value="true" {{#if count_usable_only}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="count-usable-only">
+              MAX_INDEXED_PAGES counts only usable (indexed, searchable) documents, not
+              <code>link_only</code> ones kept solely for their links. Off (default) counts every stored
+              document.
+            </label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="checkbox" class="form-check-input" id="respect-robots-txt" name="respect_robots_txt"
+                   value="true" {{#if respect_robots_txt}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="respect-robots-txt">
+              Respect each domain's robots.txt (default on). Off crawls without checking it.
+            </label>
+          </div>
+
+          <button class="btn btn-search btn-sm" type="submit">Save settings</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <h6 class="card-subtitle mb-3">Environment configuration (read-only)</h6>
+        <p class="hero-tagline small">
+          Set via environment variables - changing these requires a redeploy, so they're shown here for
+          reference only.
+        </p>
+        <ul class="list-unstyled admin-kv">
+          <li><span>CRAWLER_ENABLED</span><span>{{env_crawler_enabled}}</span></li>
+          <li><span>CRAWL_SCOPE</span><span>{{env_crawl_scope}}</span></li>
+          <li><span>CRAWL_INTERVAL_SECS</span><span>{{interval_secs}}</span></li>
+          <li><span>MAX_INDEXED_PAGES</span><span>{{env_max_indexed_pages}}</span></li>
+          <li><span>MIN_CONTENT_WORDS</span><span>{{env_min_content_words}}</span></li>
+          <li><span>API_AUTH_ENABLED</span><span>{{env_api_auth_enabled}}</span></li>
+        </ul>
       </div>
     </div>
 

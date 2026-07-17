@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::admin::{EventLog, RequestStats};
 use crate::auth::AuthStore;
 use crate::config::AppConfig;
+use crate::crawler::robots::RobotsCache;
 use crate::crawler::CrawlQueue;
 use crate::db::Store;
 use admin::{
@@ -35,6 +36,9 @@ pub struct AppState {
     pub db: Option<Store>,
     /// In-memory crawl queue and seen-list.
     pub crawl_queue: CrawlQueue,
+    /// Per-domain robots.txt cache, consulted by the crawler bot when
+    /// `Settings::respect_robots_txt` is enabled.
+    pub robots: RobotsCache,
     /// Registered Handlebars templates for the search UI.
     pub templates: handlebars::Handlebars<'static>,
     /// API access token issuance and quota tracking.
@@ -67,6 +71,7 @@ pub fn build_state(config: AppConfig, db: Option<Store>) -> SharedState {
         config,
         db,
         crawl_queue: CrawlQueue::new(),
+        robots: RobotsCache::new(crate::pipeline::USER_AGENT),
         templates,
         auth: AuthStore::new(),
         stats: RequestStats::new(),

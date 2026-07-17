@@ -24,8 +24,8 @@
       <div class="col-6 col-md-3">
         <div class="card stat-card">
           <div class="card-body">
-            <div class="stat-label">Indexed pages</div>
-            <div class="stat-value">{{indexed_count}}</div>
+            <div class="stat-label">Usable / total documents</div>
+            <div class="stat-value">{{usable_document_count}} / {{total_document_count}}</div>
           </div>
         </div>
       </div>
@@ -62,8 +62,16 @@
             <h6 class="card-subtitle mb-3">Database</h6>
             <ul class="list-unstyled admin-kv">
               <li><span>Configured</span><span>{{#if db_configured}}yes{{else}}no{{/if}}</span></li>
-              <li><span>Indexed pages</span><span>{{indexed_count}}</span></li>
+              <li><span>Total documents</span><span>{{total_document_count}}</span></li>
+              <li><span>Usable (indexed, searchable)</span><span>{{usable_document_count}}</span></li>
             </ul>
+            <p class="hero-tagline small mb-0 mt-2">
+              "Total documents" includes every stored page, including <code>link_only</code> ones (kept
+              only for their links - overview/list pages, titleless pages, or a filtered-out language).
+              "Usable" is what search actually draws from. MAX_INDEXED_PAGES currently counts
+              {{#if count_usable_only}}only usable documents{{else}}every stored document (change this
+              on the <a href="/admin/settings">settings page</a>){{/if}}.
+            </p>
           </div>
         </div>
       </div>
@@ -125,12 +133,13 @@
       <div class="col-md-6">
         <div class="card h-100">
           <div class="card-body">
-            <h6 class="card-subtitle mb-3">Recently indexed</h6>
+            <h6 class="card-subtitle mb-3">Recently fetched</h6>
             {{#if recent_pages}}
               <ul class="list-unstyled admin-recent-pages">
                 {{#each recent_pages}}
                   <li>
                     <a href="{{this.url}}" target="_blank" rel="noopener noreferrer">{{this.title}}</a>
+                    <span class="badge badge-confidence ms-1">{{this.status}}</span>
                     <span class="result-url d-block">{{this.url}}</span>
                   </li>
                 {{/each}}

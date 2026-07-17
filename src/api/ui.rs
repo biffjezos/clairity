@@ -1,6 +1,7 @@
 //! Server-rendered search UI: a single Bootstrap + Handlebars page with a
 //! header, a search input, a results section, and a footer. No client-side
-//! JS beyond Bootstrap's own bundle - the form is a plain GET to `/`.
+//! JS beyond Bootstrap's own bundle and a small vanilla-JS toggle for the
+//! per-result detail badges - the form is a plain GET to `/`.
 
 use axum::{
     extract::{Query, State},
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::SharedState;
 use crate::db::StoredPage;
+use crate::models::DocumentAnalysis;
 
 /// Compiled CSS, produced from assets/scss/style.scss by build.rs.
 const STYLE_CSS: &str = include_str!(concat!(env!("OUT_DIR"), "/style.css"));
@@ -20,10 +22,11 @@ const STYLE_CSS: &str = include_str!(concat!(env!("OUT_DIR"), "/style.css"));
 const BOOTSTRAP_CSS: &str = include_str!("../../assets/vendor/bootstrap.min.css");
 const BOOTSTRAP_JS: &str = include_str!("../../assets/vendor/bootstrap.bundle.min.js");
 
-/// Max results shown for either a search query or a topic browse.
+/// Max results shown for either a search query or a topic/type browse.
 const MAX_DISPLAYED_RESULTS: usize = 20;
-/// How many topic badges to show on the landing page.
+/// How many topic/type badges to show on the landing page.
 const MAX_TOPIC_BADGES: usize = 12;
+const MAX_TYPE_BADGES: usize = 12;
 
 /// Query parameters accepted by `GET /`.
 #[derive(Debug, Clone, Deserialize)]
@@ -33,6 +36,44 @@ pub struct UiQuery {
     /// Set when a topic badge was clicked, instead of a free-text query.
     #[serde(default)]
     pub topic: Option<String>,
+    /// Set when a type badge was clicked, instead of a free-text query.
+    #[serde(default)]
+    pub r#type: Option<String>,
+}
+
+/// One expandable section of a result card's analysis detail - e.g.
+/// "Claims", "Methods", "Warnings". Always present even when `items` is
+/// empty, so the badge still shows up with a generic "none found" message
+/// rather than disappearing.
+#[derive(Debug, Clone, Serialize)]
+struct DetailSection {
+    label: String,
+    items: Vec<String>,
+    count: usize,
+}
+
+/// Build the fixed set of detail sections for a result card from its full
+/// analysis - everything worth surfacing beyond the summary/badges already
+/// shown up front.
+fn detail_sections(analysis: &DocumentAnalysis) -> Vec<DetailSection> {
+    let section = |label: &str, items: &[String]| DetailSection {
+        label: label.to_string(),
+        items: items.to_vec(),
+        count: items.len(),
+    };
+
+    vec![
+        section("Questions", &analysis.questions),
+        section("Answers", &analysis.answers),
+        section("Unanswered", &analysis.unanswered),
+        section("Claims", &analysis.claims),
+        section("Methods", &analysis.methods),
+        section("Results", &analysis.results),
+        section("Assumptions", &analysis.assumptions),
+        section("Prerequisites", &analysis.prerequisites),
+        section("Limitations", &analysis.limitations),
+        section("Warnings", &analysis.meta.warnings),
+    ]
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -43,8 +84,8 @@ struct UiResult {
     r#type: Option<String>,
     topic: Option<String>,
     confidence_pct: Option<i64>,
-    caveat: Option<String>,
     authors: Option<String>,
+    detail_sections: Vec<DetailSection>,
 }
 
 impl From<StoredPage> for UiResult {
@@ -58,31 +99,38 @@ impl From<StoredPage> for UiResult {
             r#type: page.r#type,
             topic: page.topic,
             confidence_pct: page.analysis.confidence.map(|c| (c * 100.0).round() as i64),
-            caveat: page
-                .analysis
-                .limitations
-                .first()
-                .or_else(|| page.analysis.meta.warnings.first())
-                .cloned(),
             authors: if page.analysis.entities.authors.is_empty() {
                 None
             } else {
                 Some(page.analysis.entities.authors.join(", "))
             },
+            detail_sections: detail_sections(&page.analysis),
         }
     }
 }
 
+/// A landing-page browse badge (topic or type), with a percent-encoded name
+/// for safe use in a query string - `{{this.name}}` alone isn't safe there:
+/// Handlebars HTML-escapes for markup (`&` becomes `&amp;`), which the
+/// browser decodes right back to `&` before parsing the URL, so a name
+/// containing `&`, `#`, or `+` would silently truncate or corrupt the query
+/// string.
 #[derive(Debug, Clone, Serialize)]
-struct TopicBadge {
+struct Badge {
     name: String,
-    /// Percent-encoded for safe use in `/?topic=...` - `{{this.name}}` alone
-    /// isn't safe there: Handlebars HTML-escapes for markup (`&` becomes
-    /// `&amp;`), which the browser decodes right back to `&` before parsing
-    /// the URL, so a topic containing `&`, `#`, or `+` would silently
-    /// truncate or corrupt the query string.
     encoded_name: String,
     count: u64,
+}
+
+impl Badge {
+    fn new(name: String, count: u64) -> Self {
+        let encoded_name = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+        Badge {
+            name,
+            encoded_name,
+            count,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,11 +138,13 @@ struct UiTemplateData {
     query: String,
     has_query: bool,
     active_topic: Option<String>,
+    active_type: Option<String>,
     search_available: bool,
     result_count: usize,
     result_label: String,
     results: Vec<UiResult>,
-    topic_badges: Vec<TopicBadge>,
+    topic_badges: Vec<Badge>,
+    type_badges: Vec<Badge>,
     git_commit: String,
 }
 
@@ -123,8 +173,8 @@ pub async fn bootstrap_js_handler() -> impl IntoResponse {
 }
 
 /// Handler for the search UI (`GET /`). Renders the landing state (with
-/// topic badges), free-text search results (`?q=...`), and topic browsing
-/// (`?topic=...`) from the same template.
+/// topic/type badges), free-text search results (`?q=...`), topic browsing
+/// (`?topic=...`), and type browsing (`?type=...`) from the same template.
 pub async fn ui_handler(
     State(state): State<SharedState>,
     Query(params): Query<UiQuery>,
@@ -135,17 +185,27 @@ pub async fn ui_handler(
         .topic
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
-    let has_query = !trimmed.is_empty() || active_topic.is_some();
+    let active_type = params
+        .r#type
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let has_query = !trimmed.is_empty() || active_topic.is_some() || active_type.is_some();
     let search_available = state.db.is_some();
 
     let mut results: Vec<UiResult> = Vec::new();
-    let mut topic_badges: Vec<TopicBadge> = Vec::new();
+    let mut topic_badges: Vec<Badge> = Vec::new();
+    let mut type_badges: Vec<Badge> = Vec::new();
 
     if let Some(db) = &state.db {
         if let Some(topic) = &active_topic {
             match db.find_by_topic(topic, MAX_DISPLAYED_RESULTS as i64).await {
                 Ok(pages) => results = pages.into_iter().map(UiResult::from).collect(),
                 Err(e) => eprintln!("UI topic browse failed: {}", e),
+            }
+        } else if let Some(r#type) = &active_type {
+            match db.find_by_type(r#type, MAX_DISPLAYED_RESULTS as i64).await {
+                Ok(pages) => results = pages.into_iter().map(UiResult::from).collect(),
+                Err(e) => eprintln!("UI type browse failed: {}", e),
             }
         } else if !trimmed.is_empty() {
             match db.search(&trimmed, 60).await {
@@ -164,19 +224,20 @@ pub async fn ui_handler(
                 Err(e) => eprintln!("UI search failed: {}", e),
             }
         } else {
+            match db.type_counts(MAX_TYPE_BADGES).await {
+                Ok(counts) => {
+                    type_badges = counts
+                        .into_iter()
+                        .map(|(name, count)| Badge::new(name, count))
+                        .collect()
+                }
+                Err(e) => eprintln!("UI type_counts failed: {}", e),
+            }
             match db.topic_counts(MAX_TOPIC_BADGES).await {
                 Ok(counts) => {
                     topic_badges = counts
                         .into_iter()
-                        .map(|(name, count)| {
-                            let encoded_name =
-                                url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
-                            TopicBadge {
-                                name,
-                                encoded_name,
-                                count,
-                            }
-                        })
+                        .map(|(name, count)| Badge::new(name, count))
                         .collect()
                 }
                 Err(e) => eprintln!("UI topic_counts failed: {}", e),
@@ -195,11 +256,13 @@ pub async fn ui_handler(
         query: trimmed,
         has_query,
         active_topic,
+        active_type,
         search_available,
         result_count,
         result_label,
         results,
         topic_badges,
+        type_badges,
         git_commit: state.config.git_commit.clone(),
     };
 
@@ -230,11 +293,13 @@ mod tests {
             query: String::new(),
             has_query: false,
             active_topic: None,
+            active_type: None,
             search_available: false,
             result_count: 0,
             result_label: "0 results".to_string(),
             results: vec![],
             topic_badges: vec![],
+            type_badges: vec![],
             git_commit: "test".to_string(),
         };
 
@@ -244,27 +309,21 @@ mod tests {
     }
 
     #[test]
-    fn renders_topic_badges_on_landing_page() {
+    fn renders_topic_and_type_badges_on_landing_page() {
         let data = UiTemplateData {
             query: String::new(),
             has_query: false,
             active_topic: None,
+            active_type: None,
             search_available: true,
             result_count: 0,
             result_label: "0 results".to_string(),
             results: vec![],
             topic_badges: vec![
-                TopicBadge {
-                    name: "technology".to_string(),
-                    encoded_name: "technology".to_string(),
-                    count: 5,
-                },
-                TopicBadge {
-                    name: "peace & conflict".to_string(),
-                    encoded_name: "peace+%26+conflict".to_string(),
-                    count: 2,
-                },
+                Badge::new("technology".to_string(), 5),
+                Badge::new("peace & conflict".to_string(), 2),
             ],
+            type_badges: vec![Badge::new("blog".to_string(), 3)],
             git_commit: "test".to_string(),
         };
 
@@ -273,14 +332,18 @@ mod tests {
         assert!(html.contains("peace &amp; conflict"));
         assert!(html.contains("?topic=technology"));
         assert!(html.contains("?topic=peace+%26+conflict"));
+        assert!(html.contains("?type=blog"));
+        assert!(html.contains("Browse by type"));
+        assert!(html.contains("Browse by topic"));
     }
 
     #[test]
-    fn renders_result_cards_with_badges() {
+    fn renders_result_cards_with_badges_and_detail_sections() {
         let data = UiTemplateData {
             query: "how do I avoid X".to_string(),
             has_query: true,
             active_topic: None,
+            active_type: None,
             search_available: true,
             result_count: 1,
             result_label: "1 result".to_string(),
@@ -291,10 +354,22 @@ mod tests {
                 r#type: Some("blog".to_string()),
                 topic: Some("technology".to_string()),
                 confidence_pct: Some(85),
-                caveat: Some("No empirical evidence provided.".to_string()),
                 authors: Some("Jane Doe".to_string()),
+                detail_sections: vec![
+                    DetailSection {
+                        label: "Claims".to_string(),
+                        items: vec!["X causes Y".to_string()],
+                        count: 1,
+                    },
+                    DetailSection {
+                        label: "Methods".to_string(),
+                        items: vec![],
+                        count: 0,
+                    },
+                ],
             }],
             topic_badges: vec![],
+            type_badges: vec![],
             git_commit: "test".to_string(),
         };
 
@@ -306,6 +381,10 @@ mod tests {
         assert!(html.contains("badge-topic"));
         assert!(html.contains("technology"));
         assert!(!html.contains("No indexed pages answer that yet."));
+        assert!(html.contains("Claims (1)"));
+        assert!(html.contains("X causes Y"));
+        assert!(html.contains("Methods (0)"));
+        assert!(html.contains("No Methods found."));
     }
 
     #[test]
@@ -314,11 +393,13 @@ mod tests {
             query: "nonexistent topic".to_string(),
             has_query: true,
             active_topic: None,
+            active_type: None,
             search_available: true,
             result_count: 0,
             result_label: "0 results".to_string(),
             results: vec![],
             topic_badges: vec![],
+            type_badges: vec![],
             git_commit: "test".to_string(),
         };
 

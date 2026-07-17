@@ -65,20 +65,36 @@ impl StoredPage {
     /// Build a stored page from a URL, its analysis result, and the links
     /// discovered on the page. Stored as `link_only` - cached, and still
     /// feeding the crawl queue, but never surfaced in search or topic
-    /// browsing - when either:
+    /// browsing - when any of:
     /// - the LLM flagged it as an overview/index/listing page (see
-    ///   `DocumentAnalysis::is_overview_page`), or
-    /// - it has no title, since a titleless page can't be shown as a search
-    ///   result in any meaningful way (search results always require a
-    ///   title to display).
+    ///   `DocumentAnalysis::is_overview_page`),
+    /// - `settings.require_title` is true (the default) and it has no
+    ///   title, since a titleless page can't be shown as a search result in
+    ///   any meaningful way, or
+    /// - `settings.allowed_languages` is non-empty and the page's detected
+    ///   language confidently doesn't match any of them.
     pub fn from_analysis(
         url: String,
         analysis: DocumentAnalysis,
         internal_links: Vec<String>,
         external_links: Vec<String>,
+        settings: &Settings,
     ) -> Self {
-        let excluded_from_search =
-            analysis.is_overview_page == Some(true) || analysis.title.is_none();
+        let language_excluded = !settings.allowed_languages.is_empty()
+            && analysis
+                .language
+                .as_ref()
+                .map(|lang| {
+                    !settings
+                        .allowed_languages
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(lang))
+                })
+                .unwrap_or(false); // Unknown language is never filtered out.
+
+        let excluded_from_search = analysis.is_overview_page == Some(true)
+            || (settings.require_title && analysis.title.is_none())
+            || language_excluded;
         let status = if excluded_from_search {
             STATUS_LINK_ONLY
         } else {
@@ -131,6 +147,9 @@ const SETTINGS_DOC_ID: &str = "settings";
 
 /// Admin-configurable runtime settings, persisted in the `meta` collection
 /// so they survive a restart (see `Store::load_settings`/`save_settings`).
+/// Distinct from `AppConfig`'s env-var-sourced fields: those require a
+/// redeploy to change and are shown read-only in `/admin/settings`; these
+/// are editable live from the admin UI.
 #[derive(Debug, Clone)]
 pub struct Settings {
     /// How many distinct domains the crawler bot may process concurrently
@@ -139,12 +158,44 @@ pub struct Settings {
     /// different domains be crawled in the same tick, each still touched
     /// at most once per tick (i.e. at most once per CRAWL_INTERVAL_SECS).
     pub max_concurrent_domains: usize,
+    /// When true, which URL(s) get dequeued each tick is chosen at random
+    /// (per domain) rather than strict FIFO order. The queue's own order
+    /// is never touched either way - this only changes *which* entry gets
+    /// picked next.
+    pub random_order: bool,
+    /// When true (the default), a page with no title is stored as
+    /// `link_only` instead of `indexed` - it can't be shown as a
+    /// meaningful search result. Turning this off allows titleless pages
+    /// to be indexed (displayed as "Untitled").
+    pub require_title: bool,
+    /// When true, the MAX_INDEXED_PAGES safeguard only counts pages with
+    /// `status: "indexed"` (genuinely usable search results) rather than
+    /// every stored document, including `link_only` ones kept only for
+    /// their links. False (the default) preserves the original behavior:
+    /// every stored document counts toward the limit.
+    pub count_usable_only: bool,
+    /// When true (the default), the crawler fetches and respects each
+    /// domain's robots.txt before crawling a page there.
+    pub respect_robots_txt: bool,
+    /// If non-empty, only pages whose detected language is in this list are
+    /// indexed as search results (others are stored as `link_only`, same
+    /// treatment as a missing title). Empty (the default) means no
+    /// filtering - every language is indexed. Language codes are whatever
+    /// the LLM returns (see `DocumentAnalysis::language`), compared
+    /// case-insensitively. A page whose language couldn't be determined is
+    /// never filtered out by this - only a confidently-known mismatch is.
+    pub allowed_languages: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             max_concurrent_domains: 1,
+            random_order: false,
+            require_title: true,
+            count_usable_only: false,
+            respect_robots_txt: true,
+            allowed_languages: Vec::new(),
         }
     }
 }
@@ -226,14 +277,31 @@ impl Store {
             .find_one(doc! { "_id": SETTINGS_DOC_ID })
             .await
             .map_err(|e| format!("Failed to load settings: {}", e))?;
+        let defaults = Settings::default();
         let Some(doc) = doc else {
-            return Ok(Settings::default());
+            return Ok(defaults);
         };
+        let allowed_languages = doc
+            .get_str("allowed_languages")
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
         Ok(Settings {
             max_concurrent_domains: doc
                 .get_i64("max_concurrent_domains")
-                .unwrap_or(1)
+                .unwrap_or(defaults.max_concurrent_domains as i64)
                 .max(1) as usize,
+            random_order: doc.get_bool("random_order").unwrap_or(defaults.random_order),
+            require_title: doc.get_bool("require_title").unwrap_or(defaults.require_title),
+            count_usable_only: doc
+                .get_bool("count_usable_only")
+                .unwrap_or(defaults.count_usable_only),
+            respect_robots_txt: doc
+                .get_bool("respect_robots_txt")
+                .unwrap_or(defaults.respect_robots_txt),
+            allowed_languages,
         })
     }
 
@@ -244,6 +312,11 @@ impl Store {
                 doc! { "_id": SETTINGS_DOC_ID },
                 doc! { "$set": {
                     "max_concurrent_domains": settings.max_concurrent_domains as i64,
+                    "random_order": settings.random_order,
+                    "require_title": settings.require_title,
+                    "count_usable_only": settings.count_usable_only,
+                    "respect_robots_txt": settings.respect_robots_txt,
+                    "allowed_languages": settings.allowed_languages.join(", "),
                 } },
             )
             .upsert(true)
@@ -495,12 +568,25 @@ impl Store {
         Ok(results)
     }
 
-    /// Count how many pages are currently indexed.
+    /// Count every stored document, regardless of status - includes
+    /// `link_only` pages (kept only for their links) alongside genuinely
+    /// `indexed` ones. See `count_usable` for just the latter.
     pub async fn count(&self) -> Result<u64, String> {
         self.pages
             .count_documents(doc! {})
             .await
             .map_err(|e| format!("Failed to count pages: {}", e))
+    }
+
+    /// Count only pages with `status: "indexed"` - genuinely usable search
+    /// results, excluding `link_only` pages (overview/listing pages,
+    /// titleless pages, or pages in a filtered-out language, kept only so
+    /// the crawler can use their links).
+    pub async fn count_usable(&self) -> Result<u64, String> {
+        self.pages
+            .count_documents(doc! { "status": STATUS_INDEXED })
+            .await
+            .map_err(|e| format!("Failed to count usable pages: {}", e))
     }
 
     /// Most common topics across indexed pages, for landing-page badges.
@@ -548,6 +634,78 @@ impl Store {
         counted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         counted.truncate(limit);
         Ok(counted)
+    }
+
+    /// Most common document types across indexed pages (e.g. "blog",
+    /// "research", "faq"), for landing-page badges. Unlike `topic`, `type`
+    /// is a single value from a small fixed vocabulary (see the prompt
+    /// schema), so no comma-splitting is needed.
+    pub async fn type_counts(&self, limit: usize) -> Result<Vec<(String, u64)>, String> {
+        let raw: Collection<mongodb::bson::Document> = self.pages.clone_with_type();
+        let mut cursor = raw
+            .find(doc! {
+                "type": { "$ne": mongodb::bson::Bson::Null },
+                "status": STATUS_INDEXED,
+            })
+            .projection(doc! { "type": 1, "_id": 0 })
+            .await
+            .map_err(|e| format!("Failed to fetch types: {}", e))?;
+
+        let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        while let Some(doc) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read types: {}", e))?
+        {
+            let Some(r#type) = doc.get_str("type").ok() else {
+                continue;
+            };
+            let r#type = r#type.trim().to_lowercase();
+            if !r#type.is_empty() {
+                *counts.entry(r#type).or_insert(0) += 1;
+            }
+        }
+
+        let mut counted: Vec<(String, u64)> = counts.into_iter().collect();
+        counted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        counted.truncate(limit);
+        Ok(counted)
+    }
+
+    /// Pages whose `type` matches `type` (case-insensitive), best
+    /// (highest self-reported confidence) first.
+    pub async fn find_by_type(&self, r#type: &str, limit: i64) -> Result<Vec<StoredPage>, String> {
+        let pattern = regex::escape(r#type);
+        let filter = doc! {
+            "type": { "$regex": format!("^{}$", pattern), "$options": "i" },
+            "status": STATUS_INDEXED,
+        };
+
+        let mut cursor = self
+            .pages
+            .find(filter)
+            .limit(limit)
+            .await
+            .map_err(|e| format!("Failed to query pages by type: {}", e))?;
+
+        let mut results = Vec::new();
+        while let Some(page) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read pages: {}", e))?
+        {
+            results.push(page);
+        }
+
+        results.sort_by(|a, b| {
+            let confidence_a = a.analysis.confidence.unwrap_or(0.0);
+            let confidence_b = b.analysis.confidence.unwrap_or(0.0);
+            confidence_b
+                .partial_cmp(&confidence_a)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        Ok(results)
     }
 
     /// Pages whose `topic` field contains `topic` (case-insensitive
@@ -691,7 +849,13 @@ mod tests {
             title: Some("A real article".to_string()),
             ..Default::default()
         };
-        let page = StoredPage::from_analysis("https://a.com".to_string(), analysis, vec![], vec![]);
+        let page = StoredPage::from_analysis(
+            "https://a.com".to_string(),
+            analysis,
+            vec![],
+            vec![],
+            &Settings::default(),
+        );
         assert_eq!(page.status, STATUS_INDEXED);
     }
 
@@ -701,8 +865,34 @@ mod tests {
             title: None,
             ..Default::default()
         };
-        let page = StoredPage::from_analysis("https://a.com".to_string(), analysis, vec![], vec![]);
+        let page = StoredPage::from_analysis(
+            "https://a.com".to_string(),
+            analysis,
+            vec![],
+            vec![],
+            &Settings::default(),
+        );
         assert_eq!(page.status, STATUS_LINK_ONLY);
+    }
+
+    #[test]
+    fn from_analysis_allows_missing_title_when_require_title_is_off() {
+        let analysis = DocumentAnalysis {
+            title: None,
+            ..Default::default()
+        };
+        let settings = Settings {
+            require_title: false,
+            ..Settings::default()
+        };
+        let page = StoredPage::from_analysis(
+            "https://a.com".to_string(),
+            analysis,
+            vec![],
+            vec![],
+            &settings,
+        );
+        assert_eq!(page.status, STATUS_INDEXED);
     }
 
     #[test]
@@ -712,8 +902,56 @@ mod tests {
             is_overview_page: Some(true),
             ..Default::default()
         };
-        let page = StoredPage::from_analysis("https://a.com".to_string(), analysis, vec![], vec![]);
+        let page = StoredPage::from_analysis(
+            "https://a.com".to_string(),
+            analysis,
+            vec![],
+            vec![],
+            &Settings::default(),
+        );
         assert_eq!(page.status, STATUS_LINK_ONLY);
+    }
+
+    #[test]
+    fn from_analysis_is_link_only_when_language_not_allowed() {
+        let analysis = DocumentAnalysis {
+            title: Some("Ein Artikel".to_string()),
+            language: Some("de".to_string()),
+            ..Default::default()
+        };
+        let settings = Settings {
+            allowed_languages: vec!["en".to_string()],
+            ..Settings::default()
+        };
+        let page = StoredPage::from_analysis(
+            "https://a.com".to_string(),
+            analysis,
+            vec![],
+            vec![],
+            &settings,
+        );
+        assert_eq!(page.status, STATUS_LINK_ONLY);
+    }
+
+    #[test]
+    fn from_analysis_keeps_unknown_language_when_allowed_languages_set() {
+        let analysis = DocumentAnalysis {
+            title: Some("An article".to_string()),
+            language: None,
+            ..Default::default()
+        };
+        let settings = Settings {
+            allowed_languages: vec!["en".to_string()],
+            ..Settings::default()
+        };
+        let page = StoredPage::from_analysis(
+            "https://a.com".to_string(),
+            analysis,
+            vec![],
+            vec![],
+            &settings,
+        );
+        assert_eq!(page.status, STATUS_INDEXED);
     }
 
     #[test]

@@ -7,6 +7,10 @@ use crate::preprocessing::links::{extract_links, LinkSet};
 use crate::preprocessing::Preprocessor;
 use crate::prompt::PromptBuilder;
 
+/// The User-Agent sent on every outbound fetch, including robots.txt
+/// lookups - a single source of truth so the two stay consistent.
+pub const USER_AGENT: &str = "clairity by hammeley.info";
+
 /// Result of fetching a URL: the extracted article text, the links
 /// discovered on the page before readability stripped them away, and the
 /// canonical (post-redirect, normalized) URL the content actually came from.
@@ -36,7 +40,7 @@ pub async fn fetch_html(url: &str) -> Result<FetchedHtml, String> {
     let client = reqwest::Client::new();
     let response = client
         .get(url)
-        .header("User-Agent", "Clairity/1.0")
+        .header("User-Agent", USER_AGENT)
         .send()
         .await
         .map_err(|e| format!("Failed to fetch URL: {}", e))?;

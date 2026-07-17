@@ -5,6 +5,7 @@
 //! next), keeping the crawler simple and bounded in memory.
 
 pub mod bot;
+pub mod robots;
 
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -185,6 +186,67 @@ impl CrawlQueue {
             }
         }
 
+        *todo = remainder;
+        selected
+    }
+
+    /// Pop up to `max` URLs for this tick, one per distinct domain -
+    /// `random_order` picks `dequeue_batch_random_distinct_domains` (which
+    /// domain to pick, then which of its queued URLs) or
+    /// `dequeue_batch_distinct_domains` (strict FIFO). Either way, the
+    /// queue's own order is otherwise untouched.
+    pub fn dequeue_batch(&self, max: usize, random_order: bool) -> Vec<String> {
+        if random_order {
+            self.dequeue_batch_random_distinct_domains(max)
+        } else {
+            self.dequeue_batch_distinct_domains(max)
+        }
+    }
+
+    /// Like `dequeue_batch_distinct_domains`, but both which domains and
+    /// which URL within each chosen domain are picked at random rather than
+    /// FIFO order. The queue's own order is unchanged - everything not
+    /// selected stays exactly where it was, in its original relative order.
+    pub fn dequeue_batch_random_distinct_domains(&self, max: usize) -> Vec<String> {
+        use rand::seq::SliceRandom;
+
+        let mut todo = self.todo.lock().unwrap();
+        if max == 0 || todo.is_empty() {
+            return Vec::new();
+        }
+
+        // Group queue indices by host, preserving each host's original
+        // relative order.
+        let mut by_host: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut hosts: Vec<String> = Vec::new();
+        for (i, url) in todo.iter().enumerate() {
+            let Some(host) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.to_string())) else {
+                continue;
+            };
+            if !by_host.contains_key(&host) {
+                hosts.push(host.clone());
+            }
+            by_host.entry(host).or_default().push(i);
+        }
+
+        let mut rng = rand::thread_rng();
+        hosts.shuffle(&mut rng);
+
+        let selected_indices: HashSet<usize> = hosts
+            .into_iter()
+            .take(max)
+            .filter_map(|host| by_host.get(&host).and_then(|indices| indices.choose(&mut rng)).copied())
+            .collect();
+
+        let mut selected = Vec::with_capacity(selected_indices.len());
+        let mut remainder = VecDeque::with_capacity(todo.len());
+        for (i, url) in todo.drain(..).enumerate() {
+            if selected_indices.contains(&i) {
+                selected.push(url);
+            } else {
+                remainder.push_back(url);
+            }
+        }
         *todo = remainder;
         selected
     }
@@ -394,6 +456,46 @@ mod tests {
 
         assert_eq!(queue.dequeue_batch_distinct_domains(5).len(), 1);
         assert_eq!(queue.queue_len(), 0);
+    }
+
+    #[test]
+    fn dequeue_batch_random_picks_one_url_per_distinct_domain_and_preserves_the_rest() {
+        let queue = CrawlQueue::new();
+        let urls = strings(&[
+            "https://a.com/1",
+            "https://a.com/2",
+            "https://b.com/1",
+            "https://c.com/1",
+        ]);
+        queue.seed(&urls);
+
+        let batch = queue.dequeue_batch_random_distinct_domains(2);
+        assert_eq!(batch.len(), 2);
+        let hosts: HashSet<String> = batch
+            .iter()
+            .map(|u| url::Url::parse(u).unwrap().host_str().unwrap().to_string())
+            .collect();
+        assert_eq!(hosts.len(), 2, "each selected URL should be from a distinct domain");
+        assert_eq!(queue.queue_len(), 2);
+    }
+
+    #[test]
+    fn dequeue_batch_random_with_max_zero_or_empty_queue_returns_nothing() {
+        let queue = CrawlQueue::new();
+        assert_eq!(queue.dequeue_batch_random_distinct_domains(3), Vec::<String>::new());
+
+        queue.seed(&strings(&["https://a.com/1"]));
+        assert_eq!(queue.dequeue_batch_random_distinct_domains(0), Vec::<String>::new());
+        assert_eq!(queue.queue_len(), 1);
+    }
+
+    #[test]
+    fn dequeue_batch_dispatches_to_random_or_fifo_by_flag() {
+        let queue = CrawlQueue::new();
+        queue.seed(&strings(&["https://a.com/1", "https://b.com/1"]));
+
+        assert_eq!(queue.dequeue_batch(1, false), vec!["https://a.com/1".to_string()]);
+        assert_eq!(queue.dequeue_batch(1, true).len(), 1);
     }
 
     #[test]
