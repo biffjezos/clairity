@@ -22,6 +22,15 @@ pub struct AppConfig {
     pub crawler: CrawlerConfig,
     /// API authentication (access tokens, origin allow-list, quota) configuration.
     pub auth: AuthConfig,
+    /// Admin area credentials. `None` (unset) means the admin area is disabled.
+    pub admin: Option<AdminConfig>,
+}
+
+/// Static admin credentials, checked via HTTP Basic Auth on `/admin/*` routes.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AdminConfig {
+    pub email: String,
+    pub token: String,
 }
 
 /// API authentication configuration: access tokens, an optional Origin
@@ -230,6 +239,12 @@ impl AppConfig {
                 .map_err(|_| "Invalid MAX_TOKENS_PER_IP value".to_string())?,
         };
 
+        // Admin area is only enabled when BOTH credentials are set.
+        let admin = match (env::var("ADMIN_EMAIL").ok(), env::var("ADMIN_TOKEN").ok()) {
+            (Some(email), Some(token)) => Some(AdminConfig { email, token }),
+            _ => None,
+        };
+
         Ok(Self {
             llm: LlmConfig {
                 backend_type,
@@ -242,6 +257,7 @@ impl AppConfig {
             db,
             crawler,
             auth,
+            admin,
         })
     }
 }
@@ -273,6 +289,7 @@ impl Default for AppConfig {
                 quota_window_secs: default_quota_window_secs(),
                 max_tokens_per_ip: default_max_tokens_per_ip(),
             },
+            admin: None,
         }
     }
 }

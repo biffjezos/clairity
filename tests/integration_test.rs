@@ -149,6 +149,7 @@ fn test_config_loading() {
             quota_window_secs: 3600,
             max_tokens_per_ip: 5,
         },
+        admin: None,
     };
 
     assert_eq!(config.port, 3000);

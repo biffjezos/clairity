@@ -6,6 +6,7 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use std::sync::atomic::Ordering;
 
 use crate::{
     api::SharedState,
@@ -103,15 +104,18 @@ pub async fn token_handler(State(state): State<SharedState>, headers: HeaderMap)
         state.config.auth.max_tokens_per_ip,
         state.config.auth.quota_window_secs,
     ) {
-        Ok((token, expires_in)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "access_token": token,
-                "token_type": "Bearer",
-                "expires_in": expires_in,
-            })),
-        )
-            .into_response(),
+        Ok((token, expires_in)) => {
+            state.stats.tokens_issued.fetch_add(1, Ordering::Relaxed);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "access_token": token,
+                    "token_type": "Bearer",
+                    "expires_in": expires_in,
+                })),
+            )
+                .into_response()
+        }
         Err(IssueError::RateLimited) => (
             StatusCode::TOO_MANY_REQUESTS,
             Json(AnalysisResponse::Error(AnalysisError::new(
@@ -123,11 +127,26 @@ pub async fn token_handler(State(state): State<SharedState>, headers: HeaderMap)
     }
 }
 
+/// Pull a short, human-scannable quality signal out of a document's own
+/// self-reported limitations/warnings, so search results can show it
+/// without the caller having to load the full analysis.
+fn caveats_from_analysis(analysis: &crate::models::DocumentAnalysis) -> Vec<String> {
+    analysis
+        .limitations
+        .iter()
+        .chain(analysis.meta.warnings.iter())
+        .take(3)
+        .cloned()
+        .collect()
+}
+
 /// Handler for the `GET /search` endpoint.
 pub async fn search_handler(
     State(state): State<SharedState>,
     Query(params): Query<SearchQuery>,
 ) -> impl IntoResponse {
+    state.stats.search_requests.fetch_add(1, Ordering::Relaxed);
+
     let query = params.q.trim();
     if query.is_empty() {
         return (
@@ -158,11 +177,14 @@ pub async fn search_handler(
             let results: Vec<SearchResult> = pages
                 .into_iter()
                 .map(|page| SearchResult {
+                    caveats: caveats_from_analysis(&page.analysis),
                     url: page.url,
                     title: page.title,
                     summary: page.summary,
                     r#type: page.r#type,
                     topic: page.topic,
+                    stance: page.analysis.stance.clone(),
+                    confidence: page.analysis.confidence,
                 })
                 .collect();
 
@@ -211,11 +233,14 @@ pub async fn pages_handler(
             let pages: Vec<PageOverview> = pages
                 .into_iter()
                 .map(|page| PageOverview {
+                    caveats: caveats_from_analysis(&page.analysis),
                     url: page.url,
                     title: page.title,
                     summary: page.summary,
                     r#type: page.r#type,
                     topic: page.topic,
+                    stance: page.analysis.stance.clone(),
+                    confidence: page.analysis.confidence,
                     status: page.status,
                     fetched_at: page.fetched_at,
                 })
@@ -288,11 +313,21 @@ pub async fn analyze_handler(
     State(state): State<SharedState>,
     Json(mut request): Json<AnalysisRequest>,
 ) -> impl IntoResponse {
+    state.stats.analyze_requests.fetch_add(1, Ordering::Relaxed);
+
+    let event_subject = request
+        .document
+        .url
+        .clone()
+        .unwrap_or_else(|| "(inline text)".to_string());
+    state.events.push(event_subject.as_str(), "received request", None);
+
     // If this URL was already analyzed and stored, serve it from the cache
     // instead of paying for another LLM call.
     if !request.debug {
         if let (Some(url), Some(db)) = (&request.document.url, &state.db) {
             if let Ok(Some(cached)) = db.find_by_url(url).await {
+                state.events.push(event_subject.as_str(), "served from cache", None);
                 let result = AnalysisResult {
                     status: "success".to_string(),
                     result: cached.analysis,
@@ -306,8 +341,14 @@ pub async fn analyze_handler(
     // Fetch content from URL if provided
     let mut discovered_links: Option<crate::preprocessing::links::LinkSet> = None;
     if let Some(url) = &request.document.url {
+        state.events.push(event_subject.as_str(), "fetching page", None);
         match pipeline::fetch_url_content(url).await {
             Ok(fetched) => {
+                state.events.push(
+                    event_subject.as_str(),
+                    "extracted content",
+                    Some(format!("{} chars", fetched.content.len())),
+                );
                 request.document.text = fetched.content;
                 if request.document.format.is_none() {
                     request.document.format = Some("html".to_string());
@@ -315,6 +356,10 @@ pub async fn analyze_handler(
                 discovered_links = Some(fetched.links);
             }
             Err(e) => {
+                state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
+                state
+                    .events
+                    .push(event_subject.as_str(), "fetch failed", Some(e.clone()));
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(AnalysisResponse::Error(
@@ -346,11 +391,16 @@ pub async fn analyze_handler(
         Some(request.processing.strip_markup.clone()),
     );
 
+    state.events.push(event_subject.as_str(), "analyzing", None);
     let outcome = match pipeline::run_analysis(&state.config.llm, &cleaned_document, &request.analysis)
         .await
     {
         Ok(outcome) => outcome,
         Err(e) => {
+            state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
+            state
+                .events
+                .push(event_subject.as_str(), "analysis failed", Some(e.clone()));
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(AnalysisResponse::Error(
@@ -366,6 +416,17 @@ pub async fn analyze_handler(
         }
     };
 
+    if let Some(parse_error) = &outcome.parse_error {
+        state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
+        state
+            .events
+            .push(event_subject.as_str(), "received analysis: parse failed", Some(parse_error.clone()));
+    } else {
+        state
+            .events
+            .push(event_subject.as_str(), "received analysis", None);
+    }
+
     let (internal_links, external_links) = discovered_links
         .map(|links| (links.internal, links.external))
         .unwrap_or_default();
@@ -380,8 +441,17 @@ pub async fn analyze_handler(
                 internal_links.clone(),
                 external_links.clone(),
             );
-            if let Err(e) = db.upsert(&page).await {
-                eprintln!("Failed to store analysis for {}: {}", url, e);
+            match db.upsert(&page).await {
+                Ok(()) => {
+                    state.stats.pages_indexed.fetch_add(1, Ordering::Relaxed);
+                    state.events.push(event_subject.as_str(), "stored in db", None);
+                }
+                Err(e) => {
+                    eprintln!("Failed to store analysis for {}: {}", url, e);
+                    state
+                        .events
+                        .push(event_subject.as_str(), "store failed", Some(e));
+                }
             }
         }
     }

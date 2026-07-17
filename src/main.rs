@@ -3,6 +3,7 @@
 // This is the main entry point for the Clairity service.
 // It initializes the Axum router, loads configuration, and starts the server.
 
+mod admin;
 mod api;
 mod auth;
 mod config;

@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clairity — Admin</title>
+  <link href="/static/bootstrap.min.css" rel="stylesheet">
+  <link href="/static/style.css" rel="stylesheet">
+</head>
+<body class="d-flex flex-column min-vh-100">
+
+  <header>
+    <nav class="navbar navbar-expand">
+      <div class="container">
+        <a class="navbar-brand" href="/">CLAIRITY</a>
+        <span class="navbar-text hero-tagline d-none d-md-inline">admin</span>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container py-4 flex-grow-1">
+
+    <div class="row g-3 mb-4">
+      <div class="col-6 col-md-3">
+        <div class="card stat-card">
+          <div class="card-body">
+            <div class="stat-label">Indexed pages</div>
+            <div class="stat-value">{{indexed_count}}</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-md-3">
+        <div class="card stat-card">
+          <div class="card-body">
+            <div class="stat-label">Queue / seen</div>
+            <div class="stat-value">{{queue_len}} / {{seen_len}}</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-md-3">
+        <div class="card stat-card">
+          <div class="card-body">
+            <div class="stat-label">Analyze requests</div>
+            <div class="stat-value">{{stats.analyze_requests}}</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-md-3">
+        <div class="card stat-card">
+          <div class="card-body">
+            <div class="stat-label">Search requests</div>
+            <div class="stat-value">{{stats.search_requests}}</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="row g-3 mb-4">
+      <div class="col-md-6">
+        <div class="card h-100">
+          <div class="card-body">
+            <h6 class="card-subtitle mb-3">Database</h6>
+            <ul class="list-unstyled admin-kv">
+              <li><span>Configured</span><span>{{#if db_configured}}yes{{else}}no{{/if}}</span></li>
+              <li><span>Indexed pages</span><span>{{indexed_count}}</span></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-6">
+        <div class="card h-100">
+          <div class="card-body">
+            <h6 class="card-subtitle mb-3">Crawler</h6>
+            <ul class="list-unstyled admin-kv">
+              <li><span>Enabled</span><span>{{crawler_enabled}}</span></li>
+              <li><span>Scope</span><span>{{crawler_scope}}</span></li>
+              <li><span>Max indexed pages</span><span>{{max_indexed_pages}}</span></li>
+              <li><span>Interval (s)</span><span>{{interval_secs}}</span></li>
+              <li><span>Min content words</span><span>{{min_content_words}}</span></li>
+              <li><span>API auth enabled</span><span>{{api_auth_enabled}}</span></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="row g-3 mb-4">
+      <div class="col-md-6">
+        <div class="card h-100">
+          <div class="card-body">
+            <h6 class="card-subtitle mb-3">Request counters</h6>
+            <ul class="list-unstyled admin-kv">
+              <li><span>Analyze requests</span><span>{{stats.analyze_requests}}</span></li>
+              <li><span>Search requests</span><span>{{stats.search_requests}}</span></li>
+              <li><span>Tokens issued</span><span>{{stats.tokens_issued}}</span></li>
+              <li><span>Pages indexed</span><span>{{stats.pages_indexed}}</span></li>
+              <li><span>Pages skipped (thin content)</span><span>{{stats.pages_skipped}}</span></li>
+              <li><span>Pages failed</span><span>{{stats.pages_failed}}</span></li>
+            </ul>
+            <p class="hero-tagline small mb-0 mt-2">Counters reset on restart.</p>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-6">
+        <div class="card h-100">
+          <div class="card-body">
+            <h6 class="card-subtitle mb-3">Recently indexed</h6>
+            {{#if recent_pages}}
+              <ul class="list-unstyled admin-recent-pages">
+                {{#each recent_pages}}
+                  <li>
+                    <a href="{{this.url}}" target="_blank" rel="noopener noreferrer">{{this.title}}</a>
+                    <span class="result-url d-block">{{this.url}}</span>
+                  </li>
+                {{/each}}
+              </ul>
+            {{else}}
+              <p class="hero-tagline">Nothing indexed yet.</p>
+            {{/if}}
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <div class="d-flex justify-content-between align-items-center mb-3">
+          <h6 class="card-subtitle mb-0">Live activity</h6>
+          <span id="live-indicator" class="badge badge-topic">connecting…</span>
+        </div>
+        <div id="event-log" class="admin-event-log">
+          {{#each recent_events}}
+            <div class="admin-event-row">
+              <span class="admin-event-time">{{this.timestamp}}</span>
+              <span class="admin-event-step">{{this.step}}</span>
+              <span class="admin-event-url">{{this.url}}</span>
+              {{#if this.detail}}<span class="admin-event-detail">{{this.detail}}</span>{{/if}}
+            </div>
+          {{/each}}
+        </div>
+      </div>
+    </div>
+
+  </main>
+
+  <footer class="container py-4 text-center small">
+    <p class="mb-0">Clairity — admin</p>
+  </footer>
+
+  <script src="/static/bootstrap.bundle.min.js"></script>
+  <script>
+    (function () {
+      var log = document.getElementById('event-log');
+      var indicator = document.getElementById('live-indicator');
+      var source = new EventSource('/admin/events/stream');
+
+      source.onopen = function () {
+        indicator.textContent = 'live';
+      };
+      source.onerror = function () {
+        indicator.textContent = 'reconnecting…';
+      };
+      source.onmessage = function (e) {
+        try {
+          var event = JSON.parse(e.data);
+          var row = document.createElement('div');
+          row.className = 'admin-event-row admin-event-row-new';
+          row.innerHTML =
+            '<span class="admin-event-time">' + event.timestamp + '</span>' +
+            '<span class="admin-event-step">' + event.step + '</span>' +
+            '<span class="admin-event-url">' + event.url + '</span>' +
+            (event.detail ? '<span class="admin-event-detail">' + event.detail + '</span>' : '');
+          log.prepend(row);
+          while (log.children.length > 200) {
+            log.removeChild(log.lastChild);
+          }
+        } catch (err) {
+          // Ignore malformed events.
+        }
+      };
+    })();
+  </script>
+</body>
+</html>

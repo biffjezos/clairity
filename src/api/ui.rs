@@ -33,6 +33,8 @@ struct UiResult {
     summary: String,
     r#type: Option<String>,
     topic: Option<String>,
+    confidence_pct: Option<i64>,
+    caveat: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,6 +95,13 @@ pub async fn ui_handler(
                             .unwrap_or_else(|| "No summary available.".to_string()),
                         r#type: page.r#type,
                         topic: page.topic,
+                        confidence_pct: page.analysis.confidence.map(|c| (c * 100.0).round() as i64),
+                        caveat: page
+                            .analysis
+                            .limitations
+                            .first()
+                            .or_else(|| page.analysis.meta.warnings.first())
+                            .cloned(),
                     })
                     .collect(),
                 Err(e) => {
@@ -174,6 +183,8 @@ mod tests {
                 summary: "A guide to avoiding X.".to_string(),
                 r#type: Some("blog".to_string()),
                 topic: Some("technology".to_string()),
+                confidence_pct: Some(85),
+                caveat: Some("No empirical evidence provided.".to_string()),
             }],
         };
 
