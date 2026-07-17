@@ -13,7 +13,9 @@ use crate::auth::AuthStore;
 use crate::config::AppConfig;
 use crate::crawler::CrawlQueue;
 use crate::db::Store;
-use handlers::{analyze_handler, health_handler, search_handler, token_handler};
+use handlers::{
+    analyze_handler, crawler_status_handler, health_handler, search_handler, token_handler,
+};
 use ui::{bootstrap_css_handler, bootstrap_js_handler, style_handler, ui_handler};
 
 /// Shared application state passed to all handlers and the background crawler.
@@ -58,6 +60,7 @@ pub fn create_router(state: SharedState) -> Router {
     let protected = Router::new()
         .route("/analyze", axum::routing::post(analyze_handler))
         .route("/search", axum::routing::get(search_handler))
+        .route("/crawler/status", axum::routing::get(crawler_status_handler))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::require_api_auth,
