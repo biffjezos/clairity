@@ -91,8 +91,8 @@ pub async fn require_api_auth(
     }
 }
 
-/// Require HTTP Basic Auth matching `ADMIN_EMAIL`/`ADMIN_TOKEN` for
-/// `/api/admin/*` routes.
+/// Require HTTP Basic Auth matching `ADMIN_EMAIL`/`ADMIN_TOKEN` for the
+/// admin UI (`/admin/*`) and the admin actions it submits to (`/api/admin/*`).
 ///
 /// Returns 404 (not 401) if the admin area isn't configured at all, so its
 /// existence isn't revealed to unauthenticated probing. When it IS

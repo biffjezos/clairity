@@ -20,7 +20,7 @@ use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
 
 use crate::api::SharedState;
 
-/// `GET /api/admin`: a snapshot of database/crawler state, request counters,
+/// `GET /admin`: a snapshot of database/crawler state, request counters,
 /// recently indexed pages, and recent pipeline events.
 pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl IntoResponse {
     let stats = state.stats.snapshot();
@@ -202,13 +202,13 @@ pub async fn seed_handler(
         )),
     );
 
-    Redirect::to("/api/admin/settings")
+    Redirect::to("/admin/settings")
 }
 
 /// `POST /api/admin/exclusions`: add a crawl exclusion pattern (a substring
 /// match against candidate URLs - domain, path segment, or anything else
 /// an admin recognizes as junk not worth crawling). Redirects back to
-/// `/api/admin` (POST-redirect-GET, so refreshing the result page doesn't
+/// `/admin` (POST-redirect-GET, so refreshing the result page doesn't
 /// resubmit the form).
 pub async fn add_exclusion_handler(
     State(state): State<SharedState>,
@@ -222,7 +222,7 @@ pub async fn add_exclusion_handler(
             }
         }
     }
-    Redirect::to("/api/admin")
+    Redirect::to("/admin")
 }
 
 /// `POST /api/admin/exclusions/delete`: remove a crawl exclusion pattern.
@@ -235,7 +235,7 @@ pub async fn remove_exclusion_handler(
             eprintln!("Failed to remove exclusion pattern: {}", e);
         }
     }
-    Redirect::to("/api/admin")
+    Redirect::to("/admin")
 }
 
 /// `POST /api/admin/index/delete-all`: wipe every indexed page and reset the
@@ -258,7 +258,7 @@ pub async fn delete_all_pages_handler(State(state): State<SharedState>) -> impl 
             }
         }
     }
-    Redirect::to("/api/admin")
+    Redirect::to("/admin")
 }
 
 /// `POST /api/admin/crawler/rebuild-queue`: rebuild the in-memory crawl queue
@@ -278,7 +278,7 @@ pub async fn rebuild_queue_handler(State(state): State<SharedState>) -> impl Int
             state.events.push("(admin)", "queue rebuild failed", Some(e));
         }
     }
-    Redirect::to("/api/admin")
+    Redirect::to("/admin")
 }
 
 /// `POST /api/admin/crawler/pause`: stop the crawler bot from processing any
@@ -287,17 +287,17 @@ pub async fn rebuild_queue_handler(State(state): State<SharedState>) -> impl Int
 pub async fn pause_crawler_handler(State(state): State<SharedState>) -> impl IntoResponse {
     state.crawl_queue.pause();
     state.events.push("(admin)", "crawler paused", None);
-    Redirect::to("/api/admin")
+    Redirect::to("/admin")
 }
 
 /// `POST /api/admin/crawler/resume`: resume a paused crawler bot.
 pub async fn resume_crawler_handler(State(state): State<SharedState>) -> impl IntoResponse {
     state.crawl_queue.resume();
     state.events.push("(admin)", "crawler resumed", None);
-    Redirect::to("/api/admin")
+    Redirect::to("/admin")
 }
 
-/// `GET /api/admin/settings`: seeding controls (with the force-reindex/
+/// `GET /admin/settings`: seeding controls (with the force-reindex/
 /// skip-already-indexed choice) and admin-configurable runtime settings
 /// (currently just max_concurrent_domains).
 pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl IntoResponse {
@@ -348,5 +348,5 @@ pub async fn update_settings_handler(
             );
         }
     }
-    Redirect::to("/api/admin/settings")
+    Redirect::to("/admin/settings")
 }
