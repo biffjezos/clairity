@@ -203,6 +203,14 @@ pub struct Settings {
     /// keyword-only if semantic search isn't actually configured, so this
     /// setting can never silently produce zero results.
     pub search_mode: String,
+    /// Whether the crawler bot is paused. Mirrors `CrawlQueue::is_paused`,
+    /// which is otherwise in-memory only and would silently reset to
+    /// "running" on every restart/redeploy regardless of what an admin had
+    /// deliberately set - this is what makes the `/admin` pause/resume
+    /// toggle survive a restart. Not to be confused with `CRAWLER_ENABLED`
+    /// (an env var - whether the crawler bot runs at all); this only
+    /// matters when the bot is enabled in the first place.
+    pub crawler_paused: bool,
 }
 
 impl Default for Settings {
@@ -217,6 +225,7 @@ impl Default for Settings {
             max_content_words: 8000,
             oversized_document_action: "skip".to_string(),
             search_mode: "hybrid".to_string(),
+            crawler_paused: false,
         }
     }
 }
@@ -335,6 +344,7 @@ impl Store {
                 .get_str("search_mode")
                 .map(|s| s.to_string())
                 .unwrap_or(defaults.search_mode),
+            crawler_paused: doc.get_bool("crawler_paused").unwrap_or(defaults.crawler_paused),
         })
     }
 
@@ -353,6 +363,7 @@ impl Store {
                     "max_content_words": settings.max_content_words as i64,
                     "oversized_document_action": &settings.oversized_document_action,
                     "search_mode": &settings.search_mode,
+                    "crawler_paused": settings.crawler_paused,
                 } },
             )
             .upsert(true)

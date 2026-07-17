@@ -120,6 +120,20 @@ async fn main() {
         }
     }
 
+    // Restore the crawler's pause/resume state - CrawlQueue::new() always
+    // starts unpaused, so without this an admin's deliberate pause would
+    // silently be undone by every restart/redeploy.
+    if let Some(db) = &state.db {
+        match db.load_settings().await {
+            Ok(settings) if settings.crawler_paused => {
+                state.crawl_queue.pause();
+                tracing::info!("Crawler restored to paused state (persisted setting)");
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("Failed to load persisted crawler pause state: {}", e),
+        }
+    }
+
     let app = create_router(state.clone());
 
     // Spawn the background crawler bot. It's a no-op unless CRAWLER_ENABLED=true
