@@ -140,6 +140,34 @@ fn caveats_from_analysis(analysis: &crate::models::DocumentAnalysis) -> Vec<Stri
         .collect()
 }
 
+/// A multiplier applied to a document's text relevance score, nudging
+/// (not overriding) ranking based on quality signals the LLM already
+/// extracted - no embeddings/vector search involved, just arithmetic over
+/// fields already in the document:
+/// - promotional content is demoted significantly
+/// - higher self-reported confidence is rewarded slightly
+/// - more self-reported limitations is penalized slightly
+///
+/// Deliberately gentle (roughly 0.5-1.1x) so relevance still dominates -
+/// this reorders *among* relevant results, it doesn't surface irrelevant
+/// ones just because they look higher quality.
+pub(crate) fn quality_multiplier(analysis: &crate::models::DocumentAnalysis) -> f64 {
+    let mut multiplier = 1.0;
+
+    if analysis.promotional == Some(true) {
+        multiplier *= 0.6;
+    }
+
+    if let Some(confidence) = analysis.confidence {
+        multiplier *= 0.85 + (confidence.clamp(0.0, 1.0) * 0.2);
+    }
+
+    let limitations_penalty = (analysis.limitations.len() as f64 * 0.02).min(0.2);
+    multiplier *= 1.0 - limitations_penalty;
+
+    multiplier
+}
+
 /// Handler for the `GET /search` endpoint.
 pub async fn search_handler(
     State(state): State<SharedState>,
@@ -172,10 +200,24 @@ pub async fn search_handler(
 
     let limit = params.limit.unwrap_or(10).clamp(1, 50);
 
-    match db.search(query, limit).await {
-        Ok(pages) => {
+    // Fetch a wider candidate pool than requested so quality-based
+    // re-ranking has room to reorder within genuinely relevant matches,
+    // rather than just reshuffling an already-truncated top N.
+    let candidate_limit = (limit * 3).min(100);
+
+    match db.search(query, candidate_limit).await {
+        Ok(mut pages) => {
+            pages.sort_by(|a, b| {
+                let score_a = a.score.unwrap_or(1.0) * quality_multiplier(&a.analysis);
+                let score_b = b.score.unwrap_or(1.0) * quality_multiplier(&b.analysis);
+                score_b
+                    .partial_cmp(&score_a)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+
             let results: Vec<SearchResult> = pages
                 .into_iter()
+                .take(limit as usize)
                 .map(|page| SearchResult {
                     caveats: caveats_from_analysis(&page.analysis),
                     authors: page.analysis.entities.authors.clone(),
