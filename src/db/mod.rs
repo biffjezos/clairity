@@ -545,6 +545,32 @@ impl Store {
         Ok(results)
     }
 
+    /// Look up multiple pages by URL in one query. Used by
+    /// `pipeline::hybrid_search` to load full documents for URLs that only
+    /// came back from the semantic (Qdrant) side, not the keyword (Mongo
+    /// `$text`) side, which already returns full `StoredPage`s on its own.
+    pub async fn find_by_urls(&self, urls: &[String]) -> Result<Vec<StoredPage>, String> {
+        if urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let filter = doc! { "url": { "$in": urls }, "status": STATUS_INDEXED };
+        let mut cursor = self
+            .pages
+            .find(filter)
+            .await
+            .map_err(|e| format!("Failed to find pages by url: {}", e))?;
+
+        let mut results = Vec::new();
+        while let Some(page) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read pages: {}", e))?
+        {
+            results.push(page);
+        }
+        Ok(results)
+    }
+
     /// Delete a page by URL. Returns whether a page was actually removed.
     pub async fn delete_by_url(&self, url: &str) -> Result<bool, String> {
         let result = self

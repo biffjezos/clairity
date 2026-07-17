@@ -351,6 +351,18 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String) -> Result<(), S
     state.stats.pages_indexed.fetch_add(1, Ordering::Relaxed);
     state.events.push(url.as_str(), "stored in db", None);
 
+    if page.status == crate::db::STATUS_INDEXED {
+        if let Some(semantic) = &state.semantic {
+            match pipeline::embed_and_index(semantic, &page).await {
+                Ok(()) => state.events.push(url.as_str(), "embedded for semantic search", None),
+                Err(e) => {
+                    tracing::warn!("Failed to embed {}: {}", canonical_url, e);
+                    state.events.push(url.as_str(), "embedding failed", Some(e));
+                }
+            }
+        }
+    }
+
     state.crawl_queue.enqueue_links(
         &fetched.links.internal,
         &fetched.links.external,

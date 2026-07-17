@@ -18,6 +18,8 @@ pub struct AppConfig {
     pub log_level: String,
     /// Database configuration (optional; storage/search/crawler disabled if unset).
     pub db: Option<DbConfig>,
+    /// Semantic search configuration (optional; keyword-only search if unset).
+    pub semantic: Option<SemanticConfig>,
     /// Crawler configuration.
     pub crawler: CrawlerConfig,
     /// API authentication (access tokens, origin allow-list, quota) configuration.
@@ -99,6 +101,20 @@ pub struct DbConfig {
     pub uri: String,
     /// Database name.
     pub database: String,
+}
+
+/// Semantic search configuration: Voyage AI for embeddings, Qdrant for
+/// vector storage. `None` unless `VOYAGE_API_KEY`, `QDRANT_URL`, and
+/// `QDRANT_API_KEY` are all set - semantic search is a layer on top of
+/// keyword search, never required for the app to run (mirrors how `db` is
+/// optional).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SemanticConfig {
+    pub voyage_api_key: String,
+    pub voyage_model: String,
+    pub qdrant_url: String,
+    pub qdrant_api_key: String,
+    pub qdrant_collection: String,
 }
 
 /// Crawl scope: which links the crawler bot is allowed to follow.
@@ -212,6 +228,24 @@ impl AppConfig {
             database: env::var("MONGODB_DATABASE").unwrap_or_else(|_| "clairity".to_string()),
         });
 
+        // Semantic search is optional and all-or-nothing: it only turns on
+        // once every credential it needs is present, same as `db` above.
+        let semantic = match (
+            env::var("VOYAGE_API_KEY").ok(),
+            env::var("QDRANT_URL").ok(),
+            env::var("QDRANT_API_KEY").ok(),
+        ) {
+            (Some(voyage_api_key), Some(qdrant_url), Some(qdrant_api_key)) => Some(SemanticConfig {
+                voyage_api_key,
+                voyage_model: env::var("VOYAGE_MODEL").unwrap_or_else(|_| "voyage-3.5".to_string()),
+                qdrant_url,
+                qdrant_api_key,
+                qdrant_collection: env::var("QDRANT_COLLECTION")
+                    .unwrap_or_else(|_| "clairity_pages".to_string()),
+            }),
+            _ => None,
+        };
+
         let crawler = CrawlerConfig {
             enabled: env::var("CRAWLER_ENABLED")
                 .map(|v| v == "true" || v == "1")
@@ -278,6 +312,7 @@ impl AppConfig {
             port,
             log_level,
             db,
+            semantic,
             crawler,
             auth,
             admin,
@@ -298,6 +333,7 @@ impl Default for AppConfig {
             port: 3000,
             log_level: "info".to_string(),
             db: None,
+            semantic: None,
             crawler: CrawlerConfig {
                 enabled: false,
                 max_indexed_pages: default_max_indexed_pages(),

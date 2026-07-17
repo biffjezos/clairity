@@ -14,6 +14,7 @@ mod models;
 mod pipeline;
 mod preprocessing;
 mod prompt;
+mod semantic;
 
 use api::{build_state, create_router};
 use std::net::SocketAddr;
@@ -55,8 +56,53 @@ async fn main() {
         None
     };
 
+    // Connect to Voyage/Qdrant if configured. Optional and non-fatal, same
+    // as MongoDB above: semantic search layers on top of keyword search,
+    // it's never required for the app to run. The vector dimension isn't
+    // hardcoded to a specific Voyage model - it's learned once at startup
+    // by embedding a short probe string, so changing VOYAGE_MODEL later
+    // doesn't require a code change here.
+    let semantic = if let Some(semantic_config) = &config.semantic {
+        let voyage = semantic::VoyageClient::new(
+            semantic_config.voyage_api_key.clone(),
+            semantic_config.voyage_model.clone(),
+        );
+        match voyage.embed("clairity", semantic::InputType::Document).await {
+            Ok(probe_vector) => {
+                let qdrant = semantic::QdrantStore::new(
+                    semantic_config.qdrant_url.clone(),
+                    semantic_config.qdrant_api_key.clone(),
+                    semantic_config.qdrant_collection.clone(),
+                    probe_vector.len(),
+                );
+                match qdrant.ensure_collection().await {
+                    Ok(()) => {
+                        tracing::info!(
+                            "Semantic search enabled: Qdrant collection '{}', {}-dimensional vectors from Voyage model '{}'",
+                            semantic_config.qdrant_collection,
+                            probe_vector.len(),
+                            semantic_config.voyage_model,
+                        );
+                        Some(semantic::SemanticServices { voyage, qdrant })
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to set up Qdrant collection: {}. Semantic search disabled.", e);
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::error!("Failed to reach Voyage AI: {}. Semantic search disabled.", e);
+                None
+            }
+        }
+    } else {
+        tracing::info!("Semantic search not configured (VOYAGE_API_KEY/QDRANT_URL/QDRANT_API_KEY unset). Keyword search only.");
+        None
+    };
+
     // Build shared state (config + storage + in-memory crawl queue) and the router.
-    let state = build_state(config, db);
+    let state = build_state(config, db, semantic);
 
     // Restore persisted request counters, if any, so a restart resumes
     // counting instead of dropping back to zero.

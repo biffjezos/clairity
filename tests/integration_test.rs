@@ -134,6 +134,7 @@ fn test_config_loading() {
         port: 3000,
         log_level: "info".to_string(),
         db: None,
+        semantic: None,
         crawler: clairity::config::CrawlerConfig {
             enabled: false,
             max_indexed_pages: 500,

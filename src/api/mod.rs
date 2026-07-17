@@ -19,9 +19,9 @@ use crate::db::Store;
 use admin::{
     add_exclusion_handler, admin_events_stream_handler, admin_login_handler,
     admin_login_page_handler, admin_logout_handler, admin_overview_handler,
-    admin_settings_handler, delete_all_pages_handler, pause_crawler_handler,
-    rebuild_queue_handler, remove_exclusion_handler, resume_crawler_handler, seed_handler,
-    update_settings_handler,
+    admin_settings_handler, backfill_embeddings_handler, delete_all_pages_handler,
+    pause_crawler_handler, rebuild_queue_handler, remove_exclusion_handler,
+    resume_crawler_handler, seed_handler, update_settings_handler,
 };
 use handlers::{
     analyze_handler, crawler_status_handler, delete_page_handler, health_handler, pages_handler,
@@ -35,6 +35,10 @@ pub struct AppState {
     /// Storage layer. `None` when MONGODB_URI is not configured; storage,
     /// search, and the crawler are all disabled in that case.
     pub db: Option<Store>,
+    /// Voyage embeddings + Qdrant vector storage. `None` unless
+    /// VOYAGE_API_KEY/QDRANT_URL/QDRANT_API_KEY are all set - search falls
+    /// back to keyword-only in that case (see `pipeline::hybrid_search`).
+    pub semantic: Option<crate::semantic::SemanticServices>,
     /// In-memory crawl queue and seen-list.
     pub crawl_queue: CrawlQueue,
     /// Per-domain robots.txt cache, consulted by the crawler bot when
@@ -55,7 +59,11 @@ pub struct AppState {
 pub type SharedState = Arc<AppState>;
 
 /// Build the shared application state.
-pub fn build_state(config: AppConfig, db: Option<Store>) -> SharedState {
+pub fn build_state(
+    config: AppConfig,
+    db: Option<Store>,
+    semantic: Option<crate::semantic::SemanticServices>,
+) -> SharedState {
     let mut templates = handlebars::Handlebars::new();
     templates
         .register_template_string("index", include_str!("../../templates/index.hbs"))
@@ -79,6 +87,7 @@ pub fn build_state(config: AppConfig, db: Option<Store>) -> SharedState {
     Arc::new(AppState {
         config,
         db,
+        semantic,
         crawl_queue: CrawlQueue::new(),
         robots: RobotsCache::new(crate::pipeline::USER_AGENT),
         templates,
@@ -166,6 +175,10 @@ pub fn create_router(state: SharedState) -> Router {
         .route(
             "/api/admin/index/delete-all",
             axum::routing::post(delete_all_pages_handler),
+        )
+        .route(
+            "/api/admin/index/backfill-embeddings",
+            axum::routing::post(backfill_embeddings_handler),
         )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),

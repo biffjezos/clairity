@@ -164,6 +164,67 @@
 
     <div class="card mb-4">
       <div class="card-body">
+        <h6 class="card-subtitle mb-3">Crawl exclusions</h6>
+        <p class="hero-tagline small">
+          Any candidate URL containing one of these (case-insensitive) is never queued for crawling.
+          Domains, path segments, anything - e.g. <code>cdn-cgi</code>, <code>wp-admin</code>, <code>otherdomain.com</code>.
+        </p>
+        <form class="search-form mb-3" action="/api/admin/exclusions" method="post">
+          <div class="input-group">
+            <input type="text" class="form-control" name="pattern" placeholder="e.g. /wp-admin/" required>
+            <button class="btn btn-search" type="submit">Add</button>
+          </div>
+        </form>
+        {{#if exclusions}}
+          <input type="text" id="exclusion-filter" class="form-control form-control-sm mb-2"
+                 placeholder="Filter {{exclusion_count}} pattern(s)…" autocomplete="off">
+          <ul class="list-unstyled admin-exclusion-list" id="exclusion-list">
+            {{#each exclusions}}
+              <li>
+                <span>{{this}}</span>
+                <form action="/api/admin/exclusions/delete" method="post">
+                  <input type="hidden" name="pattern" value="{{this}}">
+                  <button class="btn btn-sm btn-outline-danger" type="submit">Remove</button>
+                </form>
+              </li>
+            {{/each}}
+          </ul>
+          <p class="hero-tagline small mb-0" id="exclusion-filter-empty" style="display: none;">
+            No patterns match that filter.
+          </p>
+        {{else}}
+          <p class="hero-tagline">No exclusion patterns configured yet.</p>
+        {{/if}}
+      </div>
+    </div>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <h6 class="card-subtitle mb-3">Semantic search</h6>
+        {{#if env_semantic_search_enabled}}
+          <p class="hero-tagline small">
+            Configured (Voyage embeddings + Qdrant vector search) - search results combine this with
+            keyword matching. New pages are embedded automatically as they're indexed.
+          </p>
+          <form method="post" action="/api/admin/index/backfill-embeddings">
+            <button class="btn btn-outline-secondary btn-sm" type="submit">Backfill embeddings</button>
+          </form>
+          <p class="hero-tagline small mb-0 mt-2">
+            One-time catch-up for pages indexed before semantic search was configured - they have no
+            vector yet, and the crawler never revisits an already-indexed URL on its own. Safe to run
+            more than once; already-embedded pages are simply overwritten with the same vector.
+          </p>
+        {{else}}
+          <p class="hero-tagline small mb-0">
+            Not configured - search is keyword-only. Set <code>VOYAGE_API_KEY</code>,
+            <code>QDRANT_URL</code>, and <code>QDRANT_API_KEY</code> to enable it (requires a redeploy).
+          </p>
+        {{/if}}
+      </div>
+    </div>
+
+    <div class="card mb-4">
+      <div class="card-body">
         <h6 class="card-subtitle mb-3">Environment configuration (read-only)</h6>
         <p class="hero-tagline small">
           Set via environment variables - changing these requires a redeploy, so they're shown here for
@@ -176,6 +237,7 @@
           <li><span>MAX_INDEXED_PAGES</span><span>{{env_max_indexed_pages}}</span></li>
           <li><span>MIN_CONTENT_WORDS</span><span>{{env_min_content_words}}</span></li>
           <li><span>API_AUTH_ENABLED</span><span>{{env_api_auth_enabled}}</span></li>
+          <li><span>SEMANTIC_SEARCH</span><span>{{#if env_semantic_search_enabled}}configured{{else}}not configured{{/if}}</span></li>
         </ul>
       </div>
     </div>
@@ -187,5 +249,25 @@
   </footer>
 
   <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
+  <script>
+    (function () {
+      var filterInput = document.getElementById('exclusion-filter');
+      if (!filterInput) return;
+      var list = document.getElementById('exclusion-list');
+      var items = list.querySelectorAll('li');
+      var empty = document.getElementById('exclusion-filter-empty');
+
+      filterInput.addEventListener('input', function () {
+        var term = filterInput.value.trim().toLowerCase();
+        var visible = 0;
+        items.forEach(function (item) {
+          var match = item.textContent.toLowerCase().indexOf(term) !== -1;
+          item.style.display = match ? '' : 'none';
+          if (match) visible++;
+        });
+        empty.style.display = visible === 0 ? '' : 'none';
+      });
+    })();
+  </script>
 </body>
 </html>

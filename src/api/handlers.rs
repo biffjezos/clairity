@@ -140,17 +140,6 @@ fn caveats_from_analysis(analysis: &crate::models::DocumentAnalysis) -> Vec<Stri
         .collect()
 }
 
-/// Combines a document's text relevance score with its LLM-judged quality
-/// total (`Quality::total`, roughly -2.0..3.0) into a single ranking key.
-/// Plain addition, on purpose: relevance says *this is a match*, quality
-/// says *this match is good*, and both numbers already mean something on
-/// their own - there's no hand-tuned coefficient here converting one
-/// into a fudge factor on the other. This reorders *among* matches that
-/// `search()` already returned; it doesn't decide what counts as a match.
-pub(crate) fn ranking_score(page: &crate::db::StoredPage) -> f64 {
-    page.score.unwrap_or(1.0) + page.analysis.quality.total()
-}
-
 /// Handler for the `GET /search` endpoint.
 pub async fn search_handler(
     State(state): State<SharedState>,
@@ -183,19 +172,8 @@ pub async fn search_handler(
 
     let limit = params.limit.unwrap_or(10).clamp(1, 50);
 
-    // Fetch a wider candidate pool than requested so quality-based
-    // re-ranking has room to reorder within genuinely relevant matches,
-    // rather than just reshuffling an already-truncated top N.
-    let candidate_limit = (limit * 3).min(100);
-
-    match db.search(query, candidate_limit).await {
-        Ok(mut pages) => {
-            pages.sort_by(|a, b| {
-                ranking_score(b)
-                    .partial_cmp(&ranking_score(a))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-
+    match pipeline::hybrid_search(db, state.semantic.as_ref(), query, limit as usize).await {
+        Ok(pages) => {
             let results: Vec<SearchResult> = pages
                 .into_iter()
                 .take(limit as usize)
@@ -309,11 +287,18 @@ pub async fn delete_page_handler(
     };
 
     match db.delete_by_url(&params.url).await {
-        Ok(true) => (
-            StatusCode::OK,
-            Json(serde_json::json!({"status": "success", "deleted": params.url})),
-        )
-            .into_response(),
+        Ok(true) => {
+            if let Some(semantic) = &state.semantic {
+                if let Err(e) = semantic.qdrant.delete_point(&params.url).await {
+                    eprintln!("Failed to delete Qdrant point for {}: {}", params.url, e);
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({"status": "success", "deleted": params.url})),
+            )
+                .into_response()
+        }
         Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(AnalysisResponse::Error(AnalysisError::new(
@@ -574,6 +559,22 @@ pub async fn analyze_handler(
                 Ok(()) => {
                     state.stats.pages_indexed.fetch_add(1, Ordering::Relaxed);
                     state.events.push(event_subject.as_str(), "stored in db", None);
+
+                    if page.status == crate::db::STATUS_INDEXED {
+                        if let Some(semantic) = &state.semantic {
+                            match pipeline::embed_and_index(semantic, &page).await {
+                                Ok(()) => state.events.push(
+                                    event_subject.as_str(),
+                                    "embedded for semantic search",
+                                    None,
+                                ),
+                                Err(e) => {
+                                    eprintln!("Failed to embed {}: {}", url, e);
+                                    state.events.push(event_subject.as_str(), "embedding failed", Some(e));
+                                }
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     eprintln!("Failed to store analysis for {}: {}", url, e);

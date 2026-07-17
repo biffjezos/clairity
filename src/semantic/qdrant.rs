@@ -1,0 +1,249 @@
+//! Qdrant REST client: stores and searches one vector per indexed page for
+//! semantic search. Plain REST calls (no official SDK dependency), matching
+//! the project's existing pattern for LLM backends
+//! (`src/llm/anthropic.rs`, `src/llm/openai.rs`).
+
+use serde::{Deserialize, Serialize};
+
+/// Deterministic point ID for a URL, so re-indexing the same URL always
+/// overwrites the same Qdrant point instead of creating a duplicate.
+/// FNV-1a: simple, stable across runs and Rust versions, no extra
+/// dependency (unlike deriving a UUID, which would need one).
+fn point_id(url: &str) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut hash = FNV_OFFSET;
+    for byte in url.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+#[derive(Debug, Serialize)]
+struct VectorParams {
+    size: usize,
+    distance: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateCollectionRequest {
+    vectors: VectorParams,
+}
+
+#[derive(Debug, Serialize)]
+struct Point<'a> {
+    id: u64,
+    vector: Vec<f32>,
+    payload: PointPayload<'a>,
+}
+
+#[derive(Debug, Serialize)]
+struct PointPayload<'a> {
+    url: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct UpsertPointsRequest<'a> {
+    points: Vec<Point<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+struct DeletePointsRequest {
+    points: Vec<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct SearchRequest {
+    vector: Vec<f32>,
+    limit: u64,
+    with_payload: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchResponse {
+    result: Vec<SearchResultPoint>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchResultPoint {
+    score: f32,
+    payload: SearchResultPayload,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchResultPayload {
+    url: Option<String>,
+}
+
+/// Client for a single Qdrant collection holding one vector per indexed
+/// page (a title+summary+claims embedding - see `pipeline::embed_and_index`),
+/// compared by cosine similarity.
+#[derive(Clone)]
+pub struct QdrantStore {
+    client: reqwest::Client,
+    base_url: String,
+    api_key: String,
+    collection: String,
+    vector_size: usize,
+}
+
+impl QdrantStore {
+    pub fn new(base_url: String, api_key: String, collection: String, vector_size: usize) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key,
+            collection,
+            vector_size,
+        }
+    }
+
+    fn collection_url(&self) -> String {
+        format!("{}/collections/{}", self.base_url, self.collection)
+    }
+
+    /// Create the collection if it doesn't already exist. A 409 (already
+    /// exists) is treated as success, not an error - this runs on every
+    /// startup.
+    pub async fn ensure_collection(&self) -> Result<(), String> {
+        let request = CreateCollectionRequest {
+            vectors: VectorParams {
+                size: self.vector_size,
+                distance: "Cosine",
+            },
+        };
+        let response = self
+            .client
+            .put(self.collection_url())
+            .header("api-key", &self.api_key)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|e| format!("Qdrant create-collection request failed: {}", e))?;
+
+        let status = response.status();
+        if status.is_success() || status == reqwest::StatusCode::CONFLICT {
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        Err(format!("Qdrant create-collection HTTP {}: {}", status, body))
+    }
+
+    /// Insert or overwrite a page's vector, keyed by URL.
+    pub async fn upsert_point(&self, url: &str, vector: Vec<f32>) -> Result<(), String> {
+        let request = UpsertPointsRequest {
+            points: vec![Point {
+                id: point_id(url),
+                vector,
+                payload: PointPayload { url },
+            }],
+        };
+        let response = self
+            .client
+            .put(format!("{}/points?wait=true", self.collection_url()))
+            .header("api-key", &self.api_key)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|e| format!("Qdrant upsert request failed: {}", e))?;
+
+        if response.status().is_success() {
+            return Ok(());
+        }
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        Err(format!("Qdrant upsert HTTP {}: {}", status, body))
+    }
+
+    /// Remove a page's vector by URL. A no-op (not an error) if it was
+    /// never indexed.
+    pub async fn delete_point(&self, url: &str) -> Result<(), String> {
+        let request = DeletePointsRequest {
+            points: vec![point_id(url)],
+        };
+        let response = self
+            .client
+            .post(format!("{}/points/delete?wait=true", self.collection_url()))
+            .header("api-key", &self.api_key)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|e| format!("Qdrant delete request failed: {}", e))?;
+
+        if response.status().is_success() {
+            return Ok(());
+        }
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        Err(format!("Qdrant delete HTTP {}: {}", status, body))
+    }
+
+    /// Delete and recreate the collection, wiping every vector - used by
+    /// the admin "wipe index" action to keep Qdrant in sync with MongoDB.
+    pub async fn delete_all(&self) -> Result<(), String> {
+        let response = self
+            .client
+            .delete(self.collection_url())
+            .header("api-key", &self.api_key)
+            .send()
+            .await
+            .map_err(|e| format!("Qdrant delete-collection request failed: {}", e))?;
+        if !response.status().is_success() && response.status() != reqwest::StatusCode::NOT_FOUND {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!("Qdrant delete-collection HTTP {}: {}", status, body));
+        }
+        self.ensure_collection().await
+    }
+
+    /// Nearest-neighbor search: returns `(url, similarity)` pairs, most
+    /// similar first.
+    pub async fn search(&self, vector: Vec<f32>, limit: u64) -> Result<Vec<(String, f32)>, String> {
+        let request = SearchRequest {
+            vector,
+            limit,
+            with_payload: true,
+        };
+        let response = self
+            .client
+            .post(format!("{}/points/search", self.collection_url()))
+            .header("api-key", &self.api_key)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|e| format!("Qdrant search request failed: {}", e))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!("Qdrant search HTTP {}: {}", status, body));
+        }
+
+        let parsed: SearchResponse = response
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse Qdrant search response: {}", e))?;
+
+        Ok(parsed
+            .result
+            .into_iter()
+            .filter_map(|point| point.payload.url.map(|url| (url, point.score)))
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn point_id_is_deterministic() {
+        assert_eq!(point_id("https://example.com/a"), point_id("https://example.com/a"));
+    }
+
+    #[test]
+    fn point_id_differs_for_different_urls() {
+        assert_ne!(point_id("https://example.com/a"), point_id("https://example.com/b"));
+    }
+}
