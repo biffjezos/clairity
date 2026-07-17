@@ -322,6 +322,75 @@ impl Store {
             .map_err(|e| format!("Failed to count pages: {}", e))
     }
 
+    /// Most common topics across indexed pages, for landing-page badges.
+    ///
+    /// `topic` is free text and often a comma-separated list (e.g.
+    /// "economics, capitalism"), not a clean single category - this splits
+    /// on commas, trims, and counts each part separately so badges are
+    /// individual topics rather than raw multi-value strings.
+    pub async fn topic_counts(&self, limit: usize) -> Result<Vec<(String, u64)>, String> {
+        let mut cursor = self
+            .pages
+            .find(doc! { "topic": { "$ne": mongodb::bson::Bson::Null } })
+            .projection(doc! { "topic": 1 })
+            .await
+            .map_err(|e| format!("Failed to fetch topics: {}", e))?;
+
+        let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        while let Some(page) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read topics: {}", e))?
+        {
+            let Some(topic) = page.topic else { continue };
+            for part in topic.split(',') {
+                let part = part.trim().to_lowercase();
+                if !part.is_empty() {
+                    *counts.entry(part).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut counted: Vec<(String, u64)> = counts.into_iter().collect();
+        counted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        counted.truncate(limit);
+        Ok(counted)
+    }
+
+    /// Pages whose `topic` field contains `topic` (case-insensitive
+    /// substring, since `topic` is often a comma-separated multi-value
+    /// string), best (highest self-reported confidence) first.
+    pub async fn find_by_topic(&self, topic: &str, limit: i64) -> Result<Vec<StoredPage>, String> {
+        let pattern = regex::escape(topic);
+        let filter = doc! { "topic": { "$regex": &pattern, "$options": "i" } };
+
+        let mut cursor = self
+            .pages
+            .find(filter)
+            .limit(limit)
+            .await
+            .map_err(|e| format!("Failed to query pages by topic: {}", e))?;
+
+        let mut results = Vec::new();
+        while let Some(page) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read pages: {}", e))?
+        {
+            results.push(page);
+        }
+
+        results.sort_by(|a, b| {
+            let confidence_a = a.analysis.confidence.unwrap_or(0.0);
+            let confidence_b = b.analysis.confidence.unwrap_or(0.0);
+            confidence_b
+                .partial_cmp(&confidence_a)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        Ok(results)
+    }
+
     /// Full-text search over indexed pages, ranked by relevance. Falls
     /// back to a substring match (url/title/summary) when the text index
     /// finds nothing - `$text` only matches whole words/stems, so a

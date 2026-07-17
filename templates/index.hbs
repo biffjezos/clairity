@@ -48,9 +48,24 @@
           </p>
         {{/unless}}
 
+        {{#unless has_query}}
+          {{#if topic_badges}}
+            <div class="topic-badges text-center mb-4">
+              <p class="hero-tagline mb-2">Or browse by topic:</p>
+              {{#each topic_badges}}
+                <a href="/?topic={{this.name}}" class="badge badge-topic-link me-1 mb-1">{{this.name}} ({{this.count}})</a>
+              {{/each}}
+            </div>
+          {{/if}}
+        {{/unless}}
+
         {{#if has_query}}
           {{#if search_available}}
-            <p class="hero-tagline mb-4 text-center">{{result_label}} for &ldquo;{{query}}&rdquo;</p>
+            {{#if active_topic}}
+              <p class="hero-tagline mb-4 text-center">{{result_label}} tagged &ldquo;{{active_topic}}&rdquo;</p>
+            {{else}}
+              <p class="hero-tagline mb-4 text-center">{{result_label}} for &ldquo;{{query}}&rdquo;</p>
+            {{/if}}
 
             {{#if results}}
               {{#each results}}
