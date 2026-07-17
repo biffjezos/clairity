@@ -373,15 +373,33 @@ fn reciprocal_rank_fusion<'a>(
 
 /// Query Qdrant for semantically similar pages, if semantic search is
 /// configured. A named `async fn` (not an inline `async` block) so its
-/// `Option`-returning `?` chain has an explicit type to infer against.
+/// `Option`-returning early-outs have an explicit type to infer against.
+///
+/// A failure here degrades a search to keyword-only rather than erroring
+/// it outright (see `hybrid_search`'s doc comment), which is the right
+/// behavior for a request in flight - but silently swallowing the error
+/// entirely would make a persistent failure (bad API key, wrong endpoint,
+/// a Voyage/Qdrant outage) invisible. Logged via `tracing::warn!` instead.
 async fn semantic_candidates(
     semantic: Option<&SemanticServices>,
     query: &str,
     limit: u64,
 ) -> Option<Vec<(String, f32)>> {
     let semantic = semantic?;
-    let vector = semantic.voyage.embed(query, InputType::Query).await.ok()?;
-    semantic.qdrant.search(vector, limit).await.ok()
+    let vector = match semantic.voyage.embed(query, InputType::Query).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("Semantic search: failed to embed query: {}", e);
+            return None;
+        }
+    };
+    match semantic.qdrant.search(vector, limit).await {
+        Ok(results) => Some(results),
+        Err(e) => {
+            tracing::warn!("Semantic search: Qdrant query failed: {}", e);
+            None
+        }
+    }
 }
 
 /// Combine keyword search (MongoDB `$text`, via `Store::search`) and, if
