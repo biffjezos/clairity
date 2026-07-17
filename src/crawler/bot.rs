@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::api::SharedState;
 use crate::db::{Store, StoredPage};
-use crate::models::{AnalysisConfig, Document};
+use crate::models::{AnalysisConfig, Document, DocumentAnalysis};
 use crate::pipeline;
 
 /// Run the crawler loop until the process exits.
@@ -142,10 +142,16 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
     // not worth an LLM call, but still worth crawling through for the real
     // articles they link to. Checked on the CLEANED text, not the raw HTML -
     // markup alone easily exceeds a word-count threshold on its own.
+    //
+    // Still stored (as link_only, no LLM call spent on it) rather than
+    // dropped outright: without a persistent record, this exact URL gets
+    // re-fetched from scratch every time some other page links to it again
+    // (every crawl after a restart wipes the in-memory seen-list), and it
+    // can never be found by find_by_url as already-handled.
     let word_count = cleaned_document.text.split_whitespace().count();
     if word_count < state.config.crawler.min_content_words {
         tracing::info!(
-            "Skipping {} ({} words after stripping, below MIN_CONTENT_WORDS={}) - queuing its links only",
+            "Skipping {} ({} words after stripping, below MIN_CONTENT_WORDS={}) - storing as link_only, queuing its links",
             url,
             word_count,
             state.config.crawler.min_content_words
@@ -156,6 +162,21 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
             "skipped: thin content",
             Some(format!("{} words", word_count)),
         );
+
+        let page = StoredPage::from_analysis(
+            canonical_url.clone(),
+            DocumentAnalysis::default(),
+            fetched.links.internal.clone(),
+            fetched.links.external.clone(),
+        );
+        match db.upsert(&page).await {
+            Ok(()) => state.events.push(url.as_str(), "stored in db (link_only)", None),
+            Err(e) => {
+                tracing::warn!("Failed to store thin-content page {}: {}", canonical_url, e);
+                state.events.push(url.as_str(), "store failed", Some(e));
+            }
+        }
+
         state.crawl_queue.enqueue_links(
             &fetched.links.internal,
             &fetched.links.external,
