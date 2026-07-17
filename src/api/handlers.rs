@@ -12,8 +12,8 @@ use crate::{
     auth::IssueError,
     db::StoredPage,
     models::{
-        AnalysisError, AnalysisRequest, AnalysisResponse, AnalysisResult, DebugInfo, SearchQuery,
-        SearchResponse, SearchResult,
+        AnalysisError, AnalysisRequest, AnalysisResponse, AnalysisResult, DebugInfo, PageOverview,
+        PagesQuery, PagesResponse, SearchQuery, SearchResponse, SearchResult,
     },
     pipeline,
 };
@@ -185,6 +185,60 @@ pub async fn search_handler(
     }
 }
 
+/// Handler for the `GET /pages` endpoint: a browsable overview of every
+/// indexed page, most recently fetched first (no search query needed).
+pub async fn pages_handler(
+    State(state): State<SharedState>,
+    Query(params): Query<PagesQuery>,
+) -> impl IntoResponse {
+    let Some(db) = &state.db else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(AnalysisResponse::Error(AnalysisError::new(
+                "Page overview is not available: no database configured",
+                None,
+            ))),
+        )
+            .into_response();
+    };
+
+    let limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let offset = params.offset.unwrap_or(0);
+
+    match db.list_pages(limit, offset).await {
+        Ok(pages) => {
+            let pages: Vec<PageOverview> = pages
+                .into_iter()
+                .map(|page| PageOverview {
+                    url: page.url,
+                    title: page.title,
+                    summary: page.summary,
+                    r#type: page.r#type,
+                    topic: page.topic,
+                    status: page.status,
+                    fetched_at: page.fetched_at,
+                })
+                .collect();
+
+            let response = PagesResponse {
+                status: "success".to_string(),
+                count: pages.len(),
+                pages,
+            };
+
+            (StatusCode::OK, Json(response)).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(AnalysisResponse::Error(AnalysisError::new(
+                format!("Failed to list pages: {}", e),
+                None,
+            ))),
+        )
+            .into_response(),
+    }
+}
+
 /// Handler for the `/analyze` endpoint.
 pub async fn analyze_handler(
     State(state): State<SharedState>,
@@ -243,13 +297,13 @@ pub async fn analyze_handler(
         );
     }
 
-    let outcome = match pipeline::run_analysis(
-        &state.config.llm,
+    let cleaned_document = pipeline::preprocess_document(
         &request.document,
-        &request.analysis,
         Some(request.processing.strip_markup.clone()),
-    )
-    .await
+    );
+
+    let outcome = match pipeline::run_analysis(&state.config.llm, &cleaned_document, &request.analysis)
+        .await
     {
         Ok(outcome) => outcome,
         Err(e) => {

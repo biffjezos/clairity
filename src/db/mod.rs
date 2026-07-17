@@ -140,6 +140,29 @@ impl Store {
             .map_err(|e| format!("Failed to query page: {}", e))
     }
 
+    /// List indexed pages, most recently fetched first. Unlike `search`,
+    /// this doesn't require a text query - it's a plain overview/browse.
+    pub async fn list_pages(&self, limit: i64, skip: u64) -> Result<Vec<StoredPage>, String> {
+        let mut cursor = self
+            .pages
+            .find(doc! {})
+            .sort(doc! { "fetched_at": -1 })
+            .skip(skip)
+            .limit(limit)
+            .await
+            .map_err(|e| format!("Failed to list pages: {}", e))?;
+
+        let mut results = Vec::new();
+        while let Some(page) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read pages: {}", e))?
+        {
+            results.push(page);
+        }
+        Ok(results)
+    }
+
     /// Count how many pages are currently indexed.
     pub async fn count(&self) -> Result<u64, String> {
         self.pages
@@ -151,7 +174,26 @@ impl Store {
     /// Full-text search over indexed pages, ranked by relevance.
     pub async fn search(&self, query: &str, limit: i64) -> Result<Vec<StoredPage>, String> {
         let filter = doc! { "$text": { "$search": query } };
-        let projection = doc! { "score": { "$meta": "textScore" } };
+        // A projection containing only the $meta score field puts MongoDB
+        // into inclusion mode, silently dropping every other field (title,
+        // summary, etc.) from the results. Every field StoredPage needs
+        // must be listed explicitly alongside it.
+        let projection = doc! {
+            "score": { "$meta": "textScore" },
+            "url": 1,
+            "title": 1,
+            "summary": 1,
+            "type": 1,
+            "topic": 1,
+            "questions": 1,
+            "answers": 1,
+            "claims": 1,
+            "analysis": 1,
+            "internal_links": 1,
+            "external_links": 1,
+            "fetched_at": 1,
+            "status": 1,
+        };
         let sort = doc! { "score": { "$meta": "textScore" } };
 
         let mut cursor = self

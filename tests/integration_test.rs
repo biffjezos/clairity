@@ -166,3 +166,54 @@ fn test_analysis_config_defaults() {
     assert!(config.fields.is_none());
     assert!(config.filter.is_none());
 }
+
+/// Regression test: the prompt actually sent to the LLM must be built from
+/// preprocessed (HTML-stripped, truncated) text, not the raw fetched
+/// document. A prior bug built the prompt from the original document while
+/// only using the cleaned one for a parameter the backends ignore, so every
+/// URL analysis silently sent raw, untruncated HTML to the LLM regardless
+/// of how much stripping/truncation logic existed elsewhere.
+#[test]
+fn test_pipeline_prompt_is_built_from_cleaned_text() {
+    use clairity::models::{AnalysisConfig, Document};
+    use clairity::pipeline::preprocess_document;
+    use clairity::prompt::PromptBuilder;
+
+    // A page with a huge script block and a mountain of repeated markup,
+    // well over the 50KB cleaning cap, wrapping a small amount of real text.
+    let script_junk = "console.log('noise');".repeat(5000);
+    let filler_tags = "<div class=\"x\"><span>filler</span></div>".repeat(2000);
+    let html = format!(
+        "<html><head><script>{}</script></head><body>{}<p>The real article text.</p></body></html>",
+        script_junk, filler_tags
+    );
+    assert!(html.len() > 100_000, "fixture should be well over 50KB raw");
+
+    let document = Document {
+        text: html,
+        url: None,
+        format: Some("html".to_string()),
+        metadata: Default::default(),
+    };
+
+    let cleaned = preprocess_document(&document, None);
+
+    // Cleaning must have actually happened: script content and tags gone,
+    // truncated to the 50KB cap.
+    assert!(!cleaned.text.contains("console.log"));
+    assert!(!cleaned.text.contains("<div"));
+    assert!(cleaned.text.len() <= 50_000 + 100); // + truncation marker slack
+    assert!(cleaned.text.contains("The real article text."));
+
+    let prompt = PromptBuilder::new().build_prompt(&cleaned, &AnalysisConfig::default());
+
+    // The prompt is what actually reaches the LLM - it must reflect the
+    // cleaned text's bound, not the original >100KB raw HTML.
+    assert!(
+        prompt.len() < 60_000,
+        "prompt should be bounded by the cleaned document, was {} bytes",
+        prompt.len()
+    );
+    assert!(!prompt.contains("console.log"));
+    assert!(prompt.contains("The real article text."));
+}

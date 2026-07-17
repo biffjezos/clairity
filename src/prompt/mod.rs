@@ -46,9 +46,11 @@ impl PromptBuilder {
     }
 
     /// Build a standard prompt (no filtering).
+    ///
+    /// Expects `document.text` to already be preprocessed (HTML-stripped,
+    /// truncated) by the caller - this function does not clean it itself.
     fn build_standard_prompt(&self, document: &Document, config: &AnalysisConfig) -> String {
         let cleaned_text = document.text.clone();
-        // TODO: Use preprocessor to clean the document
 
         format!(
             "{}\n{}\n{}",
