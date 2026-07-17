@@ -88,5 +88,10 @@ pub const INSTRUCTIONS: &str = r#"[INSTRUCTIONS]
    claims that would benefit from support - a joke or personal anecdote isn't penalized for lacking citations, a
    research or analytical piece is. If a dimension plainly doesn't apply to this document, use 0.0, never a
    negative default. Do not let length or verbosity influence these scores - judge substance, not word count.
+   Two documents of different type/topic can score equally well on quality even though one has many claims,
+   limitations, or unanswered questions and the other has almost none - having more (or fewer) fields filled
+   in is not itself a quality signal in either direction; only how well each document does what it set out to
+   do matters. A two-line joke with zero claims and zero gaps can be exactly as high-quality as a thorough
+   research paper with a dozen carefully-evidenced claims and openly-stated limitations.
 9. Return ONLY valid JSON matching the schema above. Do not include any text before or after the JSON.
 // NOTE: Future improvement - Consider prioritizing Q&A and problem-solving fields if token limits are a concern."#;

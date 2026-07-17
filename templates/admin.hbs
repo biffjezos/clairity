@@ -86,6 +86,20 @@
               Re-seeds the crawl queue from links already found on indexed pages - use this after a
               restart instead of manually re-running /analyze.
             </p>
+
+            <hr class="my-3">
+
+            <form method="post" action="/admin/seed">
+              <label for="seed-urls" class="form-label hero-tagline small mb-1">Seed new URLs to crawl</label>
+              <textarea id="seed-urls" name="urls" class="form-control form-control-sm mb-2" rows="3"
+                        placeholder="https://example.com/article-one&#10;https://example.com/article-two"></textarea>
+              <button class="btn btn-search btn-sm" type="submit">Add to queue</button>
+            </form>
+            <p class="hero-tagline small mb-0 mt-2">
+              One URL per line (or comma-separated). Already-indexed and excluded URLs are skipped. This
+              only queues them - the crawler bot above (when enabled) picks them up on its own schedule,
+              no separate "start" needed.
+            </p>
           </div>
         </div>
       </div>
