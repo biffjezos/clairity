@@ -57,12 +57,12 @@ pub async fn admin_login_handler(
             crate::admin::SESSION_COOKIE,
             session_token
         );
-        return (
-            StatusCode::OK,
-            [(header::SET_COOKIE, cookie)],
-            Redirect::to("/admin"),
-        )
-            .into_response();
+        // NOTE: don't wrap this in an explicit StatusCode - doing so
+        // overrides Redirect::to's own 303 status with whatever's given,
+        // silently turning the redirect into a 200 with an empty body (a
+        // blank page, no navigation) while still carrying a Location
+        // header the browser then ignores because it's not a 3xx response.
+        return ([(header::SET_COOKIE, cookie)], Redirect::to("/admin")).into_response();
     }
 
     render_login_page(&state, true)
@@ -483,4 +483,84 @@ pub async fn update_settings_handler(
         }
     }
     Redirect::to("/admin/settings")
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::api::{build_state, create_router};
+    use crate::config::{AdminConfig, AppConfig};
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use http::Request;
+    use tower::ServiceExt;
+
+    fn config_with_admin() -> AppConfig {
+        AppConfig {
+            admin: Some(AdminConfig {
+                email: "admin@example.com".to_string(),
+                token: "secret".to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Regression test for a real bug: wrapping `Redirect::to(...)` in a
+    /// tuple with an explicit `StatusCode::OK` silently overrides the
+    /// redirect's own 303 status, turning it into a 200 with an empty body
+    /// (a blank page) and a `Location` header the browser then ignores
+    /// because it's not a 3xx response - the login form appeared to do
+    /// nothing at all.
+    #[tokio::test]
+    async fn successful_login_redirects_to_admin_with_303_and_sets_cookie() {
+        let state = build_state(config_with_admin(), None);
+        let app = create_router(state);
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/admin/login")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("email=admin@example.com&token=secret"))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers().get("location").unwrap(), "/admin");
+        assert!(response.headers().get("set-cookie").is_some());
+    }
+
+    #[tokio::test]
+    async fn failed_login_rerenders_the_form_with_401_not_a_redirect() {
+        let state = build_state(config_with_admin(), None);
+        let app = create_router(state);
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/admin/login")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("email=admin@example.com&token=wrong"))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(response.headers().get("location").is_none());
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_admin_page_redirects_to_login() {
+        let state = build_state(config_with_admin(), None);
+        let app = create_router(state);
+
+        let request = Request::builder()
+            .method("GET")
+            .uri("/admin")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers().get("location").unwrap(), "/admin/login");
+    }
 }
