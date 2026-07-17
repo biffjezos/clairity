@@ -49,9 +49,6 @@ handlebars = "6"
 # Random token generation for API auth
 rand = "0.8"
 
-# HTTP Basic Auth decoding for the admin area
-base64 = "0.22"
-
 # Wraps the event log's broadcast channel as a Stream for SSE
 tokio-stream = { version = "0.1", features = ["sync"] }
 

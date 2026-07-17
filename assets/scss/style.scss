@@ -130,6 +130,21 @@ a {
   }
 }
 
+.badge-type-link {
+  background: rgba(155, 140, 255, 0.10);
+  color: $accent-violet;
+  border: 1px solid rgba(155, 140, 255, 0.35);
+  text-decoration: none;
+  display: inline-block;
+  transition: background 0.15s ease, border-color 0.15s ease;
+
+  &:hover {
+    background: rgba(155, 140, 255, 0.2);
+    border-color: rgba(155, 140, 255, 0.65);
+    color: $accent-violet;
+  }
+}
+
 .badge-confidence {
   background: rgba(255, 255, 255, 0.06);
   color: $text-muted;
@@ -189,6 +204,11 @@ a {
 .detail-empty {
   color: $text-muted;
   font-style: italic;
+}
+
+.form-error {
+  color: #e0b04a;
+  font-size: 0.85rem;
 }
 
 .result-authors {

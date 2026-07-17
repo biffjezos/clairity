@@ -1,14 +1,15 @@
 //! Admin area: an operational overview page and a live server-sent-events
 //! feed of what the analysis pipeline is doing. Gated by
-//! `middleware::require_admin_auth` (HTTP Basic Auth against
-//! ADMIN_EMAIL/ADMIN_TOKEN) at the router level - handlers here don't
-//! re-check auth themselves.
+//! `middleware::require_admin_auth` (a session cookie obtained via
+//! `/admin/login`) at the router level - handlers here don't re-check auth
+//! themselves, except the login/logout handlers, which are what auth is
+//! checked against.
 
 use std::convert::Infallible;
 
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         Html, IntoResponse, Redirect,
@@ -19,6 +20,88 @@ use serde::Deserialize;
 use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
 
 use crate::api::SharedState;
+
+/// `GET /admin/login`: render the login form. 404s if the admin area isn't
+/// configured, same as every other admin route.
+pub async fn admin_login_page_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    if state.config.admin.is_none() {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    }
+
+    render_login_page(&state, false)
+}
+
+/// Form body for `/admin/login`.
+#[derive(Debug, Deserialize)]
+pub struct LoginForm {
+    pub email: String,
+    pub token: String,
+}
+
+/// `POST /admin/login`: check credentials against ADMIN_EMAIL/ADMIN_TOKEN;
+/// on success, issue a session and set it as a cookie, then redirect to
+/// `/admin`. On failure, re-render the login form with an error - a plain
+/// page reload, not a stuck browser-native auth prompt.
+pub async fn admin_login_handler(
+    State(state): State<SharedState>,
+    Form(form): Form<LoginForm>,
+) -> impl IntoResponse {
+    let Some(admin) = &state.config.admin else {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    };
+
+    if form.email == admin.email && form.token == admin.token {
+        let session_token = state.admin_sessions.issue();
+        let cookie = format!(
+            "{}={}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=86400",
+            crate::admin::SESSION_COOKIE,
+            session_token
+        );
+        return (
+            StatusCode::OK,
+            [(header::SET_COOKIE, cookie)],
+            Redirect::to("/admin"),
+        )
+            .into_response();
+    }
+
+    render_login_page(&state, true)
+}
+
+/// `GET /admin/logout`: invalidate the session (if any) and clear the
+/// cookie. Not gated by `require_admin_auth` - logging out shouldn't
+/// require being logged in, and clearing an already-invalid cookie is
+/// harmless.
+pub async fn admin_logout_handler(State(state): State<SharedState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Some(token) = crate::admin::session_token_from_cookie(&headers) {
+        state.admin_sessions.revoke(&token);
+    }
+    let cookie = format!(
+        "{}=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0",
+        crate::admin::SESSION_COOKIE
+    );
+    (
+        [(header::SET_COOKIE, cookie)],
+        Redirect::to("/admin/login"),
+    )
+}
+
+fn render_login_page(state: &SharedState, error: bool) -> axum::response::Response {
+    let data = serde_json::json!({
+        "error": error,
+        "git_commit": state.config.git_commit,
+    });
+    match state.templates.render("admin_login", &data) {
+        Ok(html) => {
+            let status = if error { StatusCode::UNAUTHORIZED } else { StatusCode::OK };
+            (status, Html(html)).into_response()
+        }
+        Err(e) => {
+            eprintln!("Admin login template render failed: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+        }
+    }
+}
 
 /// `GET /admin`: a snapshot of database/crawler state, request counters,
 /// recently indexed pages, and recent pipeline events.

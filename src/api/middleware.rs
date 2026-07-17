@@ -6,14 +6,12 @@
 //! Entirely inert unless `API_AUTH_ENABLED=true`.
 
 use axum::{
-    body::Body,
     extract::{Request, State},
     http::{header, StatusCode},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
     Json,
 };
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::api::SharedState;
 use crate::auth::TokenError;
@@ -91,43 +89,31 @@ pub async fn require_api_auth(
     }
 }
 
-/// Require HTTP Basic Auth matching `ADMIN_EMAIL`/`ADMIN_TOKEN` for the
-/// admin UI (`/admin/*`) and the admin actions it submits to (`/api/admin/*`).
+/// Require a valid admin session cookie (see `/admin/login`) for the admin
+/// UI (`/admin/*`) and the admin actions it submits to (`/api/admin/*`).
 ///
-/// Returns 404 (not 401) if the admin area isn't configured at all, so its
-/// existence isn't revealed to unauthenticated probing. When it IS
-/// configured, a missing/wrong credential gets a real 401 with
-/// `WWW-Authenticate: Basic`, which makes browsers show their native
-/// login prompt - no custom login form needed.
+/// Returns 404 (not 401/redirect) if the admin area isn't configured at
+/// all, so its existence isn't revealed to unauthenticated probing. When it
+/// IS configured, a missing/invalid session redirects to `/admin/login`
+/// rather than returning a bare 401 - this used to be HTTP Basic Auth, but
+/// that has a well-known bad UX (browsers often won't re-prompt after a
+/// failed attempt, or keep silently resending cached wrong credentials),
+/// which is exactly what a real login form + session cookie avoids.
 pub async fn require_admin_auth(
     State(state): State<SharedState>,
     request: Request,
     next: Next,
 ) -> Response {
-    let Some(admin) = &state.config.admin else {
+    if state.config.admin.is_none() {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
-    };
+    }
 
-    let authorized = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Basic "))
-        .and_then(|encoded| STANDARD.decode(encoded).ok())
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|decoded| {
-            let (email, token) = decoded.split_once(':')?;
-            Some(email == admin.email && token == admin.token)
-        })
+    let authorized = crate::admin::session_token_from_cookie(request.headers())
+        .map(|token| state.admin_sessions.is_valid(&token))
         .unwrap_or(false);
 
     if !authorized {
-        return Response::builder()
-            .status(StatusCode::UNAUTHORIZED)
-            .header(header::WWW_AUTHENTICATE, "Basic realm=\"Clairity Admin\"")
-            .header(header::CONTENT_TYPE, "text/plain")
-            .body(Body::from("Unauthorized"))
-            .unwrap();
+        return Redirect::to("/admin/login").into_response();
     }
 
     next.run(request).await
