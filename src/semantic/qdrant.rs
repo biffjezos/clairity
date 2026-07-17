@@ -68,7 +68,13 @@ struct SearchResponse {
 #[derive(Debug, Deserialize)]
 struct SearchResultPoint {
     score: f32,
-    payload: SearchResultPayload,
+    /// Defensive: `Option` (with a default for a fully-missing key) rather
+    /// than a required field, in case Qdrant ever returns `null` or omits
+    /// this for a given point - a single such point would otherwise fail
+    /// deserialization for the *entire* response, silently losing every
+    /// other result in the batch along with it.
+    #[serde(default)]
+    payload: Option<SearchResultPayload>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -215,20 +221,33 @@ impl QdrantStore {
             .map_err(|e| format!("Qdrant search request failed: {}", e))?;
 
         let status = response.status();
+        // Read the body as text first (rather than `response.json()`
+        // directly) so a parse failure can still report exactly what came
+        // back - that's the difference between "something's wrong" and
+        // knowing what to fix.
+        let body = response
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read Qdrant search response body: {}", e))?;
+
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
             return Err(format!("Qdrant search HTTP {}: {}", status, body));
         }
 
-        let parsed: SearchResponse = response
-            .json()
-            .await
-            .map_err(|e| format!("Failed to parse Qdrant search response: {}", e))?;
+        let parsed: SearchResponse = serde_json::from_str(&body).map_err(|e| {
+            format!(
+                "Failed to parse Qdrant search response: {} - body: {}",
+                e, body
+            )
+        })?;
 
         Ok(parsed
             .result
             .into_iter()
-            .filter_map(|point| point.payload.url.map(|url| (url, point.score)))
+            .filter_map(|point| {
+                let url = point.payload?.url?;
+                Some((url, point.score))
+            })
             .collect())
     }
 }
