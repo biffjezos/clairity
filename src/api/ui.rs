@@ -208,18 +208,16 @@ pub async fn ui_handler(
                 Err(e) => eprintln!("UI type browse failed: {}", e),
             }
         } else if !trimmed.is_empty() {
-            match db.search(&trimmed, 60).await {
-                Ok(mut pages) => {
-                    pages.sort_by(|a, b| {
-                        crate::api::handlers::ranking_score(b)
-                            .partial_cmp(&crate::api::handlers::ranking_score(a))
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    results = pages
-                        .into_iter()
-                        .take(MAX_DISPLAYED_RESULTS)
-                        .map(UiResult::from)
-                        .collect();
+            match crate::pipeline::hybrid_search(
+                db,
+                state.semantic.as_ref(),
+                &trimmed,
+                MAX_DISPLAYED_RESULTS,
+            )
+            .await
+            {
+                Ok(pages) => {
+                    results = pages.into_iter().map(UiResult::from).collect();
                 }
                 Err(e) => eprintln!("UI search failed: {}", e),
             }

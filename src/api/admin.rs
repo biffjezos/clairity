@@ -149,12 +149,6 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         })
         .collect();
 
-    let exclusions = if let Some(db) = &state.db {
-        db.list_exclusions().await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
     let data = serde_json::json!({
         "db_configured": db_configured,
         "total_document_count": total_document_count,
@@ -165,6 +159,7 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         "crawler_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
         "queue_len": state.crawl_queue.queue_len(),
         "seen_len": state.crawl_queue.seen_len(),
+        "verify_queue_len": state.verify_queue.len(),
         "max_indexed_pages": state.config.crawler.max_indexed_pages,
         "interval_secs": state.config.crawler.interval_secs,
         "min_content_words": state.config.crawler.min_content_words,
@@ -172,7 +167,6 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         "stats": stats,
         "recent_pages": recent_pages,
         "recent_events": recent_events,
-        "exclusions": exclusions,
         "git_commit": state.config.git_commit,
     });
 
@@ -314,7 +308,7 @@ pub async fn add_exclusion_handler(
             }
         }
     }
-    Redirect::to("/admin")
+    Redirect::to("/admin/settings")
 }
 
 /// `POST /api/admin/exclusions/delete`: remove a crawl exclusion pattern.
@@ -327,7 +321,7 @@ pub async fn remove_exclusion_handler(
             eprintln!("Failed to remove exclusion pattern: {}", e);
         }
     }
-    Redirect::to("/admin")
+    Redirect::to("/admin/settings")
 }
 
 /// `POST /api/admin/index/delete-all`: wipe every indexed page and reset the
@@ -350,7 +344,66 @@ pub async fn delete_all_pages_handler(State(state): State<SharedState>) -> impl 
             }
         }
     }
+    if let Some(semantic) = &state.semantic {
+        if let Err(e) = semantic.qdrant.delete_all().await {
+            eprintln!("Failed to wipe Qdrant collection: {}", e);
+            state.events.push("(admin)", "Qdrant wipe failed", Some(e));
+        }
+    }
     Redirect::to("/admin")
+}
+
+/// `POST /api/admin/index/backfill-embeddings`: one-time catch-up for pages
+/// that were indexed before semantic search existed (or before it was
+/// configured) - they have no Qdrant vector yet, and the crawler never
+/// revisits an already-indexed URL on its own, so without this they'd stay
+/// unfindable by semantic search indefinitely. Walks every `indexed` page
+/// and embeds it, sequentially (not concurrently) to respect Voyage's
+/// per-account rate limits.
+pub async fn backfill_embeddings_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let (Some(db), Some(semantic)) = (&state.db, &state.semantic) else {
+        state.events.push(
+            "(admin)",
+            "embedding backfill skipped",
+            Some("database or semantic search not configured".to_string()),
+        );
+        return Redirect::to("/admin/settings");
+    };
+
+    let mut embedded = 0u64;
+    let mut failed = 0u64;
+    let mut offset = 0u64;
+    const BATCH_SIZE: i64 = 50;
+    loop {
+        let pages = match db.list_pages(BATCH_SIZE, offset).await {
+            Ok(pages) => pages,
+            Err(e) => {
+                eprintln!("Backfill: failed to list pages at offset {}: {}", offset, e);
+                break;
+            }
+        };
+        if pages.is_empty() {
+            break;
+        }
+        let batch_len = pages.len() as u64;
+        for page in pages.into_iter().filter(|p| p.status == crate::db::STATUS_INDEXED) {
+            match crate::pipeline::embed_and_index(semantic, &page).await {
+                Ok(()) => embedded += 1,
+                Err(e) => {
+                    eprintln!("Backfill: failed to embed {}: {}", page.url, e);
+                    failed += 1;
+                }
+            }
+        }
+        offset += batch_len;
+    }
+
+    state.events.push(
+        "(admin)",
+        "embedding backfill complete",
+        Some(format!("{} embedded, {} failed", embedded, failed)),
+    );
+    Redirect::to("/admin/settings")
 }
 
 /// `POST /api/admin/crawler/rebuild-queue`: rebuild the in-memory crawl queue
@@ -400,6 +453,12 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
         crate::db::Settings::default()
     };
 
+    let exclusions = if let Some(db) = &state.db {
+        db.list_exclusions().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let data = serde_json::json!({
         "db_configured": state.db.is_some(),
         "max_concurrent_domains": settings.max_concurrent_domains,
@@ -410,12 +469,15 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
         "allowed_languages": settings.allowed_languages.join(", "),
         "max_content_words": settings.max_content_words,
         "oversized_action_is_truncate": settings.oversized_document_action == "truncate",
+        "exclusion_count": exclusions.len(),
+        "exclusions": exclusions,
         "interval_secs": state.config.crawler.interval_secs,
         "env_crawler_enabled": state.config.crawler.enabled,
         "env_crawl_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
         "env_max_indexed_pages": state.config.crawler.max_indexed_pages,
         "env_min_content_words": state.config.crawler.min_content_words,
         "env_api_auth_enabled": state.config.auth.enabled,
+        "env_semantic_search_enabled": state.semantic.is_some(),
         "git_commit": state.config.git_commit,
     });
 
@@ -526,7 +588,7 @@ mod tests {
     /// nothing at all.
     #[tokio::test]
     async fn successful_login_redirects_to_admin_with_303_and_sets_cookie() {
-        let state = build_state(config_with_admin(), None);
+        let state = build_state(config_with_admin(), None, None);
         let app = create_router(state);
 
         let request = Request::builder()
@@ -545,7 +607,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_login_rerenders_the_form_with_401_not_a_redirect() {
-        let state = build_state(config_with_admin(), None);
+        let state = build_state(config_with_admin(), None, None);
         let app = create_router(state);
 
         let request = Request::builder()
@@ -563,7 +625,7 @@ mod tests {
 
     #[tokio::test]
     async fn unauthenticated_admin_page_redirects_to_login() {
-        let state = build_state(config_with_admin(), None);
+        let state = build_state(config_with_admin(), None, None);
         let app = create_router(state);
 
         let request = Request::builder()

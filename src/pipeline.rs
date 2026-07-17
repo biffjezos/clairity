@@ -1,11 +1,13 @@
 //! Shared analysis pipeline used by both the `/analyze` handler and the
 //! background crawler bot, so the two paths can't drift apart.
 
+use crate::db::StoredPage;
 use crate::llm::{create_backend, LlmConfig};
 use crate::models::{AnalysisConfig, Document, DocumentAnalysis, StripMarkupMode};
 use crate::preprocessing::links::{extract_links, LinkSet};
 use crate::preprocessing::Preprocessor;
 use crate::prompt::PromptBuilder;
+use crate::semantic::{InputType, SemanticServices};
 
 /// The User-Agent sent on every outbound fetch, including robots.txt
 /// lookups - a single source of truth so the two stay consistent.
@@ -59,6 +61,66 @@ pub async fn fetch_html(url: &str) -> Result<FetchedHtml, String> {
         .map_err(|e| format!("Failed to read response body: {}", e))?;
 
     Ok(FetchedHtml { html, resolved_url })
+}
+
+/// Whether `url` still resolves, checked with a lightweight `HEAD` request -
+/// used to decide if a dead outbound link (reported via `/api/link-check`
+/// when a searcher clicks through to it) should be pruned from the index.
+///
+/// Deliberately conservative: only a definitive "this resource is gone"
+/// signal counts as unreachable - HTTP 404/410, or a genuine connection
+/// failure (DNS didn't resolve, connection refused - not a bare timeout,
+/// which could just mean a slow server). A HEAD-unsupported response
+/// (405/501), a bot-blocking 403, other 4xx/5xx, or a timeout all count as
+/// "still there" - none of those actually mean the page is gone, and
+/// treating them as such would prune live pages on one flaky check.
+pub async fn is_reachable(url: &str) -> bool {
+    let client = reqwest::Client::new();
+    let response = client
+        .head(url)
+        .header("User-Agent", USER_AGENT)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await;
+
+    match response {
+        Ok(resp) => {
+            let status = resp.status();
+            status != reqwest::StatusCode::NOT_FOUND && status != reqwest::StatusCode::GONE
+        }
+        Err(e) => !e.is_connect(),
+    }
+}
+
+/// Check whether an already-indexed `url` is still reachable, and if it's
+/// confirmed dead (see `is_reachable`), prune it: the page itself, every
+/// other page's reference to it (so it stops being rediscovered and
+/// re-queued by the crawler), and its Qdrant vector if semantic search is
+/// configured. Returns whether it was pruned.
+///
+/// Deliberately re-checks `find_by_url` here rather than trusting the
+/// caller - by the time a queued verify job (see `crawler::VerifyQueue`)
+/// is actually processed, the URL may have already been deleted by
+/// something else, and there's no reason to spend a `HEAD` request on a
+/// URL that's no longer even in the index.
+pub async fn verify_and_prune_if_dead(
+    db: &crate::db::Store,
+    semantic: Option<&SemanticServices>,
+    url: &str,
+) -> Result<bool, String> {
+    if !matches!(db.find_by_url(url).await, Ok(Some(_))) {
+        return Ok(false);
+    }
+    if is_reachable(url).await {
+        return Ok(false);
+    }
+
+    db.delete_by_url(url).await?;
+    db.scrub_links_to(url).await?;
+    if let Some(semantic) = semantic {
+        semantic.qdrant.delete_point(url).await?;
+    }
+    Ok(true)
 }
 
 /// Extract internal/external links from already-fetched HTML, then extract
@@ -233,6 +295,237 @@ pub async fn run_analysis(
         raw_response: response,
         parse_error,
     })
+}
+
+/// Build the text embedded for semantic search from a page's LLM analysis -
+/// title/summary/topic/type/claims/questions/answers, not the raw article
+/// text. Keeps embedding calls short and cheap regardless of source
+/// document length (independent of `Settings::max_content_words`), and
+/// embeds the same distilled signal a human would judge relevance from,
+/// consistent with how the rest of the system already treats
+/// `DocumentAnalysis` as the canonical representation of a page.
+fn embedding_text(page: &StoredPage) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.extend(page.title.clone());
+    parts.extend(page.summary.clone());
+    parts.extend(page.topic.clone());
+    parts.extend(page.r#type.clone());
+    parts.extend(page.claims.iter().cloned());
+    parts.extend(page.questions.iter().cloned());
+    parts.extend(page.answers.iter().cloned());
+    parts.join("\n")
+}
+
+/// Embed a newly-indexed page and upsert it into Qdrant, so it becomes
+/// findable by semantic search. Best-effort by convention - callers log a
+/// failure and continue rather than failing the whole crawl/analyze
+/// request, since semantic search is a layer on top of the core index, not
+/// a requirement for it. Only ever called for `STATUS_INDEXED` pages -
+/// `link_only` pages are never shown in search, so there's no reason to
+/// spend a Voyage call on them.
+pub async fn embed_and_index(semantic: &SemanticServices, page: &StoredPage) -> Result<(), String> {
+    let text = embedding_text(page);
+    if text.trim().is_empty() {
+        return Ok(()); // Nothing meaningful to embed.
+    }
+    let vector = semantic.voyage.embed(&text, InputType::Document).await?;
+    semantic.qdrant.upsert_point(&page.url, vector).await
+}
+
+/// Reciprocal Rank Fusion constant - the standard choice in IR literature.
+/// Large enough that rank differences among top results still matter,
+/// without letting rank 1 completely dominate rank 2.
+const RRF_K: f64 = 60.0;
+
+/// How much LLM-judged quality can boost a result's rank: up to this
+/// fraction on top of its relevance score. Bounded and multiplicative so
+/// quality can reorder *within* a relevant cluster, but can never let an
+/// irrelevant-but-excellent page outrank a clearly relevant one - unlike a
+/// plain-addition blend, which mixes an unbounded relevance score with
+/// quality on incommensurate scales.
+const QUALITY_WEIGHT: f64 = 0.5;
+
+/// Map `Quality::total`'s documented `-2.0..3.0` range to `0.0..1.0`, so it
+/// can be used as a bounded multiplier rather than added to a
+/// differently-scaled relevance score.
+fn quality_norm(total: f64) -> f64 {
+    ((total + 2.0) / 5.0).clamp(0.0, 1.0)
+}
+
+/// Reciprocal Rank Fusion: combine any number of ranked URL lists into one
+/// relevance score per URL, using only each list's *rank order*, never raw
+/// scores. This is what makes it possible to combine a MongoDB `$text`
+/// relevance score and a Qdrant cosine similarity - two numbers that don't
+/// mean the same thing and can't be compared directly - without inventing
+/// an arbitrary conversion between them. A URL absent from a list simply
+/// doesn't get that list's term.
+fn reciprocal_rank_fusion<'a>(
+    ranked_lists: impl IntoIterator<Item = &'a [String]>,
+) -> std::collections::HashMap<String, f64> {
+    let mut scores: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    for list in ranked_lists {
+        for (rank, url) in list.iter().enumerate() {
+            *scores.entry(url.clone()).or_insert(0.0) += 1.0 / (RRF_K + rank as f64 + 1.0);
+        }
+    }
+    scores
+}
+
+/// Query Qdrant for semantically similar pages, if semantic search is
+/// configured. A named `async fn` (not an inline `async` block) so its
+/// `Option`-returning `?` chain has an explicit type to infer against.
+async fn semantic_candidates(
+    semantic: Option<&SemanticServices>,
+    query: &str,
+    limit: u64,
+) -> Option<Vec<(String, f32)>> {
+    let semantic = semantic?;
+    let vector = semantic.voyage.embed(query, InputType::Query).await.ok()?;
+    semantic.qdrant.search(vector, limit).await.ok()
+}
+
+/// Combine keyword search (MongoDB `$text`, via `Store::search`) and, if
+/// configured, semantic search (Qdrant nearest-neighbor over Voyage
+/// embeddings) into one ranked result list. Used by both `search_handler`
+/// and the free-text branch of `ui_handler` so the two paths can't drift
+/// apart - see this module's own doc comment for why that matters.
+///
+/// Ranking is Reciprocal Rank Fusion over the two lists' positions, then a
+/// bounded LLM-quality multiplier on top (see `RRF_K`/`QUALITY_WEIGHT`
+/// above for why, not raw score addition). If `semantic` is `None`, this
+/// degenerates to keyword-only RRF - still a strict improvement over
+/// adding an unbounded Mongo textScore to quality, so keyword-only
+/// deployments benefit from this fix too.
+pub async fn hybrid_search(
+    db: &crate::db::Store,
+    semantic: Option<&SemanticServices>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<StoredPage>, String> {
+    let candidate_limit = (limit * 3).min(100);
+
+    let keyword_future = db.search(query, candidate_limit as i64);
+    let semantic_future = semantic_candidates(semantic, query, candidate_limit as u64);
+    let (keyword_result, semantic_urls) = tokio::join!(keyword_future, semantic_future);
+    let keyword_pages = keyword_result?;
+
+    let keyword_urls: Vec<String> = keyword_pages.iter().map(|p| p.url.clone()).collect();
+    let semantic_urls: Vec<String> = semantic_urls
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(url, _similarity)| url)
+        .collect();
+    let rrf_scores = reciprocal_rank_fusion([keyword_urls.as_slice(), semantic_urls.as_slice()]);
+
+    // Pages already fetched via the keyword search are reused directly; any
+    // URL that only came back from semantic search still needs its full
+    // document loaded from Mongo.
+    let mut pages_by_url: std::collections::HashMap<String, StoredPage> =
+        keyword_pages.into_iter().map(|p| (p.url.clone(), p)).collect();
+    let missing_urls: Vec<String> = rrf_scores
+        .keys()
+        .filter(|url| !pages_by_url.contains_key(*url))
+        .cloned()
+        .collect();
+    if !missing_urls.is_empty() {
+        for page in db.find_by_urls(&missing_urls).await? {
+            pages_by_url.insert(page.url.clone(), page);
+        }
+    }
+
+    let mut ranked: Vec<(f64, StoredPage)> = rrf_scores
+        .into_iter()
+        .filter_map(|(url, rrf_score)| {
+            pages_by_url.remove(&url).map(|page| {
+                let quality = quality_norm(page.analysis.quality.total());
+                let final_score = rrf_score * (1.0 + QUALITY_WEIGHT * quality);
+                (final_score, page)
+            })
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(ranked.into_iter().take(limit).map(|(_, page)| page).collect())
+}
+
+#[cfg(test)]
+mod hybrid_search_tests {
+    use super::*;
+
+    fn page(url: &str, quality_total: f64) -> StoredPage {
+        use crate::models::{DocumentAnalysis, Quality};
+        StoredPage {
+            url: url.to_string(),
+            title: Some("Title".to_string()),
+            summary: Some("Summary".to_string()),
+            r#type: None,
+            topic: None,
+            questions: vec![],
+            answers: vec![],
+            claims: vec![],
+            analysis: DocumentAnalysis {
+                quality: Quality {
+                    answer_quality: Some((quality_total).clamp(0.0, 1.0)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            internal_links: vec![],
+            external_links: vec![],
+            fetched_at: chrono::Utc::now(),
+            status: crate::db::STATUS_INDEXED.to_string(),
+            score: None,
+        }
+    }
+
+    #[test]
+    fn quality_norm_maps_documented_range_to_unit_interval() {
+        assert_eq!(quality_norm(-2.0), 0.0);
+        assert_eq!(quality_norm(3.0), 1.0);
+        assert!((quality_norm(0.5) - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn quality_norm_clamps_outside_the_documented_range() {
+        assert_eq!(quality_norm(-10.0), 0.0);
+        assert_eq!(quality_norm(10.0), 1.0);
+    }
+
+    #[test]
+    fn rrf_rewards_a_url_ranked_first_in_both_lists_most() {
+        let a = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let b = vec!["a".to_string(), "c".to_string(), "b".to_string()];
+        let scores = reciprocal_rank_fusion([a.as_slice(), b.as_slice()]);
+        assert!(scores["a"] > scores["b"]);
+        assert!(scores["a"] > scores["c"]);
+    }
+
+    #[test]
+    fn rrf_gives_partial_credit_for_appearing_in_only_one_list() {
+        let a = vec!["a".to_string(), "only_in_a".to_string()];
+        let b = vec!["a".to_string(), "b".to_string()];
+        let scores = reciprocal_rank_fusion([a.as_slice(), b.as_slice()]);
+        // "a" appears first in both lists, so it should outscore anything
+        // that only appears in one.
+        assert!(scores["a"] > scores["only_in_a"]);
+        assert!(scores["a"] > scores["b"]);
+        // Appearing in only one list still contributes something, unlike
+        // the old score-addition approach where a missing relevance score
+        // defaulted to a neutral 1.0 indistinguishable from a real match.
+        assert!(scores["only_in_a"] > 0.0);
+    }
+
+    #[test]
+    fn embedding_text_composes_the_analysis_fields_not_raw_content() {
+        let mut p = page("https://a.com", 1.0);
+        p.claims = vec!["claim one".to_string()];
+        p.questions = vec!["question one".to_string()];
+        let text = embedding_text(&p);
+        assert!(text.contains("Title"));
+        assert!(text.contains("Summary"));
+        assert!(text.contains("claim one"));
+        assert!(text.contains("question one"));
+    }
 }
 
 #[cfg(test)]

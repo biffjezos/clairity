@@ -14,18 +14,18 @@ use crate::admin::{AdminSessions, EventLog, RequestStats};
 use crate::auth::AuthStore;
 use crate::config::AppConfig;
 use crate::crawler::robots::RobotsCache;
-use crate::crawler::CrawlQueue;
+use crate::crawler::{CrawlQueue, VerifyQueue};
 use crate::db::Store;
 use admin::{
     add_exclusion_handler, admin_events_stream_handler, admin_login_handler,
     admin_login_page_handler, admin_logout_handler, admin_overview_handler,
-    admin_settings_handler, delete_all_pages_handler, pause_crawler_handler,
-    rebuild_queue_handler, remove_exclusion_handler, resume_crawler_handler, seed_handler,
-    update_settings_handler,
+    admin_settings_handler, backfill_embeddings_handler, delete_all_pages_handler,
+    pause_crawler_handler, rebuild_queue_handler, remove_exclusion_handler,
+    resume_crawler_handler, seed_handler, update_settings_handler,
 };
 use handlers::{
-    analyze_handler, crawler_status_handler, delete_page_handler, health_handler, pages_handler,
-    search_handler, token_handler,
+    analyze_handler, crawler_status_handler, delete_page_handler, health_handler,
+    link_check_handler, pages_handler, search_handler, token_handler,
 };
 use ui::{bootstrap_css_handler, bootstrap_js_handler, style_handler, ui_handler};
 
@@ -35,8 +35,16 @@ pub struct AppState {
     /// Storage layer. `None` when MONGODB_URI is not configured; storage,
     /// search, and the crawler are all disabled in that case.
     pub db: Option<Store>,
+    /// Voyage embeddings + Qdrant vector storage. `None` unless
+    /// VOYAGE_API_KEY/QDRANT_URL/QDRANT_API_KEY are all set - search falls
+    /// back to keyword-only in that case (see `pipeline::hybrid_search`).
+    pub semantic: Option<crate::semantic::SemanticServices>,
     /// In-memory crawl queue and seen-list.
     pub crawl_queue: CrawlQueue,
+    /// Deduplicated queue of URLs awaiting a liveness check, fed by
+    /// `POST /api/link-check` and drained a few at a time by the crawler
+    /// bot's tick (see `pipeline::verify_and_prune_if_dead`).
+    pub verify_queue: VerifyQueue,
     /// Per-domain robots.txt cache, consulted by the crawler bot when
     /// `Settings::respect_robots_txt` is enabled.
     pub robots: RobotsCache,
@@ -55,7 +63,11 @@ pub struct AppState {
 pub type SharedState = Arc<AppState>;
 
 /// Build the shared application state.
-pub fn build_state(config: AppConfig, db: Option<Store>) -> SharedState {
+pub fn build_state(
+    config: AppConfig,
+    db: Option<Store>,
+    semantic: Option<crate::semantic::SemanticServices>,
+) -> SharedState {
     let mut templates = handlebars::Handlebars::new();
     templates
         .register_template_string("index", include_str!("../../templates/index.hbs"))
@@ -79,7 +91,9 @@ pub fn build_state(config: AppConfig, db: Option<Store>) -> SharedState {
     Arc::new(AppState {
         config,
         db,
+        semantic,
         crawl_queue: CrawlQueue::new(),
+        verify_queue: VerifyQueue::new(),
         robots: RobotsCache::new(crate::pipeline::USER_AGENT),
         templates,
         auth: AuthStore::new(),
@@ -96,7 +110,9 @@ pub fn build_state(config: AppConfig, db: Option<Store>) -> SharedState {
 ///   `/api/search`, `/api/pages`, `/api/crawler/status`, `/api/token`),
 ///   gated by `middleware::require_api_auth` (a bearer token + quota check,
 ///   inert unless API_AUTH_ENABLED=true) except `/api/token` itself, which
-///   issues those tokens and so can't require one.
+///   issues those tokens and so can't require one, and `/api/link-check`,
+///   fired directly from the public search page by an anonymous searcher's
+///   browser.
 /// - `/admin/*`: the admin UI - human-browsable HTML pages (overview,
 ///   settings, login).
 /// - `/api/admin/*`: the admin actions those pages submit to (form posts,
@@ -167,6 +183,10 @@ pub fn create_router(state: SharedState) -> Router {
             "/api/admin/index/delete-all",
             axum::routing::post(delete_all_pages_handler),
         )
+        .route(
+            "/api/admin/index/backfill-embeddings",
+            axum::routing::post(backfill_embeddings_handler),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::require_admin_auth,
@@ -181,6 +201,10 @@ pub fn create_router(state: SharedState) -> Router {
             axum::routing::get(bootstrap_js_handler),
         )
         .route("/health", axum::routing::get(health_handler))
+        // Fired by a searcher's browser (navigator.sendBeacon) when they
+        // click through to a result - not part of the authenticated JSON
+        // API, so it stays outside api_protected/require_api_auth.
+        .route("/api/link-check", axum::routing::post(link_check_handler))
         // Not behind require_admin_auth - this is how a session is
         // obtained in the first place (and logout, which just needs to
         // clear whatever cookie is presented, valid or not).

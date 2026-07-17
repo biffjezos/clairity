@@ -159,6 +159,22 @@
           badge.classList.add('detail-badge-active');
         }
       });
+
+      // When a searcher clicks through to a result, report the click so
+      // the server can queue a liveness check for it - pruned from the
+      // index later if it's confirmed gone, not checked right now.
+      // sendBeacon fires without delaying or blocking the navigation the
+      // click already triggered.
+      document.addEventListener('click', function (e) {
+        var link = e.target.closest('.card-title a[href]');
+        if (!link) return;
+        var checkUrl = '/api/link-check?url=' + encodeURIComponent(link.href);
+        if (navigator.sendBeacon) {
+          navigator.sendBeacon(checkUrl);
+        } else {
+          fetch(checkUrl, { method: 'POST', keepalive: true });
+        }
+      });
     })();
   </script>
 </body>

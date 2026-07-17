@@ -12,7 +12,17 @@ use crate::db::{Store, StoredPage};
 use crate::models::{AnalysisConfig, Document, DocumentAnalysis};
 use crate::pipeline;
 
-/// Run the crawler loop until the process exits.
+/// Max link-liveness checks (see `pipeline::verify_and_prune_if_dead`)
+/// processed per crawler tick. Small and fixed - unlike crawling, a verify
+/// job costs one `HEAD` request, not an LLM call, so it doesn't need to be
+/// tied to `max_concurrent_domains`.
+const VERIFY_BATCH_SIZE: usize = 5;
+
+/// Run the crawler loop until the process exits. Also drains
+/// `state.verify_queue` (link-liveness checks from `/api/link-check`) on
+/// the same tick - so, notably, that queue only gets processed when the
+/// crawler bot itself is enabled and configured, same as everything else
+/// here.
 ///
 /// No-op if `CRAWLER_ENABLED` is not set, or if no database is configured
 /// (there would be nowhere to store results).
@@ -54,6 +64,32 @@ pub async fn run(state: SharedState) {
 
         if state.crawl_queue.is_paused() {
             continue;
+        }
+
+        // Link-liveness checks (queued via POST /api/link-check) run every
+        // tick, ahead of the MAX_INDEXED_PAGES gate below - they only ever
+        // remove pages, never add to the count that gate is protecting, so
+        // there's no reason to hold them back when the index is full.
+        // Fire-and-forget: each is just one cheap HEAD request, not worth
+        // blocking the rest of this tick's crawl work on.
+        for url in state.verify_queue.dequeue_batch(VERIFY_BATCH_SIZE) {
+            let state = state.clone();
+            let db = db.clone();
+            tokio::spawn(async move {
+                match pipeline::verify_and_prune_if_dead(&db, state.semantic.as_ref(), &url).await {
+                    Ok(true) => {
+                        state.crawl_queue.mark_seen(&url);
+                        state.events.push(url.as_str(), "removed: dead link (confirmed via HEAD)", None);
+                    }
+                    Ok(false) => {
+                        state.events.push(url.as_str(), "link check: still reachable", None);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Link verify failed for {}: {}", url, e);
+                        state.events.push(url.as_str(), "link check failed", Some(e));
+                    }
+                }
+            });
         }
 
         let settings = db.load_settings().await.unwrap_or_default();
@@ -350,6 +386,18 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String) -> Result<(), S
     db.upsert(&page).await?;
     state.stats.pages_indexed.fetch_add(1, Ordering::Relaxed);
     state.events.push(url.as_str(), "stored in db", None);
+
+    if page.status == crate::db::STATUS_INDEXED {
+        if let Some(semantic) = &state.semantic {
+            match pipeline::embed_and_index(semantic, &page).await {
+                Ok(()) => state.events.push(url.as_str(), "embedded for semantic search", None),
+                Err(e) => {
+                    tracing::warn!("Failed to embed {}: {}", canonical_url, e);
+                    state.events.push(url.as_str(), "embedding failed", Some(e));
+                }
+            }
+        }
+    }
 
     state.crawl_queue.enqueue_links(
         &fetched.links.internal,

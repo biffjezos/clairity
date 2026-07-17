@@ -88,6 +88,7 @@
               <li><span>Interval (s)</span><span>{{interval_secs}}</span></li>
               <li><span>Min content words</span><span>{{min_content_words}}</span></li>
               <li><span>API auth enabled</span><span>{{api_auth_enabled}}</span></li>
+              <li><span>Links pending verification</span><span>{{verify_queue_len}}</span></li>
             </ul>
             <div class="d-flex flex-wrap gap-2 mt-3">
               {{#if crawler_paused}}
@@ -172,43 +173,13 @@
       </div>
     </div>
 
-    <div class="card mb-4">
-      <div class="card-body">
-        <h6 class="card-subtitle mb-3">Crawl exclusions</h6>
-        <p class="hero-tagline small">
-          Any candidate URL containing one of these (case-insensitive) is never queued for crawling.
-          Domains, path segments, anything - e.g. <code>cdn-cgi</code>, <code>wp-admin</code>, <code>otherdomain.com</code>.
-        </p>
-        <form class="search-form mb-3" action="/api/admin/exclusions" method="post">
-          <div class="input-group">
-            <input type="text" class="form-control" name="pattern" placeholder="e.g. /wp-admin/" required>
-            <button class="btn btn-search" type="submit">Add</button>
-          </div>
-        </form>
-        {{#if exclusions}}
-          <ul class="list-unstyled admin-exclusion-list">
-            {{#each exclusions}}
-              <li>
-                <span>{{this}}</span>
-                <form action="/api/admin/exclusions/delete" method="post">
-                  <input type="hidden" name="pattern" value="{{this}}">
-                  <button class="btn btn-sm btn-outline-danger" type="submit">Remove</button>
-                </form>
-              </li>
-            {{/each}}
-          </ul>
-        {{else}}
-          <p class="hero-tagline">No exclusion patterns configured yet.</p>
-        {{/if}}
-      </div>
-    </div>
-
     <div class="card mb-4 border-danger">
       <div class="card-body">
         <h6 class="card-subtitle mb-3 text-danger">Danger zone</h6>
         <p class="hero-tagline small">
-          Permanently deletes every indexed page and resets the crawl queue. There is no undo -
-          the crawler will start re-discovering pages from scratch on its next tick.
+          Permanently deletes every indexed page, resets the crawl queue, and (if semantic search is
+          configured) wipes its vector index too. There is no undo - the crawler will start
+          re-discovering pages from scratch on its next tick.
         </p>
         <form method="post" action="/api/admin/index/delete-all"
               onsubmit="return confirm('Delete the entire index? This cannot be undone.');">

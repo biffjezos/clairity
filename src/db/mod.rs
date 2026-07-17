@@ -545,6 +545,32 @@ impl Store {
         Ok(results)
     }
 
+    /// Look up multiple pages by URL in one query. Used by
+    /// `pipeline::hybrid_search` to load full documents for URLs that only
+    /// came back from the semantic (Qdrant) side, not the keyword (Mongo
+    /// `$text`) side, which already returns full `StoredPage`s on its own.
+    pub async fn find_by_urls(&self, urls: &[String]) -> Result<Vec<StoredPage>, String> {
+        if urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let filter = doc! { "url": { "$in": urls }, "status": STATUS_INDEXED };
+        let mut cursor = self
+            .pages
+            .find(filter)
+            .await
+            .map_err(|e| format!("Failed to find pages by url: {}", e))?;
+
+        let mut results = Vec::new();
+        while let Some(page) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read pages: {}", e))?
+        {
+            results.push(page);
+        }
+        Ok(results)
+    }
+
     /// Delete a page by URL. Returns whether a page was actually removed.
     pub async fn delete_by_url(&self, url: &str) -> Result<bool, String> {
         let result = self
@@ -553,6 +579,23 @@ impl Store {
             .await
             .map_err(|e| format!("Failed to delete page: {}", e))?;
         Ok(result.deleted_count > 0)
+    }
+
+    /// Remove every reference to `url` from other pages' `internal_links`/
+    /// `external_links` arrays. Used alongside `delete_by_url` when a link
+    /// is confirmed dead (see `pipeline::is_reachable`), so it doesn't keep
+    /// getting rediscovered and re-queued via other pages' links after the
+    /// dead page itself is gone. Returns how many pages were modified.
+    pub async fn scrub_links_to(&self, url: &str) -> Result<u64, String> {
+        let result = self
+            .pages
+            .update_many(
+                doc! {},
+                doc! { "$pull": { "internal_links": url, "external_links": url } },
+            )
+            .await
+            .map_err(|e| format!("Failed to scrub links to {}: {}", url, e))?;
+        Ok(result.modified_count)
     }
 
     /// Delete every indexed page. Returns how many were removed. Used by
