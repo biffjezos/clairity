@@ -30,3 +30,34 @@ pub struct SearchResponse {
     pub count: usize,
     pub results: Vec<SearchResult>,
 }
+
+/// Query parameters accepted by `GET /pages`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PagesQuery {
+    /// Maximum number of pages to return (clamped to [1, 100], default 20).
+    #[serde(default)]
+    pub limit: Option<i64>,
+    /// Number of pages to skip, for pagination (default 0).
+    #[serde(default)]
+    pub offset: Option<u64>,
+}
+
+/// A single entry in the `GET /pages` overview.
+#[derive(Debug, Clone, Serialize)]
+pub struct PageOverview {
+    pub url: String,
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub r#type: Option<String>,
+    pub topic: Option<String>,
+    pub status: String,
+    pub fetched_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Response body for `GET /pages`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PagesResponse {
+    pub status: String,
+    pub count: usize,
+    pub pages: Vec<PageOverview>,
+}
