@@ -10,14 +10,15 @@ pub mod ui;
 use axum::Router;
 use std::sync::Arc;
 
-use crate::admin::{EventLog, RequestStats};
+use crate::admin::{AdminSessions, EventLog, RequestStats};
 use crate::auth::AuthStore;
 use crate::config::AppConfig;
 use crate::crawler::robots::RobotsCache;
 use crate::crawler::CrawlQueue;
 use crate::db::Store;
 use admin::{
-    add_exclusion_handler, admin_events_stream_handler, admin_overview_handler,
+    add_exclusion_handler, admin_events_stream_handler, admin_login_handler,
+    admin_login_page_handler, admin_logout_handler, admin_overview_handler,
     admin_settings_handler, delete_all_pages_handler, pause_crawler_handler,
     rebuild_queue_handler, remove_exclusion_handler, resume_crawler_handler, seed_handler,
     update_settings_handler,
@@ -47,6 +48,8 @@ pub struct AppState {
     pub stats: RequestStats,
     /// Rolling log of pipeline steps, for the live admin view.
     pub events: EventLog,
+    /// Valid admin login sessions (see `/admin/login`).
+    pub admin_sessions: AdminSessions,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -66,6 +69,12 @@ pub fn build_state(config: AppConfig, db: Option<Store>) -> SharedState {
             include_str!("../../templates/admin_settings.hbs"),
         )
         .expect("Failed to register admin_settings.hbs template");
+    templates
+        .register_template_string(
+            "admin_login",
+            include_str!("../../templates/admin_login.hbs"),
+        )
+        .expect("Failed to register admin_login.hbs template");
 
     Arc::new(AppState {
         config,
@@ -76,6 +85,7 @@ pub fn build_state(config: AppConfig, db: Option<Store>) -> SharedState {
         auth: AuthStore::new(),
         stats: RequestStats::new(),
         events: EventLog::new(),
+        admin_sessions: AdminSessions::new(),
     })
 }
 
@@ -88,12 +98,12 @@ pub fn build_state(config: AppConfig, db: Option<Store>) -> SharedState {
 ///   inert unless API_AUTH_ENABLED=true) except `/api/token` itself, which
 ///   issues those tokens and so can't require one.
 /// - `/admin/*`: the admin UI - human-browsable HTML pages (overview,
-///   settings).
+///   settings, login).
 /// - `/api/admin/*`: the admin actions those pages submit to (form posts,
 ///   the live event SSE stream) - not meant to be visited directly.
-///   Both admin path spaces are gated by the same
-///   `middleware::require_admin_auth` (HTTP Basic Auth against
-///   ADMIN_EMAIL/ADMIN_TOKEN).
+///   Both admin path spaces (other than `/admin/login` and `/admin/logout`
+///   themselves) are gated by the same `middleware::require_admin_auth`
+///   (a session cookie obtained by logging in with ADMIN_EMAIL/ADMIN_TOKEN).
 /// - everything else (`/`, `/static/*`, `/health`): the public search UI,
 ///   static assets, and health check, all open.
 pub fn create_router(state: SharedState) -> Router {
@@ -170,7 +180,15 @@ pub fn create_router(state: SharedState) -> Router {
             "/static/bootstrap.bundle.min.js",
             axum::routing::get(bootstrap_js_handler),
         )
-        .route("/health", axum::routing::get(health_handler));
+        .route("/health", axum::routing::get(health_handler))
+        // Not behind require_admin_auth - this is how a session is
+        // obtained in the first place (and logout, which just needs to
+        // clear whatever cookie is presented, valid or not).
+        .route(
+            "/admin/login",
+            axum::routing::get(admin_login_page_handler).post(admin_login_handler),
+        )
+        .route("/admin/logout", axum::routing::get(admin_logout_handler));
 
     api_protected
         .merge(api_public)

@@ -6,9 +6,11 @@
 //! Neither is persisted; both reset on restart, the same tradeoff already
 //! made for the in-memory crawl queue (see `crawler::CrawlQueue`).
 
+use axum::http::{header, HeaderMap};
 use chrono::{DateTime, Utc};
+use rand::Rng;
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tokio::sync::broadcast;
@@ -153,6 +155,69 @@ impl Default for EventLog {
     }
 }
 
+/// Name of the cookie carrying the admin session token.
+pub const SESSION_COOKIE: &str = "admin_session";
+
+/// Server-side session store for the admin login (see `/admin/login`).
+/// Replaces HTTP Basic Auth, which has a well-known bad UX: once a browser
+/// caches a wrong password for a realm, several browsers either won't
+/// re-prompt on the next 401 or silently keep resending the same wrong
+/// credentials, leaving a user stuck with no way to retry short of clearing
+/// site data. A normal login form + session cookie sidesteps all of that -
+/// every attempt is a fresh page load.
+///
+/// In-memory only, like the crawl queue and event log: a restart logs
+/// everyone out, which just means logging back in.
+pub struct AdminSessions {
+    tokens: Mutex<HashSet<String>>,
+}
+
+impl AdminSessions {
+    pub fn new() -> Self {
+        Self {
+            tokens: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Issue a new session token after a successful login.
+    pub fn issue(&self) -> String {
+        let token: String = rand::thread_rng()
+            .sample_iter(&rand::distributions::Alphanumeric)
+            .take(48)
+            .map(char::from)
+            .collect();
+        self.tokens.lock().unwrap().insert(token.clone());
+        token
+    }
+
+    /// Whether `token` is a currently-valid session.
+    pub fn is_valid(&self, token: &str) -> bool {
+        self.tokens.lock().unwrap().contains(token)
+    }
+
+    /// Invalidate a session token (logout).
+    pub fn revoke(&self, token: &str) {
+        self.tokens.lock().unwrap().remove(token);
+    }
+}
+
+impl Default for AdminSessions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Extract the admin session token from the request's `Cookie` header, if
+/// present.
+pub fn session_token_from_cookie(headers: &HeaderMap) -> Option<String> {
+    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
+    cookie_header.split(';').find_map(|part| {
+        part.trim()
+            .strip_prefix(&format!("{}=", SESSION_COOKIE))
+            .map(|v| v.to_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,5 +263,41 @@ mod tests {
 
         let event = rx.recv().await.unwrap();
         assert_eq!(event.step, "fetching");
+    }
+
+    #[test]
+    fn admin_sessions_issued_tokens_are_valid_until_revoked() {
+        let sessions = AdminSessions::new();
+        let token = sessions.issue();
+        assert!(sessions.is_valid(&token));
+
+        sessions.revoke(&token);
+        assert!(!sessions.is_valid(&token));
+    }
+
+    #[test]
+    fn admin_sessions_rejects_unknown_token() {
+        let sessions = AdminSessions::new();
+        assert!(!sessions.is_valid("not-a-real-token"));
+    }
+
+    #[test]
+    fn session_token_from_cookie_finds_the_named_cookie_among_others() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            "foo=bar; admin_session=abc123; other=1".parse().unwrap(),
+        );
+        assert_eq!(session_token_from_cookie(&headers), Some("abc123".to_string()));
+    }
+
+    #[test]
+    fn session_token_from_cookie_returns_none_when_absent() {
+        let headers = HeaderMap::new();
+        assert_eq!(session_token_from_cookie(&headers), None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "foo=bar".parse().unwrap());
+        assert_eq!(session_token_from_cookie(&headers), None);
     }
 }

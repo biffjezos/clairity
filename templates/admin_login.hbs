@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clairity — Admin Login</title>
+  <link href="/static/bootstrap.min.css?v={{git_commit}}" rel="stylesheet">
+  <link href="/static/style.css?v={{git_commit}}" rel="stylesheet">
+</head>
+<body class="d-flex flex-column min-vh-100">
+
+  <header>
+    <nav class="navbar navbar-expand">
+      <div class="container">
+        <a class="navbar-brand" href="/">CLAIRITY</a>
+        <span class="navbar-text hero-tagline d-none d-md-inline">admin login</span>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container py-5 flex-grow-1 d-flex align-items-center justify-content-center">
+    <div class="col-12 col-sm-8 col-md-5 col-lg-4">
+      <div class="card">
+        <div class="card-body p-4">
+          <h5 class="card-title mb-3">Admin login</h5>
+
+          {{#if error}}
+            <p class="form-error mb-3">Invalid email or token.</p>
+          {{/if}}
+
+          <form method="post" action="/admin/login">
+            <div class="mb-3">
+              <label for="email" class="form-label hero-tagline small mb-1">Email</label>
+              <input type="email" class="form-control" id="email" name="email" required autofocus>
+            </div>
+            <div class="mb-3">
+              <label for="token" class="form-label hero-tagline small mb-1">Token</label>
+              <input type="password" class="form-control" id="token" name="token" required>
+            </div>
+            <button class="btn btn-search w-100" type="submit">Log in</button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="container py-4 text-center small">
+    <p class="mb-0">Clairity — admin login <span class="text-muted">· {{git_commit}}</span></p>
+  </footer>
+
+  <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
+</body>
+</html>
