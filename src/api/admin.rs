@@ -147,3 +147,23 @@ pub async fn remove_exclusion_handler(
     }
     Redirect::to("/admin")
 }
+
+/// `POST /admin/crawler/rebuild-queue`: rebuild the in-memory crawl queue
+/// from links already captured on indexed pages, so the crawler can resume
+/// after a restart without a manual `/analyze` reseed.
+pub async fn rebuild_queue_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    match crate::crawler::rebuild_queue_from_index(&state).await {
+        Ok((indexed, queued)) => {
+            state.events.push(
+                "(admin)",
+                "queue rebuilt",
+                Some(format!("{} indexed pages scanned, {} new URLs queued", indexed, queued)),
+            );
+        }
+        Err(e) => {
+            eprintln!("Failed to rebuild queue: {}", e);
+            state.events.push("(admin)", "queue rebuild failed", Some(e));
+        }
+    }
+    Redirect::to("/admin")
+}

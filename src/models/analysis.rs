@@ -66,6 +66,10 @@ pub struct DocumentAnalysis {
     /// Primary topic (e.g., "technology", "finance").
     #[serde(default)]
     pub topic: Option<String>,
+    /// Whether the document's primary purpose is promoting a product,
+    /// service, book, or business rather than informing objectively.
+    #[serde(default)]
+    pub promotional: Option<bool>,
 
     // Core Q&A and Problem-Solving Fields
     /// Questions raised (explicit or implicit).
