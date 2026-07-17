@@ -59,6 +59,9 @@
                     <h5 class="card-title">
                       <a href="{{this.url}}" target="_blank" rel="noopener noreferrer">{{this.title}}</a>
                     </h5>
+                    {{#if this.authors}}
+                      <p class="result-authors mb-2">by {{this.authors}}</p>
+                    {{/if}}
                     <div class="mb-2">
                       {{#if this.type}}<span class="badge badge-type me-1">{{this.type}}</span>{{/if}}
                       {{#if this.topic}}<span class="badge badge-topic me-1">{{this.topic}}</span>{{/if}}

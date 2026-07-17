@@ -21,7 +21,8 @@ Return a JSON object with this structure:
   "solves": ["What the document solves (high-level)"],
   "raises": ["What new issues it introduces"],
   "entities": {
-    "people": ["All people mentioned"],
+    "authors": ["The document's own author(s)/byline, if identifiable (e.g., \"By John Mackey\") - NOT repeated in 'people'"],
+    "people": ["All people mentioned, EXCLUDING the document's own author(s) - those go in 'authors' instead"],
     "owner": "Inferred owner (prioritize pronouns like I, my, we, our) or null",
     "organizations": ["All organizations mentioned"],
     "locations": ["All locations mentioned"],
@@ -49,6 +50,11 @@ pub const INSTRUCTIONS: &str = r#"[INSTRUCTIONS]
    - If the text uses "I", "my", "me", or "mine", infer the owner as the first person mentioned or the author.
    - If the text uses "we", "our", or "us", infer the owner as the first organization mentioned or the author.
    - Otherwise, leave as null.
+2a. For entities.authors vs entities.people:
+   - entities.authors: only the person/people who wrote this specific document (an explicit byline like
+     "By Jane Doe", or unambiguous first-person authorship). Leave as [] if no author is identifiable.
+   - entities.people: everyone else mentioned, referenced, quoted, or cited in the document. Do NOT
+     duplicate the author(s) here - they belong in entities.authors only.
 3. For 'claims', include only assertions or arguments (e.g., "X is the best solution").
    Do not include verifiable facts (e.g., "The book was published in 2020") or direct answers (use 'answers' for those).
 4. CRITICAL - For ALL array fields (questions, answers, claims, etc.):

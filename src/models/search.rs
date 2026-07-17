@@ -26,6 +26,8 @@ pub struct SearchResult {
     pub confidence: Option<f64>,
     /// A couple of the document's own flagged limitations/warnings, if any.
     pub caveats: Vec<String>,
+    /// The document's own author(s), if identifiable.
+    pub authors: Vec<String>,
 }
 
 /// Response body for `GET /search`.
@@ -59,6 +61,7 @@ pub struct PageOverview {
     pub stance: Option<String>,
     pub confidence: Option<f64>,
     pub caveats: Vec<String>,
+    pub authors: Vec<String>,
     pub status: String,
     pub fetched_at: chrono::DateTime<chrono::Utc>,
 }
