@@ -40,28 +40,42 @@ struct EmbedData {
     embedding: Vec<f32>,
 }
 
-/// Client for Voyage AI's embeddings API.
+/// Client for Voyage AI's embeddings API. Can use a different model for
+/// indexing (`embed_model`) than for search (`query_model`) - e.g. a
+/// higher-quality model for the one-time indexing cost, a cheaper/faster
+/// one for the per-search query cost - as long as both are in the same
+/// embedding-space family, since a search compares one against the other
+/// directly. Using the same model for both (the common case) is just the
+/// degenerate case of this.
 #[derive(Clone)]
 pub struct VoyageClient {
     client: reqwest::Client,
     api_key: String,
-    model: String,
+    embed_model: String,
+    query_model: String,
 }
 
 impl VoyageClient {
-    pub fn new(api_key: String, model: String) -> Self {
+    pub fn new(api_key: String, embed_model: String, query_model: String) -> Self {
         Self {
             client: reqwest::Client::new(),
             api_key,
-            model,
+            embed_model,
+            query_model,
         }
     }
 
-    /// Embed a single piece of text, returning its vector.
+    /// Embed a single piece of text, returning its vector. Which model is
+    /// used depends on `input_type`: `Document` uses `embed_model`,
+    /// `Query` uses `query_model`.
     pub async fn embed(&self, text: &str, input_type: InputType) -> Result<Vec<f32>, String> {
+        let model = match input_type {
+            InputType::Document => &self.embed_model,
+            InputType::Query => &self.query_model,
+        };
         let request = EmbedRequest {
             input: vec![text],
-            model: &self.model,
+            model,
             input_type: input_type.as_str(),
         };
 
