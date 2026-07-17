@@ -208,9 +208,11 @@ pub async fn ui_handler(
                 Err(e) => eprintln!("UI type browse failed: {}", e),
             }
         } else if !trimmed.is_empty() {
+            let settings = db.load_settings().await.unwrap_or_default();
             match crate::pipeline::hybrid_search(
                 db,
                 state.semantic.as_ref(),
+                &settings.search_mode,
                 &trimmed,
                 MAX_DISPLAYED_RESULTS,
             )

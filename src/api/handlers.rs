@@ -171,8 +171,9 @@ pub async fn search_handler(
     };
 
     let limit = params.limit.unwrap_or(10).clamp(1, 50);
+    let settings = db.load_settings().await.unwrap_or_default();
 
-    match pipeline::hybrid_search(db, state.semantic.as_ref(), query, limit as usize).await {
+    match pipeline::hybrid_search(db, state.semantic.as_ref(), &settings.search_mode, query, limit as usize).await {
         Ok(pages) => {
             let results: Vec<SearchResult> = pages
                 .into_iter()
