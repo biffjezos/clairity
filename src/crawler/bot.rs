@@ -76,7 +76,7 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
     tracing::info!("Crawling {}", url);
     state.events.push(url.as_str(), "fetching page", None);
 
-    let mut fetched = match pipeline::fetch_url_content(&url).await {
+    let fetched_html = match pipeline::fetch_html(&url).await {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!("Failed to fetch {}: {}", url, e);
@@ -87,8 +87,26 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
     };
     state.events.push(
         url.as_str(),
+        "fetched page",
+        Some(format!(
+            "{} words",
+            fetched_html.html.split_whitespace().count()
+        )),
+    );
+
+    let mut fetched = match pipeline::process_html(&fetched_html) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!("Failed to process {}: {}", url, e);
+            state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
+            state.events.push(url.as_str(), "content extraction failed", Some(e));
+            return Ok(());
+        }
+    };
+    state.events.push(
+        url.as_str(),
         "extracted content",
-        Some(format!("{} chars", fetched.content.len())),
+        Some(format!("{} words", fetched.content.split_whitespace().count())),
     );
 
     // Use the post-redirect, normalized URL as the identity key from here

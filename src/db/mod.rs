@@ -53,17 +53,23 @@ pub const STATUS_LINK_ONLY: &str = "link_only";
 
 impl StoredPage {
     /// Build a stored page from a URL, its analysis result, and the links
-    /// discovered on the page. Pages the LLM flagged as overview/index/
-    /// listing pages (see `DocumentAnalysis::is_overview_page`) are stored
-    /// as `link_only` - cached and still feeding the crawl queue, but never
-    /// surfaced in search or topic browsing.
+    /// discovered on the page. Stored as `link_only` - cached, and still
+    /// feeding the crawl queue, but never surfaced in search or topic
+    /// browsing - when either:
+    /// - the LLM flagged it as an overview/index/listing page (see
+    ///   `DocumentAnalysis::is_overview_page`), or
+    /// - it has no title, since a titleless page can't be shown as a search
+    ///   result in any meaningful way (search results always require a
+    ///   title to display).
     pub fn from_analysis(
         url: String,
         analysis: DocumentAnalysis,
         internal_links: Vec<String>,
         external_links: Vec<String>,
     ) -> Self {
-        let status = if analysis.is_overview_page == Some(true) {
+        let excluded_from_search =
+            analysis.is_overview_page == Some(true) || analysis.title.is_none();
+        let status = if excluded_from_search {
             STATUS_LINK_ONLY
         } else {
             STATUS_INDEXED
@@ -516,5 +522,42 @@ impl Store {
             results.push(page);
         }
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::DocumentAnalysis;
+
+    #[test]
+    fn from_analysis_is_indexed_when_titled_and_not_an_overview_page() {
+        let analysis = DocumentAnalysis {
+            title: Some("A real article".to_string()),
+            ..Default::default()
+        };
+        let page = StoredPage::from_analysis("https://a.com".to_string(), analysis, vec![], vec![]);
+        assert_eq!(page.status, STATUS_INDEXED);
+    }
+
+    #[test]
+    fn from_analysis_is_link_only_when_title_is_missing() {
+        let analysis = DocumentAnalysis {
+            title: None,
+            ..Default::default()
+        };
+        let page = StoredPage::from_analysis("https://a.com".to_string(), analysis, vec![], vec![]);
+        assert_eq!(page.status, STATUS_LINK_ONLY);
+    }
+
+    #[test]
+    fn from_analysis_is_link_only_when_flagged_an_overview_page_even_with_a_title() {
+        let analysis = DocumentAnalysis {
+            title: Some("Tag: capitalism".to_string()),
+            is_overview_page: Some(true),
+            ..Default::default()
+        };
+        let page = StoredPage::from_analysis("https://a.com".to_string(), analysis, vec![], vec![]);
+        assert_eq!(page.status, STATUS_LINK_ONLY);
     }
 }
