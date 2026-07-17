@@ -75,13 +75,23 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
         }
     };
 
-    // Pages with too little extracted content are usually overview/listing/
-    // category pages rather than real articles - not worth an LLM call, but
-    // still worth crawling through for the real articles they link to.
-    let word_count = fetched.content.split_whitespace().count();
+    let document = Document {
+        text: fetched.content,
+        url: Some(url.clone()),
+        format: Some("html".to_string()),
+        metadata: Default::default(),
+    };
+    let cleaned_document = pipeline::preprocess_document(&document, None);
+
+    // Pages with too little extracted content (after stripping HTML) are
+    // usually overview/listing/category pages rather than real articles -
+    // not worth an LLM call, but still worth crawling through for the real
+    // articles they link to. Checked on the CLEANED text, not the raw HTML -
+    // markup alone easily exceeds a word-count threshold on its own.
+    let word_count = cleaned_document.text.split_whitespace().count();
     if word_count < state.config.crawler.min_content_words {
         tracing::info!(
-            "Skipping {} ({} words, below MIN_CONTENT_WORDS={}) - queuing its links only",
+            "Skipping {} ({} words after stripping, below MIN_CONTENT_WORDS={}) - queuing its links only",
             url,
             word_count,
             state.config.crawler.min_content_words
@@ -94,20 +104,8 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
         return Ok(());
     }
 
-    let document = Document {
-        text: fetched.content,
-        url: Some(url.clone()),
-        format: Some("html".to_string()),
-        metadata: Default::default(),
-    };
-
-    let outcome = match pipeline::run_analysis(
-        &state.config.llm,
-        &document,
-        &AnalysisConfig::default(),
-        None,
-    )
-    .await
+    let outcome = match pipeline::run_analysis(&state.config.llm, &cleaned_document, &AnalysisConfig::default())
+        .await
     {
         Ok(o) => o,
         Err(e) => {

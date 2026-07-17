@@ -243,13 +243,13 @@ pub async fn analyze_handler(
         );
     }
 
-    let outcome = match pipeline::run_analysis(
-        &state.config.llm,
+    let cleaned_document = pipeline::preprocess_document(
         &request.document,
-        &request.analysis,
         Some(request.processing.strip_markup.clone()),
-    )
-    .await
+    );
+
+    let outcome = match pipeline::run_analysis(&state.config.llm, &cleaned_document, &request.analysis)
+        .await
     {
         Ok(outcome) => outcome,
         Err(e) => {

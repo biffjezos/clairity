@@ -106,6 +106,24 @@ pub fn clean_json_response(response: &str) -> String {
     cleaned.trim().to_string()
 }
 
+/// Preprocess a document's text (HTML-stripping, truncation to 50KB).
+///
+/// Exposed separately from `run_analysis` so callers can inspect the
+/// cleaned text - e.g. check its length - before deciding whether an LLM
+/// call is even worth making. Cleaning happens exactly once: the returned
+/// document's `text` is what actually gets sent to the LLM.
+pub fn preprocess_document(document: &Document, strip_markup: Option<StripMarkupMode>) -> Document {
+    let preprocessor = Preprocessor::default();
+    let cleaned_text = preprocessor.clean_document(document, strip_markup);
+
+    Document {
+        text: cleaned_text,
+        url: document.url.clone(),
+        format: document.format.clone(),
+        metadata: document.metadata.clone(),
+    }
+}
+
 /// Outcome of running a document through the LLM analysis pipeline.
 pub struct AnalysisOutcome {
     pub parsed: DocumentAnalysis,
@@ -113,32 +131,22 @@ pub struct AnalysisOutcome {
     pub parse_error: Option<String>,
 }
 
-/// Preprocess, prompt, call the LLM, and parse the response for a single document.
+/// Prompt, call the LLM, and parse the response for an already-preprocessed
+/// document (see `preprocess_document`).
 pub async fn run_analysis(
     llm_config: &LlmConfig,
-    document: &Document,
+    cleaned_document: &Document,
     analysis_config: &AnalysisConfig,
-    strip_markup: Option<StripMarkupMode>,
 ) -> Result<AnalysisOutcome, String> {
     let backend = create_backend(llm_config)
         .await
         .map_err(|e| format!("Failed to create LLM backend: {}", e))?;
 
-    let preprocessor = Preprocessor::default();
-    let cleaned_text = preprocessor.clean_document(document, strip_markup);
-
     let prompt_builder = PromptBuilder::new();
-    let prompt = prompt_builder.build_prompt(document, analysis_config);
-
-    let cleaned_document = Document {
-        text: cleaned_text,
-        url: document.url.clone(),
-        format: document.format.clone(),
-        metadata: document.metadata.clone(),
-    };
+    let prompt = prompt_builder.build_prompt(cleaned_document, analysis_config);
 
     let response = backend
-        .analyze(&prompt, &cleaned_document, analysis_config)
+        .analyze(&prompt, cleaned_document, analysis_config)
         .await
         .map_err(|e| format!("LLM error: {}", e))?;
 
