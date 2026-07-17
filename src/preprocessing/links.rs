@@ -12,12 +12,21 @@ pub struct LinkSet {
     pub external: Vec<String>,
 }
 
+/// URL path prefixes that are never real content, regardless of host -
+/// reserved namespaces injected by hosting/CDN infrastructure rather than
+/// the site itself. `/cdn-cgi/` is Cloudflare's reserved path on every
+/// proxied site (bot challenges, email obfuscation, analytics beacons,
+/// etc.) - links to it can end up in a page's raw HTML without ever being
+/// something a visitor would click, and crawling it wastes an LLM call on
+/// non-content (or worse, repeatedly hits Cloudflare's own infrastructure).
+const EXCLUDED_PATH_PREFIXES: &[&str] = &["/cdn-cgi/"];
+
 /// Extract all `<a href>` links from raw HTML, resolved against `base` and
 /// classified as internal (same host as `base`) or external.
 ///
-/// Non-http(s) schemes (mailto:, tel:, javascript:) are dropped, and
-/// fragments are stripped so `#section` anchors don't look like distinct
-/// crawl targets.
+/// Non-http(s) schemes (mailto:, tel:, javascript:) are dropped, links
+/// matching `EXCLUDED_PATH_PREFIXES` are dropped, and fragments are
+/// stripped so `#section` anchors don't look like distinct crawl targets.
 pub fn extract_links(html: &str, base: &Url) -> LinkSet {
     let document = Html::parse_document(html);
     let selector = match Selector::parse("a[href]") {
@@ -39,6 +48,13 @@ pub fn extract_links(html: &str, base: &Url) -> LinkSet {
         };
 
         if resolved.scheme() != "http" && resolved.scheme() != "https" {
+            continue;
+        }
+
+        if EXCLUDED_PATH_PREFIXES
+            .iter()
+            .any(|prefix| resolved.path().starts_with(prefix))
+        {
             continue;
         }
 
@@ -93,6 +109,19 @@ mod tests {
         let links = extract_links(html, &base());
         assert!(links.internal.is_empty());
         assert!(links.external.is_empty());
+    }
+
+    #[test]
+    fn drops_cdn_cgi_paths() {
+        let html = r#"
+            <a href="/cdn-cgi/content?id=abc123">Cloudflare-injected junk</a>
+            <a href="https://example.com/cdn-cgi/l/email-protection">Email protection</a>
+            <a href="/real-article">Real content</a>
+        "#;
+
+        let links = extract_links(html, &base());
+        assert_eq!(links.internal.len(), 1);
+        assert_eq!(links.internal[0], "https://example.com/real-article");
     }
 
     #[test]
