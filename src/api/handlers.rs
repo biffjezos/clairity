@@ -140,32 +140,15 @@ fn caveats_from_analysis(analysis: &crate::models::DocumentAnalysis) -> Vec<Stri
         .collect()
 }
 
-/// A multiplier applied to a document's text relevance score, nudging
-/// (not overriding) ranking based on quality signals the LLM already
-/// extracted - no embeddings/vector search involved, just arithmetic over
-/// fields already in the document:
-/// - promotional content is demoted significantly
-/// - higher self-reported confidence is rewarded slightly
-/// - more self-reported limitations is penalized slightly
-///
-/// Deliberately gentle (roughly 0.5-1.1x) so relevance still dominates -
-/// this reorders *among* relevant results, it doesn't surface irrelevant
-/// ones just because they look higher quality.
-pub(crate) fn quality_multiplier(analysis: &crate::models::DocumentAnalysis) -> f64 {
-    let mut multiplier = 1.0;
-
-    if analysis.promotional == Some(true) {
-        multiplier *= 0.6;
-    }
-
-    if let Some(confidence) = analysis.confidence {
-        multiplier *= 0.85 + (confidence.clamp(0.0, 1.0) * 0.2);
-    }
-
-    let limitations_penalty = (analysis.limitations.len() as f64 * 0.02).min(0.2);
-    multiplier *= 1.0 - limitations_penalty;
-
-    multiplier
+/// Combines a document's text relevance score with its LLM-judged quality
+/// total (`Quality::total`, roughly -2.0..3.0) into a single ranking key.
+/// Plain addition, on purpose: relevance says *this is a match*, quality
+/// says *this match is good*, and both numbers already mean something on
+/// their own - there's no hand-tuned coefficient here converting one
+/// into a fudge factor on the other. This reorders *among* matches that
+/// `search()` already returned; it doesn't decide what counts as a match.
+pub(crate) fn ranking_score(page: &crate::db::StoredPage) -> f64 {
+    page.score.unwrap_or(1.0) + page.analysis.quality.total()
 }
 
 /// Handler for the `GET /search` endpoint.
@@ -208,10 +191,8 @@ pub async fn search_handler(
     match db.search(query, candidate_limit).await {
         Ok(mut pages) => {
             pages.sort_by(|a, b| {
-                let score_a = a.score.unwrap_or(1.0) * quality_multiplier(&a.analysis);
-                let score_b = b.score.unwrap_or(1.0) * quality_multiplier(&b.analysis);
-                score_b
-                    .partial_cmp(&score_a)
+                ranking_score(b)
+                    .partial_cmp(&ranking_score(a))
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
 
@@ -409,6 +390,10 @@ pub async fn analyze_handler(
                 if request.document.format.is_none() {
                     request.document.format = Some("html".to_string());
                 }
+                // Use the post-redirect, normalized URL as the identity key
+                // from here on, so a requested URL that redirects to an
+                // already-canonical page doesn't create a second index entry.
+                request.document.url = Some(fetched.final_url.clone());
                 discovered_links = Some(fetched.links);
             }
             Err(e) => {

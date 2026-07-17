@@ -139,6 +139,40 @@ impl CrawlQueue {
     pub fn seen_len(&self) -> usize {
         self.seen.lock().unwrap().len()
     }
+
+    /// Reset the queue and seen-list to empty. Used alongside wiping the
+    /// index, so a fresh crawl doesn't start out thinking every page it
+    /// used to know about is still "seen".
+    pub fn clear(&self) {
+        self.todo.lock().unwrap().clear();
+        self.seen.lock().unwrap().clear();
+    }
+
+    /// Unconditionally queue specific URLs for crawling (an admin-provided
+    /// seed list), skipping any already seen or already queued. Unlike
+    /// `enqueue_links`, this ignores `CrawlScope` - there's no source page
+    /// to classify these as internal/external relative to, an admin adding
+    /// a seed means "crawl this," full stop. Returns how many were newly
+    /// queued.
+    pub fn seed(&self, urls: &[String]) -> usize {
+        let mut todo = self.todo.lock().unwrap();
+        let seen = self.seen.lock().unwrap();
+        let mut already_queued: HashSet<String> = todo.iter().cloned().collect();
+
+        let mut added = 0;
+        for url in urls {
+            if todo.len() >= MAX_QUEUE_SIZE {
+                break;
+            }
+            if seen.contains_key(url) || already_queued.contains(url) {
+                continue;
+            }
+            todo.push_back(url.clone());
+            already_queued.insert(url.clone());
+            added += 1;
+        }
+        added
+    }
 }
 
 impl Default for CrawlQueue {
@@ -202,6 +236,27 @@ mod tests {
 
         // Enqueueing the same batch again should not duplicate the pending entry.
         queue.enqueue_links(&internal, &[], CrawlScope::Internal);
+        assert_eq!(queue.queue_len(), 1);
+    }
+
+    #[test]
+    fn seed_queues_urls_ignoring_scope() {
+        let queue = CrawlQueue::new();
+        let urls = strings(&["https://a.com/1", "https://b.com/2"]);
+
+        assert_eq!(queue.seed(&urls), 2);
+        assert_eq!(queue.queue_len(), 2);
+        assert_eq!(queue.dequeue().as_deref(), Some("https://a.com/1"));
+        assert_eq!(queue.dequeue().as_deref(), Some("https://b.com/2"));
+    }
+
+    #[test]
+    fn seed_skips_seen_and_already_queued_including_within_the_same_batch() {
+        let queue = CrawlQueue::new();
+        queue.mark_seen("https://a.com/1");
+
+        let urls = strings(&["https://a.com/1", "https://a.com/2", "https://a.com/2"]);
+        assert_eq!(queue.seed(&urls), 1);
         assert_eq!(queue.queue_len(), 1);
     }
 

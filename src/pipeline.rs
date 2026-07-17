@@ -7,11 +7,18 @@ use crate::preprocessing::links::{extract_links, LinkSet};
 use crate::preprocessing::Preprocessor;
 use crate::prompt::PromptBuilder;
 
-/// Result of fetching a URL: the extracted article text plus the links
-/// discovered on the page before readability stripped them away.
+/// Result of fetching a URL: the extracted article text, the links
+/// discovered on the page before readability stripped them away, and the
+/// canonical (post-redirect, normalized) URL the content actually came from.
 pub struct FetchedPage {
     pub content: String,
     pub links: LinkSet,
+    /// The URL after following any redirects, normalized. Two different
+    /// requested URLs that redirect to the same page (e.g. an http link and
+    /// an https link, or a tracking-tagged link) resolve to the same
+    /// `final_url`, so callers should use this - not the originally
+    /// requested URL - as the identity key for caching/storage.
+    pub final_url: String,
 }
 
 /// Fetch a URL, extract its internal/external links from the raw HTML, then
@@ -30,20 +37,27 @@ pub async fn fetch_url_content(url: &str) -> Result<FetchedPage, String> {
         return Err(format!("HTTP {}: {}", response.status(), url));
     }
 
+    // Capture the post-redirect URL before consuming the response body -
+    // reqwest follows redirects by default, so this may differ from `url`.
+    let resolved_url = crate::preprocessing::links::normalize_url(response.url());
+
     let html = response
         .text()
         .await
         .map_err(|e| format!("Failed to read response body: {}", e))?;
 
-    let parsed_url = url::Url::parse(url).map_err(|e| format!("Invalid URL: {}", e))?;
-
     // Extract links from the raw HTML before readability strips everything
-    // down to article content.
-    let links = extract_links(&html, &parsed_url);
+    // down to article content, resolving relative links against the actual
+    // (post-redirect) location of the page.
+    let links = extract_links(&html, &resolved_url);
 
-    let content = extract_article_content(&html, &parsed_url)?;
+    let content = extract_article_content(&html, &resolved_url)?;
 
-    Ok(FetchedPage { content, links })
+    Ok(FetchedPage {
+        content,
+        links,
+        final_url: resolved_url.to_string(),
+    })
 }
 
 /// Extract article content from HTML using the readability algorithm.

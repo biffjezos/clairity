@@ -70,6 +70,14 @@ pub struct DocumentAnalysis {
     /// service, book, or business rather than informing objectively.
     #[serde(default)]
     pub promotional: Option<bool>,
+    /// True if this is primarily a list/index/category/tag-archive/homepage/
+    /// navigation page - little substantive content of its own, mainly
+    /// links to other pages - rather than a standalone article. Such pages
+    /// are still fetched, analyzed, and cached (so the crawler doesn't
+    /// re-visit them every cycle, and their links keep feeding the crawl
+    /// queue), but are excluded from search results and topic browsing.
+    #[serde(default)]
+    pub is_overview_page: Option<bool>,
 
     // Core Q&A and Problem-Solving Fields
     /// Questions raised (explicit or implicit).
@@ -126,6 +134,57 @@ pub struct DocumentAnalysis {
     // Meta Fields
     #[serde(default)]
     pub meta: Meta,
+
+    /// Dimensional quality judgment, made by the LLM at analysis time with
+    /// full document context, relative to what the document itself is
+    /// trying to do. See `Quality::total` for how this feeds ranking.
+    #[serde(default)]
+    pub quality: Quality,
+}
+
+/// LLM-judged quality dimensions, each scored relative to the document's own
+/// inferred purpose (see the prompt instructions) rather than a universal
+/// checklist. The three positive dimensions run 0.0 (not applicable/absent)
+/// to 1.0 (excellent); the two penalty dimensions run -1.0 (severe) to 0.0
+/// (no penalty/not applicable). A dimension that doesn't apply to a given
+/// document (e.g. evidence_quality for a document that makes no factual
+/// claims) should be 0.0, never a negative default.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Quality {
+    /// How well the document answers the questions it itself raises.
+    #[serde(default)]
+    pub answer_quality: Option<f64>,
+    /// How well claims/results are backed by evidence, data, or sound
+    /// reasoning appropriate to the document's type.
+    #[serde(default)]
+    pub evidence_quality: Option<f64>,
+    /// How effectively the document solves or makes progress on the
+    /// problems it addresses.
+    #[serde(default)]
+    pub solving_quality: Option<f64>,
+    /// Penalty for leaving questions unanswered when the document's own
+    /// purpose implies it should answer them.
+    #[serde(default)]
+    pub unanswered_penalty: Option<f64>,
+    /// Penalty for asserting claims as fact without support, proportional
+    /// to how central and unfounded they are.
+    #[serde(default)]
+    pub unsupported_claims_penalty: Option<f64>,
+}
+
+impl Quality {
+    /// Sum of all five dimensions, treating an absent (null) dimension as
+    /// 0.0 (neutral) rather than penalizing it. Plain addition, deliberately -
+    /// each dimension is already a holistic LLM judgment made with full
+    /// document context, so combining them doesn't need its own arithmetic
+    /// beyond "add up what the LLM already decided."
+    pub fn total(&self) -> f64 {
+        self.answer_quality.unwrap_or(0.0)
+            + self.evidence_quality.unwrap_or(0.0)
+            + self.solving_quality.unwrap_or(0.0)
+            + self.unanswered_penalty.unwrap_or(0.0)
+            + self.unsupported_claims_penalty.unwrap_or(0.0)
+    }
 }
 
 /// Problems section of the analysis.

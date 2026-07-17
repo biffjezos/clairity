@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Clairity — Semantic Search</title>
-  <link href="/static/bootstrap.min.css" rel="stylesheet">
-  <link href="/static/style.css" rel="stylesheet">
+  <link href="/static/bootstrap.min.css?v={{git_commit}}" rel="stylesheet">
+  <link href="/static/style.css?v={{git_commit}}" rel="stylesheet">
 </head>
 <body class="d-flex flex-column min-vh-100">
 
@@ -53,7 +53,7 @@
             <div class="topic-badges text-center mb-4">
               <p class="hero-tagline mb-2">Or browse by topic:</p>
               {{#each topic_badges}}
-                <a href="/?topic={{this.name}}" class="badge badge-topic-link me-1 mb-1">{{this.name}} ({{this.count}})</a>
+                <a href="/?topic={{this.encoded_name}}" class="badge badge-topic-link me-1 mb-1">{{this.name}} ({{this.count}})</a>
               {{/each}}
             </div>
           {{/if}}
@@ -101,9 +101,9 @@
   </main>
 
   <footer class="container py-4 text-center small">
-    <p class="mb-0">Clairity — semantic document analysis</p>
+    <p class="mb-0">Clairity — semantic document analysis <span class="text-muted">· {{git_commit}}</span></p>
   </footer>
 
-  <script src="/static/bootstrap.bundle.min.js"></script>
+  <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
 </body>
 </html>

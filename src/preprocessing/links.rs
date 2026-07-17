@@ -21,13 +21,48 @@ pub struct LinkSet {
 /// non-content (or worse, repeatedly hits Cloudflare's own infrastructure).
 const EXCLUDED_PATH_PREFIXES: &[&str] = &["/cdn-cgi/"];
 
-/// Canonicalize a URL for use as an identity key: collapses duplicate
-/// slashes in the path and strips a trailing slash (except for the root
-/// path `/`). Without this, `/post/` and `/post//` - which almost every
-/// server treats as the same resource - get indexed as two separate
-/// pages, wasting an LLM call re-analyzing what's already indexed.
+/// Query parameter names that are pure tracking/analytics noise, carrying no
+/// information about the page's identity - stripping them means the same
+/// page shared with different campaign tags normalizes to one index entry
+/// instead of a duplicate.
+const TRACKING_QUERY_EXACT: &[&str] = &[
+    "fbclid", "gclid", "gclsrc", "dclid", "msclkid", "mc_cid", "mc_eid", "igshid", "_ga", "_gl",
+    "ref_src", "vero_id", "yclid", "si", "feature",
+];
+
+fn is_tracking_param(key: &str) -> bool {
+    let key_lower = key.to_lowercase();
+    key_lower.starts_with("utm_") || TRACKING_QUERY_EXACT.contains(&key_lower.as_str())
+}
+
+/// Canonicalize a URL for use as an identity key, so cosmetic or
+/// tracking-only differences between two links to the same page don't
+/// produce duplicate index entries:
+/// - lowercases the host (`Example.com` and `example.com` are one host)
+/// - strips a default port (`:80` on http, `:443` on https)
+/// - collapses duplicate slashes in the path and strips a trailing slash
+///   (except for the root path `/`) - `/post/` and `/post//` are the same
+///   resource on almost every server
+/// - drops tracking-only query params (utm_*, fbclid, gclid, ...) and sorts
+///   what's left, so `?utm_source=x` or reordered params don't fork the key
 pub fn normalize_url(url: &Url) -> Url {
     let mut normalized = url.clone();
+
+    if let Some(host) = url.host_str() {
+        let lower = host.to_lowercase();
+        if lower != host {
+            let _ = normalized.set_host(Some(&lower));
+        }
+    }
+
+    let default_port = match url.scheme() {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    };
+    if url.port() == default_port {
+        let _ = normalized.set_port(None);
+    }
 
     let mut collapsed = String::with_capacity(url.path().len());
     let mut prev_was_slash = false;
@@ -45,8 +80,24 @@ pub fn normalize_url(url: &Url) -> Url {
     if collapsed.len() > 1 && collapsed.ends_with('/') {
         collapsed.pop();
     }
-
     normalized.set_path(&collapsed);
+
+    let mut pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| !is_tracking_param(k))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    pairs.sort();
+
+    if pairs.is_empty() {
+        normalized.set_query(None);
+    } else {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs.iter())
+            .finish();
+        normalized.set_query(Some(&query));
+    }
+
     normalized
 }
 
@@ -137,6 +188,48 @@ mod tests {
     fn normalize_url_collapses_internal_duplicate_slashes() {
         let url = Url::parse("https://example.com/blog//post").unwrap();
         assert_eq!(normalize_url(&url).as_str(), "https://example.com/blog/post");
+    }
+
+    #[test]
+    fn normalize_url_lowercases_host() {
+        let url = Url::parse("https://Example.COM/Post").unwrap();
+        assert_eq!(normalize_url(&url).as_str(), "https://example.com/Post");
+    }
+
+    #[test]
+    fn normalize_url_strips_default_ports() {
+        let http = Url::parse("http://example.com:80/post").unwrap();
+        assert_eq!(normalize_url(&http).as_str(), "http://example.com/post");
+
+        let https = Url::parse("https://example.com:443/post").unwrap();
+        assert_eq!(normalize_url(&https).as_str(), "https://example.com/post");
+    }
+
+    #[test]
+    fn normalize_url_keeps_non_default_ports() {
+        let url = Url::parse("http://example.com:8080/post").unwrap();
+        assert_eq!(normalize_url(&url).as_str(), "http://example.com:8080/post");
+    }
+
+    #[test]
+    fn normalize_url_strips_tracking_query_params() {
+        let url =
+            Url::parse("https://example.com/post?utm_source=x&utm_medium=y&fbclid=abc").unwrap();
+        assert_eq!(normalize_url(&url).as_str(), "https://example.com/post");
+    }
+
+    #[test]
+    fn normalize_url_sorts_remaining_query_params() {
+        let a = Url::parse("https://example.com/post?b=2&a=1").unwrap();
+        let b = Url::parse("https://example.com/post?a=1&b=2").unwrap();
+        assert_eq!(normalize_url(&a), normalize_url(&b));
+        assert_eq!(normalize_url(&a).as_str(), "https://example.com/post?a=1&b=2");
+    }
+
+    #[test]
+    fn normalize_url_keeps_meaningful_query_params_alongside_tracking() {
+        let url = Url::parse("https://example.com/post?id=42&utm_source=x").unwrap();
+        assert_eq!(normalize_url(&url).as_str(), "https://example.com/post?id=42");
     }
 
     #[test]

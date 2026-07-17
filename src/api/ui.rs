@@ -76,6 +76,12 @@ impl From<StoredPage> for UiResult {
 #[derive(Debug, Clone, Serialize)]
 struct TopicBadge {
     name: String,
+    /// Percent-encoded for safe use in `/?topic=...` - `{{this.name}}` alone
+    /// isn't safe there: Handlebars HTML-escapes for markup (`&` becomes
+    /// `&amp;`), which the browser decodes right back to `&` before parsing
+    /// the URL, so a topic containing `&`, `#`, or `+` would silently
+    /// truncate or corrupt the query string.
+    encoded_name: String,
     count: u64,
 }
 
@@ -89,6 +95,7 @@ struct UiTemplateData {
     result_label: String,
     results: Vec<UiResult>,
     topic_badges: Vec<TopicBadge>,
+    git_commit: String,
 }
 
 /// Serve the compiled theme stylesheet.
@@ -144,12 +151,8 @@ pub async fn ui_handler(
             match db.search(&trimmed, 60).await {
                 Ok(mut pages) => {
                     pages.sort_by(|a, b| {
-                        let score_a = a.score.unwrap_or(1.0)
-                            * crate::api::handlers::quality_multiplier(&a.analysis);
-                        let score_b = b.score.unwrap_or(1.0)
-                            * crate::api::handlers::quality_multiplier(&b.analysis);
-                        score_b
-                            .partial_cmp(&score_a)
+                        crate::api::handlers::ranking_score(b)
+                            .partial_cmp(&crate::api::handlers::ranking_score(a))
                             .unwrap_or(std::cmp::Ordering::Equal)
                     });
                     results = pages
@@ -165,7 +168,15 @@ pub async fn ui_handler(
                 Ok(counts) => {
                     topic_badges = counts
                         .into_iter()
-                        .map(|(name, count)| TopicBadge { name, count })
+                        .map(|(name, count)| {
+                            let encoded_name =
+                                url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+                            TopicBadge {
+                                name,
+                                encoded_name,
+                                count,
+                            }
+                        })
                         .collect()
                 }
                 Err(e) => eprintln!("UI topic_counts failed: {}", e),
@@ -189,6 +200,7 @@ pub async fn ui_handler(
         result_label,
         results,
         topic_badges,
+        git_commit: state.config.git_commit.clone(),
     };
 
     match state.templates.render("index", &data) {
@@ -223,6 +235,7 @@ mod tests {
             result_label: "0 results".to_string(),
             results: vec![],
             topic_badges: vec![],
+            git_commit: "test".to_string(),
         };
 
         let html = registry().render("index", &data).unwrap();
@@ -243,19 +256,23 @@ mod tests {
             topic_badges: vec![
                 TopicBadge {
                     name: "technology".to_string(),
+                    encoded_name: "technology".to_string(),
                     count: 5,
                 },
                 TopicBadge {
-                    name: "economics".to_string(),
+                    name: "peace & conflict".to_string(),
+                    encoded_name: "peace+%26+conflict".to_string(),
                     count: 2,
                 },
             ],
+            git_commit: "test".to_string(),
         };
 
         let html = registry().render("index", &data).unwrap();
         assert!(html.contains("technology"));
-        assert!(html.contains("economics"));
+        assert!(html.contains("peace &amp; conflict"));
         assert!(html.contains("?topic=technology"));
+        assert!(html.contains("?topic=peace+%26+conflict"));
     }
 
     #[test]
@@ -278,6 +295,7 @@ mod tests {
                 authors: Some("Jane Doe".to_string()),
             }],
             topic_badges: vec![],
+            git_commit: "test".to_string(),
         };
 
         let html = registry().render("index", &data).unwrap();
@@ -301,6 +319,7 @@ mod tests {
             result_label: "0 results".to_string(),
             results: vec![],
             topic_badges: vec![],
+            git_commit: "test".to_string(),
         };
 
         let html = registry().render("index", &data).unwrap();

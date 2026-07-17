@@ -24,6 +24,21 @@ pub struct AppConfig {
     pub auth: AuthConfig,
     /// Admin area credentials. `None` (unset) means the admin area is disabled.
     pub admin: Option<AdminConfig>,
+    /// Short git commit SHA identifying this build, shown in the UI footer
+    /// and used to cache-bust static assets across deploys. Prefers the
+    /// `RAILWAY_GIT_COMMIT_SHA` runtime env var (set automatically by
+    /// Railway on every deploy); falls back to the SHA embedded at compile
+    /// time by build.rs.
+    #[serde(default = "default_git_commit")]
+    pub git_commit: String,
+}
+
+fn default_git_commit() -> String {
+    short_sha(env!("GIT_COMMIT_SHA"))
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(8).collect()
 }
 
 /// Static admin credentials, checked via HTTP Basic Auth on `/admin/*` routes.
@@ -245,6 +260,12 @@ impl AppConfig {
             _ => None,
         };
 
+        let git_commit = env::var("RAILWAY_GIT_COMMIT_SHA")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| short_sha(&s))
+            .unwrap_or_else(default_git_commit);
+
         Ok(Self {
             llm: LlmConfig {
                 backend_type,
@@ -258,6 +279,7 @@ impl AppConfig {
             crawler,
             auth,
             admin,
+            git_commit,
         })
     }
 }
@@ -290,6 +312,7 @@ impl Default for AppConfig {
                 max_tokens_per_ip: default_max_tokens_per_ip(),
             },
             admin: None,
+            git_commit: default_git_commit(),
         }
     }
 }

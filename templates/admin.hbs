@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Clairity — Admin</title>
-  <link href="/static/bootstrap.min.css" rel="stylesheet">
-  <link href="/static/style.css" rel="stylesheet">
+  <link href="/static/bootstrap.min.css?v={{git_commit}}" rel="stylesheet">
+  <link href="/static/style.css?v={{git_commit}}" rel="stylesheet">
 </head>
 <body class="d-flex flex-column min-vh-100">
 
@@ -85,6 +85,20 @@
             <p class="hero-tagline small mb-0 mt-2">
               Re-seeds the crawl queue from links already found on indexed pages - use this after a
               restart instead of manually re-running /analyze.
+            </p>
+
+            <hr class="my-3">
+
+            <form method="post" action="/admin/seed">
+              <label for="seed-urls" class="form-label hero-tagline small mb-1">Seed new URLs to crawl</label>
+              <textarea id="seed-urls" name="urls" class="form-control form-control-sm mb-2" rows="3"
+                        placeholder="https://example.com/article-one&#10;https://example.com/article-two"></textarea>
+              <button class="btn btn-search btn-sm" type="submit">Add to queue</button>
+            </form>
+            <p class="hero-tagline small mb-0 mt-2">
+              One URL per line (or comma-separated). Already-indexed and excluded URLs are skipped. This
+              only queues them - the crawler bot above (when enabled) picks them up on its own schedule,
+              no separate "start" needed.
             </p>
           </div>
         </div>
@@ -179,13 +193,27 @@
       </div>
     </div>
 
+    <div class="card mb-4 border-danger">
+      <div class="card-body">
+        <h6 class="card-subtitle mb-3 text-danger">Danger zone</h6>
+        <p class="hero-tagline small">
+          Permanently deletes every indexed page and resets the crawl queue. There is no undo -
+          the crawler will start re-discovering pages from scratch on its next tick.
+        </p>
+        <form method="post" action="/admin/index/delete-all"
+              onsubmit="return confirm('Delete the entire index? This cannot be undone.');">
+          <button class="btn btn-outline-danger btn-sm" type="submit">Delete entire index</button>
+        </form>
+      </div>
+    </div>
+
   </main>
 
   <footer class="container py-4 text-center small">
-    <p class="mb-0">Clairity — admin</p>
+    <p class="mb-0">Clairity — admin <span class="text-muted">· {{git_commit}}</span></p>
   </footer>
 
-  <script src="/static/bootstrap.bundle.min.js"></script>
+  <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
   <script>
     (function () {
       var log = document.getElementById('event-log');

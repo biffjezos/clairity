@@ -80,6 +80,7 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         "recent_pages": recent_pages,
         "recent_events": recent_events,
         "exclusions": exclusions,
+        "git_commit": state.config.git_commit,
     });
 
     match state.templates.render("admin", &data) {
@@ -115,6 +116,72 @@ pub struct ExclusionForm {
     pub pattern: String,
 }
 
+/// Form body for seeding the crawl queue with admin-provided URLs.
+#[derive(Debug, Deserialize)]
+pub struct SeedForm {
+    pub urls: String,
+}
+
+/// `POST /admin/seed`: parse one or more URLs (one per line, or
+/// comma-separated) out of a textarea, and queue whichever aren't already
+/// indexed or excluded. Doesn't call the LLM itself - it just seeds the
+/// crawl queue; the background crawler bot (already running on its own
+/// timer, see CRAWLER_ENABLED) picks queued URLs up on its next ticks.
+pub async fn seed_handler(
+    State(state): State<SharedState>,
+    Form(form): Form<SeedForm>,
+) -> impl IntoResponse {
+    let candidates: Vec<String> = form
+        .urls
+        .split(|c: char| c == '\n' || c == '\r' || c == ',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+
+    let exclusions = if let Some(db) = &state.db {
+        db.list_exclusions().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut to_queue = Vec::new();
+    for candidate in &candidates {
+        let Ok(parsed) = url::Url::parse(candidate) else {
+            continue;
+        };
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            continue;
+        }
+        let normalized = crate::preprocessing::links::normalize_url(&parsed).to_string();
+
+        if crate::crawler::is_excluded(&normalized, &exclusions) {
+            continue;
+        }
+        if let Some(db) = &state.db {
+            if matches!(db.find_by_url(&normalized).await, Ok(Some(_))) {
+                continue; // Already indexed - nothing new to do.
+            }
+        }
+        to_queue.push(normalized);
+    }
+
+    let queued = state.crawl_queue.seed(&to_queue);
+
+    state.events.push(
+        "(admin)",
+        "seeded queue",
+        Some(format!(
+            "{} queued, {} skipped (already indexed, excluded, or invalid) of {} submitted",
+            queued,
+            candidates.len() - queued,
+            candidates.len()
+        )),
+    );
+
+    Redirect::to("/admin")
+}
+
 /// `POST /admin/exclusions`: add a crawl exclusion pattern (a substring
 /// match against candidate URLs - domain, path segment, or anything else
 /// an admin recognizes as junk not worth crawling). Redirects back to
@@ -143,6 +210,29 @@ pub async fn remove_exclusion_handler(
     if let Some(db) = &state.db {
         if let Err(e) = db.remove_exclusion(&form.pattern).await {
             eprintln!("Failed to remove exclusion pattern: {}", e);
+        }
+    }
+    Redirect::to("/admin")
+}
+
+/// `POST /admin/index/delete-all`: wipe every indexed page and reset the
+/// in-memory crawl queue/seen-list. A full, irreversible reset - the
+/// template guards it with a JS confirm() since there's no undo.
+pub async fn delete_all_pages_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    if let Some(db) = &state.db {
+        match db.delete_all_pages().await {
+            Ok(count) => {
+                state.crawl_queue.clear();
+                state.events.push(
+                    "(admin)",
+                    "index wiped",
+                    Some(format!("{} pages deleted", count)),
+                );
+            }
+            Err(e) => {
+                eprintln!("Failed to delete all pages: {}", e);
+                state.events.push("(admin)", "index wipe failed", Some(e));
+            }
         }
     }
     Redirect::to("/admin")
