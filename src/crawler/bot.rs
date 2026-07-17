@@ -66,10 +66,17 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
     }
     state.crawl_queue.mark_seen(&url);
 
+    let exclusions = db.list_exclusions().await.unwrap_or_default();
+    if crate::crawler::is_excluded(&url, &exclusions) {
+        tracing::info!("Skipping {} (matches an admin exclusion pattern)", url);
+        state.events.push(url.as_str(), "skipped: excluded", None);
+        return Ok(());
+    }
+
     tracing::info!("Crawling {}", url);
     state.events.push(url.as_str(), "fetching page", None);
 
-    let fetched = match pipeline::fetch_url_content(&url).await {
+    let mut fetched = match pipeline::fetch_url_content(&url).await {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!("Failed to fetch {}: {}", url, e);
@@ -83,6 +90,17 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
         "extracted content",
         Some(format!("{} chars", fetched.content.len())),
     );
+
+    // Drop excluded links before they can ever reach the queue, regardless
+    // of which branch below ends up enqueueing them.
+    fetched
+        .links
+        .internal
+        .retain(|link| !crate::crawler::is_excluded(link, &exclusions));
+    fetched
+        .links
+        .external
+        .retain(|link| !crate::crawler::is_excluded(link, &exclusions));
 
     let document = Document {
         text: fetched.content,

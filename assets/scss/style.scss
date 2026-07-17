@@ -239,3 +239,23 @@ footer {
   color: $accent-violet;
   white-space: nowrap;
 }
+
+.admin-exclusion-list {
+  li {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 0.4rem 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+
+    span {
+      font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+      font-size: 0.85rem;
+      color: $text-primary;
+    }
+
+    form {
+      margin: 0;
+    }
+  }
+}
