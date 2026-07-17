@@ -233,6 +233,19 @@ impl QdrantStore {
             .map_err(|e| format!("Qdrant search request failed: {}", e))?;
 
         let status = response.status();
+        // Captured before `.text()` consumes the response - between these
+        // and the raw body below, this is everything a manual `curl -i`
+        // against the same endpoint would show, without needing one.
+        let header = |name: reqwest::header::HeaderName| {
+            response
+                .headers()
+                .get(&name)
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).to_string())
+        };
+        let content_length = header(reqwest::header::CONTENT_LENGTH);
+        let content_type = header(reqwest::header::CONTENT_TYPE);
+        let content_encoding = header(reqwest::header::CONTENT_ENCODING);
+
         // Read the body as text first (rather than `response.json()`
         // directly) so a parse failure can still report exactly what came
         // back - that's the difference between "something's wrong" and
@@ -248,8 +261,8 @@ impl QdrantStore {
 
         let parsed: QueryResponse = serde_json::from_str(&body).map_err(|e| {
             format!(
-                "Failed to parse Qdrant search response: {} - HTTP status: {} - body: {:?}",
-                e, status, body
+                "Failed to parse Qdrant search response: {} - HTTP status: {} - content-length: {:?} - content-type: {:?} - content-encoding: {:?} - body: {:?}",
+                e, status, content_length, content_type, content_encoding, body
             )
         })?;
 
