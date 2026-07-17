@@ -505,11 +505,13 @@ pub async fn analyze_handler(
     // the cache and found via search.
     if outcome.parse_error.is_none() {
         if let (Some(url), Some(db)) = (&request.document.url, &state.db) {
+            let settings = db.load_settings().await.unwrap_or_default();
             let page = StoredPage::from_analysis(
                 url.clone(),
                 outcome.parsed.clone(),
                 internal_links.clone(),
                 external_links.clone(),
+                &settings,
             );
             match db.upsert(&page).await {
                 Ok(()) => {

@@ -56,7 +56,14 @@ pub async fn run(state: SharedState) {
             continue;
         }
 
-        let indexed_count = match db.count().await {
+        let settings = db.load_settings().await.unwrap_or_default();
+
+        let indexed_count = if settings.count_usable_only {
+            db.count_usable().await
+        } else {
+            db.count().await
+        };
+        let indexed_count = match indexed_count {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!("Crawler tick failed to count indexed pages: {}", e);
@@ -72,15 +79,9 @@ pub async fn run(state: SharedState) {
             continue;
         }
 
-        let max_concurrent_domains = db
-            .load_settings()
-            .await
-            .map(|s| s.max_concurrent_domains)
-            .unwrap_or(1);
-
         let batch = state
             .crawl_queue
-            .dequeue_batch_distinct_domains(max_concurrent_domains);
+            .dequeue_batch(settings.max_concurrent_domains, settings.random_order);
         if batch.is_empty() {
             continue;
         }
@@ -118,6 +119,13 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String) -> Result<(), S
     if crate::crawler::is_excluded(&url, &exclusions) {
         tracing::info!("Skipping {} (matches an admin exclusion pattern)", url);
         state.events.push(url.as_str(), "skipped: excluded", None);
+        return Ok(());
+    }
+
+    let settings = db.load_settings().await.unwrap_or_default();
+    if settings.respect_robots_txt && !state.robots.is_allowed(&url).await {
+        tracing::info!("Skipping {} (disallowed by robots.txt)", url);
+        state.events.push(url.as_str(), "skipped: robots.txt disallows", None);
         return Ok(());
     }
 
@@ -242,6 +250,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String) -> Result<(), S
             DocumentAnalysis::default(),
             fetched.links.internal.clone(),
             fetched.links.external.clone(),
+            &settings,
         );
         match db.upsert(&page).await {
             Ok(()) => state.events.push(url.as_str(), "stored in db (link_only)", None),
@@ -289,6 +298,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String) -> Result<(), S
         outcome.parsed,
         fetched.links.internal.clone(),
         fetched.links.external.clone(),
+        &settings,
     );
     db.upsert(&page).await?;
     state.stats.pages_indexed.fetch_add(1, Ordering::Relaxed);

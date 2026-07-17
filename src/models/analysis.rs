@@ -66,6 +66,10 @@ pub struct DocumentAnalysis {
     /// Primary topic (e.g., "technology", "finance").
     #[serde(default)]
     pub topic: Option<String>,
+    /// The document's primary language, as a lowercase ISO 639-1 code
+    /// (e.g. "en", "de") where possible, or null if it can't be determined.
+    #[serde(default)]
+    pub language: Option<String>,
     /// Whether the document's primary purpose is promoting a product,
     /// service, book, or business rather than informing objectively.
     #[serde(default)]

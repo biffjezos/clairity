@@ -25,13 +25,20 @@ use crate::api::SharedState;
 pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl IntoResponse {
     let stats = state.stats.snapshot();
 
-    let (db_configured, indexed_count, recent_pages) = if let Some(db) = &state.db {
-        let count = db.count().await.unwrap_or(0);
-        let pages = db.list_pages(10, 0).await.unwrap_or_default();
-        (true, Some(count), pages)
-    } else {
-        (false, None, Vec::new())
-    };
+    let (db_configured, total_document_count, usable_document_count, count_usable_only, recent_pages) =
+        if let Some(db) = &state.db {
+            let total = db.count().await.unwrap_or(0);
+            let usable = db.count_usable().await.unwrap_or(0);
+            let count_usable_only = db
+                .load_settings()
+                .await
+                .map(|s| s.count_usable_only)
+                .unwrap_or(false);
+            let pages = db.list_pages(10, 0).await.unwrap_or_default();
+            (true, Some(total), Some(usable), count_usable_only, pages)
+        } else {
+            (false, None, None, false, Vec::new())
+        };
 
     let recent_pages: Vec<serde_json::Value> = recent_pages
         .iter()
@@ -67,7 +74,9 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
 
     let data = serde_json::json!({
         "db_configured": db_configured,
-        "indexed_count": indexed_count,
+        "total_document_count": total_document_count,
+        "usable_document_count": usable_document_count,
+        "count_usable_only": count_usable_only,
         "crawler_enabled": state.config.crawler.enabled,
         "crawler_paused": state.crawl_queue.is_paused(),
         "crawler_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
@@ -298,8 +307,9 @@ pub async fn resume_crawler_handler(State(state): State<SharedState>) -> impl In
 }
 
 /// `GET /admin/settings`: seeding controls (with the force-reindex/
-/// skip-already-indexed choice) and admin-configurable runtime settings
-/// (currently just max_concurrent_domains).
+/// skip-already-indexed choice), admin-configurable runtime settings, and a
+/// read-only display of the env-var-sourced crawler configuration (which
+/// requires a redeploy to change, so it isn't editable here).
 pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl IntoResponse {
     let settings = if let Some(db) = &state.db {
         db.load_settings().await.unwrap_or_default()
@@ -310,7 +320,17 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
     let data = serde_json::json!({
         "db_configured": state.db.is_some(),
         "max_concurrent_domains": settings.max_concurrent_domains,
+        "random_order": settings.random_order,
+        "require_title": settings.require_title,
+        "count_usable_only": settings.count_usable_only,
+        "respect_robots_txt": settings.respect_robots_txt,
+        "allowed_languages": settings.allowed_languages.join(", "),
         "interval_secs": state.config.crawler.interval_secs,
+        "env_crawler_enabled": state.config.crawler.enabled,
+        "env_crawl_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
+        "env_max_indexed_pages": state.config.crawler.max_indexed_pages,
+        "env_min_content_words": state.config.crawler.min_content_words,
+        "env_api_auth_enabled": state.config.auth.enabled,
         "git_commit": state.config.git_commit,
     });
 
@@ -323,10 +343,22 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
     }
 }
 
-/// Form body for updating runtime settings.
+/// Form body for updating runtime settings. Checkbox fields use
+/// `#[serde(default)]` because an unchecked HTML checkbox simply isn't
+/// submitted at all - its absence must mean `false`, not a parse error.
 #[derive(Debug, Deserialize)]
 pub struct SettingsForm {
     pub max_concurrent_domains: usize,
+    #[serde(default)]
+    pub random_order: bool,
+    #[serde(default)]
+    pub require_title: bool,
+    #[serde(default)]
+    pub count_usable_only: bool,
+    #[serde(default)]
+    pub respect_robots_txt: bool,
+    #[serde(default)]
+    pub allowed_languages: String,
 }
 
 /// `POST /api/admin/settings`: persist updated runtime settings.
@@ -335,8 +367,19 @@ pub async fn update_settings_handler(
     Form(form): Form<SettingsForm>,
 ) -> impl IntoResponse {
     if let Some(db) = &state.db {
+        let allowed_languages = form
+            .allowed_languages
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
         let settings = crate::db::Settings {
             max_concurrent_domains: form.max_concurrent_domains.max(1),
+            random_order: form.random_order,
+            require_title: form.require_title,
+            count_usable_only: form.count_usable_only,
+            respect_robots_txt: form.respect_robots_txt,
+            allowed_languages,
         };
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save settings: {}", e);
@@ -344,7 +387,15 @@ pub async fn update_settings_handler(
             state.events.push(
                 "(admin)",
                 "settings updated",
-                Some(format!("max_concurrent_domains={}", settings.max_concurrent_domains)),
+                Some(format!(
+                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}",
+                    settings.max_concurrent_domains,
+                    settings.random_order,
+                    settings.require_title,
+                    settings.count_usable_only,
+                    settings.respect_robots_txt,
+                    settings.allowed_languages,
+                )),
             );
         }
     }

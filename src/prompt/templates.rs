@@ -8,6 +8,7 @@ Return a JSON object with this structure:
   "summary": "Concise 1-3 sentence summary",
   "type": "One of: news, blog, tutorial, opinion, research, faq, other, or null",
   "topic": "Primary topic in a couple words (e.g., technology, finance, health) or null",
+  "language": "The document's primary language as a lowercase ISO 639-1 code (e.g. \"en\", \"de\", \"fr\") or null if it can't be determined",
   "promotional": "true if the document's primary purpose is promoting a product, service, book, business, or affiliate offer rather than informing objectively; false otherwise",
   "is_overview_page": "true if this document is primarily a list, index, category/tag archive, homepage, or navigation page (little substantive content of its own, mainly links to other pages) rather than a standalone article; false otherwise",
   "questions": ["List of questions raised (explicit or implicit)"],

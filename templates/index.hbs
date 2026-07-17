@@ -32,7 +32,7 @@
               class="form-control"
               name="q"
               value="{{query}}"
-              placeholder="How do I avoid...">
+              placeholder="search..">
             <button class="btn btn-search" type="submit">Search</button>
           </div>
         </form>
@@ -49,9 +49,17 @@
         {{/unless}}
 
         {{#unless has_query}}
+          {{#if type_badges}}
+            <div class="browse-badges text-center mb-2">
+              <span class="hero-tagline me-2">Browse by type:</span>
+              {{#each type_badges}}
+                <a href="/?type={{this.encoded_name}}" class="badge badge-topic-link me-1 mb-1">{{this.name}} ({{this.count}})</a>
+              {{/each}}
+            </div>
+          {{/if}}
           {{#if topic_badges}}
-            <div class="topic-badges text-center mb-4">
-              <p class="hero-tagline mb-2">Or browse by topic:</p>
+            <div class="browse-badges text-center mb-4">
+              <span class="hero-tagline me-2">Browse by topic:</span>
               {{#each topic_badges}}
                 <a href="/?topic={{this.encoded_name}}" class="badge badge-topic-link me-1 mb-1">{{this.name}} ({{this.count}})</a>
               {{/each}}
@@ -63,6 +71,8 @@
           {{#if search_available}}
             {{#if active_topic}}
               <p class="hero-tagline mb-4 text-center">{{result_label}} tagged &ldquo;{{active_topic}}&rdquo;</p>
+            {{else if active_type}}
+              <p class="hero-tagline mb-4 text-center">{{result_label}} of type &ldquo;{{active_type}}&rdquo;</p>
             {{else}}
               <p class="hero-tagline mb-4 text-center">{{result_label}} for &ldquo;{{query}}&rdquo;</p>
             {{/if}}
@@ -83,9 +93,26 @@
                       {{#if this.confidence_pct}}<span class="badge badge-confidence">{{this.confidence_pct}}% confidence</span>{{/if}}
                     </div>
                     <p class="card-text">{{this.summary}}</p>
-                    {{#if this.caveat}}
-                      <p class="result-caveat mb-2">⚠ {{this.caveat}}</p>
-                    {{/if}}
+
+                    <div class="detail-badges mb-2">
+                      {{#each this.detail_sections}}
+                        <button type="button"
+                                class="badge detail-badge {{#unless this.count}}detail-badge-empty{{/unless}}"
+                                data-target="detail-{{@../index}}-{{@index}}">{{this.label}} ({{this.count}})</button>
+                      {{/each}}
+                    </div>
+                    {{#each this.detail_sections}}
+                      <div class="detail-panel" id="detail-{{@../index}}-{{@index}}">
+                        {{#if this.count}}
+                          <ul class="detail-list mb-0">
+                            {{#each this.items}}<li>{{this}}</li>{{/each}}
+                          </ul>
+                        {{else}}
+                          <p class="detail-empty mb-0">No {{this.label}} found.</p>
+                        {{/if}}
+                      </div>
+                    {{/each}}
+
                     <div class="result-url">{{this.url}}</div>
                   </div>
                 </div>
@@ -105,5 +132,34 @@
   </footer>
 
   <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
+  <script>
+    (function () {
+      // Each result card's detail badges toggle their matching panel;
+      // clicking a different badge within the same card closes whichever
+      // panel was open and opens the new one instead - only one view per
+      // card at a time. Clicking the open badge again closes it.
+      document.addEventListener('click', function (e) {
+        var badge = e.target.closest('.detail-badge');
+        if (!badge) return;
+        var card = badge.closest('.card');
+        if (!card) return;
+
+        var target = document.getElementById(badge.getAttribute('data-target'));
+        var wasOpen = target && target.classList.contains('detail-panel-open');
+
+        card.querySelectorAll('.detail-panel').forEach(function (panel) {
+          panel.classList.remove('detail-panel-open');
+        });
+        card.querySelectorAll('.detail-badge').forEach(function (b) {
+          b.classList.remove('detail-badge-active');
+        });
+
+        if (target && !wasOpen) {
+          target.classList.add('detail-panel-open');
+          badge.classList.add('detail-badge-active');
+        }
+      });
+    })();
+  </script>
 </body>
 </html>
