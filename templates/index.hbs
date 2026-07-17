@@ -61,9 +61,13 @@
                     </h5>
                     <div class="mb-2">
                       {{#if this.type}}<span class="badge badge-type me-1">{{this.type}}</span>{{/if}}
-                      {{#if this.topic}}<span class="badge badge-topic">{{this.topic}}</span>{{/if}}
+                      {{#if this.topic}}<span class="badge badge-topic me-1">{{this.topic}}</span>{{/if}}
+                      {{#if this.confidence_pct}}<span class="badge badge-confidence">{{this.confidence_pct}}% confidence</span>{{/if}}
                     </div>
                     <p class="card-text">{{this.summary}}</p>
+                    {{#if this.caveat}}
+                      <p class="result-caveat mb-2">⚠ {{this.caveat}}</p>
+                    {{/if}}
                     <div class="result-url">{{this.url}}</div>
                   </div>
                 </div>

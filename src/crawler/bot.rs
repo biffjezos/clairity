@@ -4,6 +4,7 @@
 //! analysis pipeline as `/analyze`, stores the result, and enqueues newly
 //! discovered links. Intended to be spawned as a background tokio task.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::api::SharedState;
@@ -66,14 +67,22 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
     state.crawl_queue.mark_seen(&url);
 
     tracing::info!("Crawling {}", url);
+    state.events.push(url.as_str(), "fetching page", None);
 
     let fetched = match pipeline::fetch_url_content(&url).await {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!("Failed to fetch {}: {}", url, e);
+            state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
+            state.events.push(url.as_str(), "fetch failed", Some(e));
             return Ok(());
         }
     };
+    state.events.push(
+        url.as_str(),
+        "extracted content",
+        Some(format!("{} chars", fetched.content.len())),
+    );
 
     let document = Document {
         text: fetched.content,
@@ -96,6 +105,12 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
             word_count,
             state.config.crawler.min_content_words
         );
+        state.stats.pages_skipped.fetch_add(1, Ordering::Relaxed);
+        state.events.push(
+            url.as_str(),
+            "skipped: thin content",
+            Some(format!("{} words", word_count)),
+        );
         state.crawl_queue.enqueue_links(
             &fetched.links.internal,
             &fetched.links.external,
@@ -104,20 +119,30 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
         return Ok(());
     }
 
+    state.events.push(url.as_str(), "analyzing", None);
     let outcome = match pipeline::run_analysis(&state.config.llm, &cleaned_document, &AnalysisConfig::default())
         .await
     {
         Ok(o) => o,
         Err(e) => {
             tracing::warn!("Failed to analyze {}: {}", url, e);
+            state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
+            state.events.push(url.as_str(), "analysis failed", Some(e));
             return Ok(());
         }
     };
 
     if let Some(parse_error) = &outcome.parse_error {
         tracing::warn!("Failed to parse analysis for {}: {}", url, parse_error);
+        state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
+        state.events.push(
+            url.as_str(),
+            "received analysis: parse failed",
+            Some(parse_error.clone()),
+        );
         return Ok(());
     }
+    state.events.push(url.as_str(), "received analysis", None);
 
     let page = StoredPage::from_analysis(
         url.clone(),
@@ -126,6 +151,8 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
         fetched.links.external.clone(),
     );
     db.upsert(&page).await?;
+    state.stats.pages_indexed.fetch_add(1, Ordering::Relaxed);
+    state.events.push(url.as_str(), "stored in db", None);
 
     state.crawl_queue.enqueue_links(
         &fetched.links.internal,

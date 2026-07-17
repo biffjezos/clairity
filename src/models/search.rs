@@ -12,7 +12,9 @@ pub struct SearchQuery {
     pub limit: Option<i64>,
 }
 
-/// A single search result: enough to render a card with type/topic badges.
+/// A single search result: enough to render a card with type/topic badges
+/// and a quality signal, so a promotional or thin-evidence page doesn't
+/// look identical to a well-researched one.
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchResult {
     pub url: String,
@@ -20,6 +22,10 @@ pub struct SearchResult {
     pub summary: Option<String>,
     pub r#type: Option<String>,
     pub topic: Option<String>,
+    pub stance: Option<String>,
+    pub confidence: Option<f64>,
+    /// A couple of the document's own flagged limitations/warnings, if any.
+    pub caveats: Vec<String>,
 }
 
 /// Response body for `GET /search`.
@@ -50,6 +56,9 @@ pub struct PageOverview {
     pub summary: Option<String>,
     pub r#type: Option<String>,
     pub topic: Option<String>,
+    pub stance: Option<String>,
+    pub confidence: Option<f64>,
+    pub caveats: Vec<String>,
     pub status: String,
     pub fetched_at: chrono::DateTime<chrono::Utc>,
 }

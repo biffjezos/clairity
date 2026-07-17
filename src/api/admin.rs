@@ -1,0 +1,101 @@
+//! Admin area: an operational overview page and a live server-sent-events
+//! feed of what the analysis pipeline is doing. Gated by
+//! `middleware::require_admin_auth` (HTTP Basic Auth against
+//! ADMIN_EMAIL/ADMIN_TOKEN) at the router level - handlers here don't
+//! re-check auth themselves.
+
+use std::convert::Infallible;
+
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        Html, IntoResponse,
+    },
+};
+use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
+
+use crate::api::SharedState;
+
+/// `GET /admin`: a snapshot of database/crawler state, request counters,
+/// recently indexed pages, and recent pipeline events.
+pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let stats = state.stats.snapshot();
+
+    let (db_configured, indexed_count, recent_pages) = if let Some(db) = &state.db {
+        let count = db.count().await.unwrap_or(0);
+        let pages = db.list_pages(10, 0).await.unwrap_or_default();
+        (true, Some(count), pages)
+    } else {
+        (false, None, Vec::new())
+    };
+
+    let recent_pages: Vec<serde_json::Value> = recent_pages
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "url": p.url,
+                "title": p.title.clone().unwrap_or_else(|| "Untitled".to_string()),
+                "fetched_at": p.fetched_at.to_rfc3339(),
+                "status": p.status,
+            })
+        })
+        .collect();
+
+    let recent_events: Vec<serde_json::Value> = state
+        .events
+        .recent(50)
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "timestamp": e.timestamp.to_rfc3339(),
+                "url": e.url,
+                "step": e.step,
+                "detail": e.detail,
+            })
+        })
+        .collect();
+
+    let data = serde_json::json!({
+        "db_configured": db_configured,
+        "indexed_count": indexed_count,
+        "crawler_enabled": state.config.crawler.enabled,
+        "crawler_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
+        "queue_len": state.crawl_queue.queue_len(),
+        "seen_len": state.crawl_queue.seen_len(),
+        "max_indexed_pages": state.config.crawler.max_indexed_pages,
+        "interval_secs": state.config.crawler.interval_secs,
+        "min_content_words": state.config.crawler.min_content_words,
+        "api_auth_enabled": state.config.auth.enabled,
+        "stats": stats,
+        "recent_pages": recent_pages,
+        "recent_events": recent_events,
+    });
+
+    match state.templates.render("admin", &data) {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            eprintln!("Admin template render failed: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+        }
+    }
+}
+
+/// `GET /admin/events/stream`: a live server-sent-events feed of pipeline
+/// events as they happen (fetching, analyzing, storing, skips, failures).
+pub async fn admin_events_stream_handler(
+    State(state): State<SharedState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.events.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|result| match result {
+        Ok(event) => serde_json::to_string(&event)
+            .ok()
+            .map(|json| Ok(Event::default().data(json))),
+        // A lagged receiver means events were dropped client-side; the
+        // client will pick back up with the next event, no need to error.
+        Err(_) => None,
+    });
+
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
