@@ -157,6 +157,38 @@
             </label>
           </div>
 
+          <hr class="my-3">
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Search algorithm
+          </label>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="search-mode-hybrid"
+                   name="search_mode" value="hybrid"
+                   {{#if search_mode_is_hybrid}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="search-mode-hybrid">
+              Both, combined (recommended) - keyword and semantic search run together, fused by rank
+              (Reciprocal Rank Fusion) rather than one replacing the other.
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="search-mode-keyword"
+                   name="search_mode" value="keyword_only"
+                   {{#if search_mode_is_keyword_only}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="search-mode-keyword">
+              Keyword only - ignore semantic search even if configured.
+            </label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="radio" class="form-check-input" id="search-mode-semantic"
+                   name="search_mode" value="semantic_only"
+                   {{#if search_mode_is_semantic_only}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="search-mode-semantic">
+              Semantic only - ignore keyword matching. Falls back to keyword automatically if semantic
+              search isn't configured, so this can't silently return zero results.
+            </label>
+          </div>
+
           <button class="btn btn-search btn-sm" type="submit">Save settings</button>
         </form>
       </div>

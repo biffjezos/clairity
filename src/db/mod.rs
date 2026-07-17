@@ -195,6 +195,14 @@ pub struct Settings {
     /// just past the cutoff), which is worse than no analysis. `"truncate"`
     /// analyzes only the first `max_content_words` words anyway.
     pub oversized_document_action: String,
+    /// Which relevance signal(s) `pipeline::hybrid_search` uses to rank
+    /// search results. `"hybrid"` (the default) combines keyword (MongoDB
+    /// `$text`) and semantic (Qdrant) search via Reciprocal Rank Fusion.
+    /// `"keyword_only"` ignores semantic search even if configured.
+    /// `"semantic_only"` ignores keyword matching - but falls back to
+    /// keyword-only if semantic search isn't actually configured, so this
+    /// setting can never silently produce zero results.
+    pub search_mode: String,
 }
 
 impl Default for Settings {
@@ -208,6 +216,7 @@ impl Default for Settings {
             allowed_languages: Vec::new(),
             max_content_words: 8000,
             oversized_document_action: "skip".to_string(),
+            search_mode: "hybrid".to_string(),
         }
     }
 }
@@ -322,6 +331,10 @@ impl Store {
                 .get_str("oversized_document_action")
                 .map(|s| s.to_string())
                 .unwrap_or(defaults.oversized_document_action),
+            search_mode: doc
+                .get_str("search_mode")
+                .map(|s| s.to_string())
+                .unwrap_or(defaults.search_mode),
         })
     }
 
@@ -339,6 +352,7 @@ impl Store {
                     "allowed_languages": settings.allowed_languages.join(", "),
                     "max_content_words": settings.max_content_words as i64,
                     "oversized_document_action": &settings.oversized_document_action,
+                    "search_mode": &settings.search_mode,
                 } },
             )
             .upsert(true)

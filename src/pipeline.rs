@@ -396,16 +396,39 @@ async fn semantic_candidates(
 /// degenerates to keyword-only RRF - still a strict improvement over
 /// adding an unbounded Mongo textScore to quality, so keyword-only
 /// deployments benefit from this fix too.
+///
+/// `mode` is `Settings::search_mode`: `"keyword_only"` skips the semantic
+/// side entirely (regardless of whether it's configured); `"semantic_only"`
+/// skips the keyword side - *unless* semantic search isn't actually
+/// configured, in which case it falls back to keyword-only rather than
+/// silently returning nothing. Anything else (including the default,
+/// `"hybrid"`) uses both.
 pub async fn hybrid_search(
     db: &crate::db::Store,
     semantic: Option<&SemanticServices>,
+    mode: &str,
     query: &str,
     limit: usize,
 ) -> Result<Vec<StoredPage>, String> {
     let candidate_limit = (limit * 3).min(100);
 
-    let keyword_future = db.search(query, candidate_limit as i64);
-    let semantic_future = semantic_candidates(semantic, query, candidate_limit as u64);
+    let use_keyword = mode != "semantic_only" || semantic.is_none();
+    let use_semantic = mode != "keyword_only";
+
+    let keyword_future = async {
+        if use_keyword {
+            db.search(query, candidate_limit as i64).await
+        } else {
+            Ok(Vec::new())
+        }
+    };
+    let semantic_future = async {
+        if use_semantic {
+            semantic_candidates(semantic, query, candidate_limit as u64).await
+        } else {
+            None
+        }
+    };
     let (keyword_result, semantic_urls) = tokio::join!(keyword_future, semantic_future);
     let keyword_pages = keyword_result?;
 

@@ -469,6 +469,9 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
         "allowed_languages": settings.allowed_languages.join(", "),
         "max_content_words": settings.max_content_words,
         "oversized_action_is_truncate": settings.oversized_document_action == "truncate",
+        "search_mode_is_hybrid": settings.search_mode != "keyword_only" && settings.search_mode != "semantic_only",
+        "search_mode_is_keyword_only": settings.search_mode == "keyword_only",
+        "search_mode_is_semantic_only": settings.search_mode == "semantic_only",
         "exclusion_count": exclusions.len(),
         "exclusions": exclusions,
         "interval_secs": state.config.crawler.interval_secs,
@@ -509,6 +512,8 @@ pub struct SettingsForm {
     pub max_content_words: usize,
     #[serde(default)]
     pub oversized_document_action: String,
+    #[serde(default)]
+    pub search_mode: String,
 }
 
 /// `POST /api/admin/settings`: persist updated runtime settings.
@@ -528,6 +533,12 @@ pub async fn update_settings_handler(
         } else {
             "skip".to_string()
         };
+        let search_mode = match form.search_mode.as_str() {
+            "keyword_only" => "keyword_only",
+            "semantic_only" => "semantic_only",
+            _ => "hybrid",
+        }
+        .to_string();
         let settings = crate::db::Settings {
             max_concurrent_domains: form.max_concurrent_domains.max(1),
             random_order: form.random_order,
@@ -537,6 +548,7 @@ pub async fn update_settings_handler(
             allowed_languages,
             max_content_words: form.max_content_words,
             oversized_document_action,
+            search_mode,
         };
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save settings: {}", e);
@@ -545,7 +557,7 @@ pub async fn update_settings_handler(
                 "(admin)",
                 "settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}",
+                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, search_mode={}",
                     settings.max_concurrent_domains,
                     settings.random_order,
                     settings.require_title,
@@ -554,6 +566,7 @@ pub async fn update_settings_handler(
                     settings.allowed_languages,
                     settings.max_content_words,
                     settings.oversized_document_action,
+                    settings.search_mode,
                 )),
             );
         }
