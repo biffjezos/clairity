@@ -76,14 +76,19 @@ pub fn build_state(config: AppConfig, db: Option<Store>) -> SharedState {
 
 /// Create the Axum router with all routes, backed by the given shared state.
 ///
-/// Routes are split across three path spaces:
-/// - `/api/*`: the user-facing analysis API (`/api/analyze`, `/api/search`,
-///   `/api/pages`, `/api/crawler/status`, `/api/token`), gated by
-///   `middleware::require_api_auth` (a bearer token + quota check, inert
-///   unless API_AUTH_ENABLED=true) except `/api/token` itself, which issues
-///   those tokens and so can't require one.
-/// - `/api/admin/*`: the admin area, gated by `middleware::require_admin_auth`
-///   (HTTP Basic Auth against ADMIN_EMAIL/ADMIN_TOKEN).
+/// Routes are split across four path spaces:
+/// - `/api/*`: the plain, user-facing analysis API (`/api/analyze`,
+///   `/api/search`, `/api/pages`, `/api/crawler/status`, `/api/token`),
+///   gated by `middleware::require_api_auth` (a bearer token + quota check,
+///   inert unless API_AUTH_ENABLED=true) except `/api/token` itself, which
+///   issues those tokens and so can't require one.
+/// - `/admin/*`: the admin UI - human-browsable HTML pages (overview,
+///   settings).
+/// - `/api/admin/*`: the admin actions those pages submit to (form posts,
+///   the live event SSE stream) - not meant to be visited directly.
+///   Both admin path spaces are gated by the same
+///   `middleware::require_admin_auth` (HTTP Basic Auth against
+///   ADMIN_EMAIL/ADMIN_TOKEN).
 /// - everything else (`/`, `/static/*`, `/health`): the public search UI,
 ///   static assets, and health check, all open.
 pub fn create_router(state: SharedState) -> Router {
@@ -105,11 +110,18 @@ pub fn create_router(state: SharedState) -> Router {
 
     let api_public = Router::new().route("/api/token", axum::routing::post(token_handler));
 
-    let admin_area = Router::new()
-        .route("/api/admin", axum::routing::get(admin_overview_handler))
+    let admin_ui = Router::new()
+        .route("/admin", axum::routing::get(admin_overview_handler))
+        .route("/admin/settings", axum::routing::get(admin_settings_handler))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::require_admin_auth,
+        ));
+
+    let admin_actions = Router::new()
         .route(
             "/api/admin/settings",
-            axum::routing::get(admin_settings_handler).post(update_settings_handler),
+            axum::routing::post(update_settings_handler),
         )
         .route(
             "/api/admin/events/stream",
@@ -157,7 +169,8 @@ pub fn create_router(state: SharedState) -> Router {
 
     api_protected
         .merge(api_public)
-        .merge(admin_area)
+        .merge(admin_ui)
+        .merge(admin_actions)
         .merge(public)
         .with_state(state)
 }

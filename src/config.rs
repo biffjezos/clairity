@@ -41,7 +41,8 @@ fn short_sha(sha: &str) -> String {
     sha.chars().take(8).collect()
 }
 
-/// Static admin credentials, checked via HTTP Basic Auth on `/api/admin/*` routes.
+/// Static admin credentials, checked via HTTP Basic Auth on the admin UI
+/// (`/admin/*`) and admin action (`/api/admin/*`) routes.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AdminConfig {
     pub email: String,
