@@ -28,6 +28,52 @@ pub fn is_excluded(url: &str, patterns: &[String]) -> bool {
         .any(|p| !p.trim().is_empty() && url_lower.contains(&p.to_lowercase()))
 }
 
+/// Rebuild the in-memory crawl queue from what's already indexed: every
+/// indexed page's URL is marked seen (never re-crawled), and every link it
+/// discovered gets enqueued unless it's already indexed, already queued, or
+/// matches an exclusion pattern.
+///
+/// Lets the crawler resume after a restart wipes the in-memory queue,
+/// without needing a fresh `/analyze` call to reseed it - the links were
+/// already captured on each stored page when it was first crawled.
+pub async fn rebuild_queue_from_index(
+    state: &crate::api::SharedState,
+) -> Result<(usize, usize), String> {
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| "No database configured".to_string())?;
+
+    let pages = db.all_pages().await?;
+    let exclusions = db.list_exclusions().await.unwrap_or_default();
+
+    for page in &pages {
+        state.crawl_queue.mark_seen(&page.url);
+    }
+
+    let before = state.crawl_queue.queue_len();
+    for page in &pages {
+        let internal: Vec<String> = page
+            .internal_links
+            .iter()
+            .filter(|l| !is_excluded(l, &exclusions))
+            .cloned()
+            .collect();
+        let external: Vec<String> = page
+            .external_links
+            .iter()
+            .filter(|l| !is_excluded(l, &exclusions))
+            .cloned()
+            .collect();
+        state
+            .crawl_queue
+            .enqueue_links(&internal, &external, state.config.crawler.scope);
+    }
+    let queued = state.crawl_queue.queue_len().saturating_sub(before);
+
+    Ok((pages.len(), queued))
+}
+
 /// In-memory crawl queue plus a seen-list (URL -> when it was marked seen).
 pub struct CrawlQueue {
     todo: Mutex<VecDeque<String>>,

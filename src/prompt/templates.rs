@@ -8,6 +8,7 @@ Return a JSON object with this structure:
   "summary": "Concise 1-3 sentence summary",
   "type": "One of: news, blog, tutorial, opinion, research, faq, other, or null",
   "topic": "Primary topic in a couple words (e.g., technology, finance, health) or null",
+  "promotional": "true if the document's primary purpose is promoting a product, service, book, business, or affiliate offer rather than informing objectively; false otherwise",
   "questions": ["List of questions raised (explicit or implicit)"],
   "answers": ["List of overall answers/solutions provided"],
   "unanswered": ["List of open questions (explicit or implied)"],
@@ -56,5 +57,9 @@ pub const INSTRUCTIONS: &str = r#"[INSTRUCTIONS]
 5. For string fields (title, summary, owner, stance):
    - Use null if the value cannot be determined
 6. Be precise. Only extract information explicitly stated or strongly implied.
-7. Return ONLY valid JSON matching the schema above. Do not include any text before or after the JSON.
+7. For 'promotional': set true for marketing copy, sponsored posts, affiliate content, book/product summaries
+   whose primary goal is to sell or promote something, or landing pages for a paid service. Set false for
+   independent journalism, personal essays, research, or documentation - even if they mention products/companies
+   in passing. When genuinely unsure, prefer false.
+8. Return ONLY valid JSON matching the schema above. Do not include any text before or after the JSON.
 // NOTE: Future improvement - Consider prioritizing Q&A and problem-solving fields if token limits are a concern."#;

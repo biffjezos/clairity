@@ -212,6 +212,28 @@ impl Store {
             .map_err(|e| format!("Failed to query page: {}", e))
     }
 
+    /// Fetch every indexed page, no limit. Used for one-off admin operations
+    /// like rebuilding the crawl queue from what's already indexed - fine
+    /// at the scale MAX_INDEXED_PAGES caps things to, not meant for
+    /// hot-path use.
+    pub async fn all_pages(&self) -> Result<Vec<StoredPage>, String> {
+        let mut cursor = self
+            .pages
+            .find(doc! {})
+            .await
+            .map_err(|e| format!("Failed to fetch pages: {}", e))?;
+
+        let mut results = Vec::new();
+        while let Some(page) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read pages: {}", e))?
+        {
+            results.push(page);
+        }
+        Ok(results)
+    }
+
     /// Delete a page by URL. Returns whether a page was actually removed.
     pub async fn delete_by_url(&self, url: &str) -> Result<bool, String> {
         let result = self

@@ -79,6 +79,13 @@
               <li><span>Min content words</span><span>{{min_content_words}}</span></li>
               <li><span>API auth enabled</span><span>{{api_auth_enabled}}</span></li>
             </ul>
+            <form method="post" action="/admin/crawler/rebuild-queue" class="mt-3">
+              <button class="btn btn-search btn-sm" type="submit">Rebuild queue from index</button>
+            </form>
+            <p class="hero-tagline small mb-0 mt-2">
+              Re-seeds the crawl queue from links already found on indexed pages - use this after a
+              restart instead of manually re-running /analyze.
+            </p>
           </div>
         </div>
       </div>

@@ -17,7 +17,7 @@ use crate::crawler::CrawlQueue;
 use crate::db::Store;
 use admin::{
     add_exclusion_handler, admin_events_stream_handler, admin_overview_handler,
-    remove_exclusion_handler,
+    rebuild_queue_handler, remove_exclusion_handler,
 };
 use handlers::{
     analyze_handler, crawler_status_handler, delete_page_handler, health_handler, pages_handler,
@@ -96,6 +96,10 @@ pub fn create_router(state: SharedState) -> Router {
         .route(
             "/admin/exclusions/delete",
             axum::routing::post(remove_exclusion_handler),
+        )
+        .route(
+            "/admin/crawler/rebuild-queue",
+            axum::routing::post(rebuild_queue_handler),
         )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
