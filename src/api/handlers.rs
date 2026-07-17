@@ -23,6 +23,32 @@ pub async fn health_handler() -> impl IntoResponse {
     (StatusCode::OK, Json(serde_json::json!({"status": "ok"})))
 }
 
+/// Handler for the `GET /crawler/status` endpoint: reports whether the
+/// crawler is enabled and its current in-memory queue/seen-list sizes, so
+/// it's possible to verify the bot is actually doing something instead of
+/// guessing from the outside.
+pub async fn crawler_status_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let indexed_count = if let Some(db) = &state.db {
+        db.count().await.ok()
+    } else {
+        None
+    };
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "crawler_enabled": state.config.crawler.enabled,
+            "database_configured": state.db.is_some(),
+            "queue_len": state.crawl_queue.queue_len(),
+            "seen_len": state.crawl_queue.seen_len(),
+            "indexed_count": indexed_count,
+            "max_indexed_pages": state.config.crawler.max_indexed_pages,
+            "scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
+            "interval_secs": state.config.crawler.interval_secs,
+        })),
+    )
+}
+
 /// Extract the client's IP for the token-issuance rate limit. Prefers
 /// `X-Forwarded-For` (Railway and most reverse proxies set this), falling
 /// back to a shared "unknown" bucket if it's absent.

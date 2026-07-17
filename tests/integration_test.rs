@@ -139,6 +139,7 @@ fn test_config_loading() {
             max_indexed_pages: 500,
             scope: clairity::config::CrawlScope::Internal,
             interval_secs: 60,
+            min_content_words: 100,
         },
         auth: clairity::config::AuthConfig {
             enabled: false,
