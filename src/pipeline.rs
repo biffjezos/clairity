@@ -139,7 +139,9 @@ pub fn clean_json_response(response: &str) -> String {
     cleaned.trim().to_string()
 }
 
-/// Preprocess a document's text (HTML-stripping, truncation to 50KB).
+/// Preprocess a document's text (HTML-stripping/format cleaning only - see
+/// `exceeds_word_limit`/`truncate_to_word_limit` for the separate, later,
+/// oversized-document step).
 ///
 /// Exposed separately from `run_analysis` so callers can inspect the
 /// cleaned text - e.g. check its length - before deciding whether an LLM
@@ -155,6 +157,29 @@ pub fn preprocess_document(document: &Document, strip_markup: Option<StripMarkup
         format: document.format.clone(),
         metadata: document.metadata.clone(),
     }
+}
+
+/// Whether a cleaned document's word count exceeds the configured limit.
+/// `max_words == 0` means unlimited (never exceeded).
+pub fn exceeds_word_limit(word_count: usize, max_words: usize) -> bool {
+    max_words > 0 && word_count > max_words
+}
+
+/// Truncate `text` to at most `max_words` words, word-boundary safe (unlike
+/// the byte-slicing this replaces, which could panic mid-UTF-8-character).
+/// Appends a note so the LLM doesn't treat a partial document as complete -
+/// e.g. reporting "no evidence provided" when the evidence was just past
+/// the cutoff would be a confidently wrong analysis, not a cautious one.
+pub fn truncate_to_word_limit(text: &str, max_words: usize) -> String {
+    let truncated = text
+        .split_whitespace()
+        .take(max_words)
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "{}\n\n[Document truncated to the first {} words for analysis - it continues beyond this point. Treat this as a partial document: don't report an absence of something (evidence, an answer, a conclusion) with full confidence, since it may simply appear after the cutoff.]",
+        truncated, max_words
+    )
 }
 
 /// Outcome of running a document through the LLM analysis pipeline.
@@ -208,4 +233,41 @@ pub async fn run_analysis(
         raw_response: response,
         parse_error,
     })
+}
+
+#[cfg(test)]
+mod word_limit_tests {
+    use super::*;
+
+    #[test]
+    fn exceeds_word_limit_is_false_when_unlimited() {
+        assert!(!exceeds_word_limit(1_000_000, 0));
+    }
+
+    #[test]
+    fn exceeds_word_limit_compares_against_max() {
+        assert!(!exceeds_word_limit(100, 200));
+        assert!(!exceeds_word_limit(200, 200));
+        assert!(exceeds_word_limit(201, 200));
+    }
+
+    #[test]
+    fn truncate_to_word_limit_keeps_only_the_first_n_words() {
+        let text = "one two three four five";
+        let truncated = truncate_to_word_limit(text, 3);
+        assert!(truncated.starts_with("one two three"));
+        assert!(!truncated.contains("four"));
+        assert!(!truncated.contains("five"));
+        assert!(truncated.contains("truncated"));
+    }
+
+    #[test]
+    fn truncate_to_word_limit_is_utf8_boundary_safe() {
+        // A byte-slice at a fixed offset could panic mid-character; a
+        // word-based split never can, since split_whitespace only ever
+        // breaks on ASCII whitespace.
+        let text = "café münchen 日本語 emoji🎉 word ".repeat(50);
+        let truncated = truncate_to_word_limit(&text, 10);
+        assert!(truncated.split_whitespace().count() >= 10);
+    }
 }

@@ -408,6 +408,8 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
         "count_usable_only": settings.count_usable_only,
         "respect_robots_txt": settings.respect_robots_txt,
         "allowed_languages": settings.allowed_languages.join(", "),
+        "max_content_words": settings.max_content_words,
+        "oversized_action_is_truncate": settings.oversized_document_action == "truncate",
         "interval_secs": state.config.crawler.interval_secs,
         "env_crawler_enabled": state.config.crawler.enabled,
         "env_crawl_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
@@ -442,6 +444,9 @@ pub struct SettingsForm {
     pub respect_robots_txt: bool,
     #[serde(default)]
     pub allowed_languages: String,
+    pub max_content_words: usize,
+    #[serde(default)]
+    pub oversized_document_action: String,
 }
 
 /// `POST /api/admin/settings`: persist updated runtime settings.
@@ -456,6 +461,11 @@ pub async fn update_settings_handler(
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
+        let oversized_document_action = if form.oversized_document_action == "truncate" {
+            "truncate".to_string()
+        } else {
+            "skip".to_string()
+        };
         let settings = crate::db::Settings {
             max_concurrent_domains: form.max_concurrent_domains.max(1),
             random_order: form.random_order,
@@ -463,6 +473,8 @@ pub async fn update_settings_handler(
             count_usable_only: form.count_usable_only,
             respect_robots_txt: form.respect_robots_txt,
             allowed_languages,
+            max_content_words: form.max_content_words,
+            oversized_document_action,
         };
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save settings: {}", e);
@@ -471,13 +483,15 @@ pub async fn update_settings_handler(
                 "(admin)",
                 "settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}",
+                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}",
                     settings.max_concurrent_domains,
                     settings.random_order,
                     settings.require_title,
                     settings.count_usable_only,
                     settings.respect_robots_txt,
                     settings.allowed_languages,
+                    settings.max_content_words,
+                    settings.oversized_document_action,
                 )),
             );
         }

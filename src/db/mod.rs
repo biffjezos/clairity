@@ -185,6 +185,16 @@ pub struct Settings {
     /// case-insensitively. A page whose language couldn't be determined is
     /// never filtered out by this - only a confidently-known mismatch is.
     pub allowed_languages: Vec<String>,
+    /// Word-count ceiling on a cleaned document before it's sent to the
+    /// LLM. 0 means unlimited. Applies to both `/analyze` and the crawler.
+    pub max_content_words: usize,
+    /// What to do when a document exceeds `max_content_words`: `"skip"`
+    /// (the default and recommended choice) stores it as `link_only`
+    /// without spending an LLM call - a partial-document analysis can be
+    /// confidently wrong (e.g. reporting no evidence when the evidence was
+    /// just past the cutoff), which is worse than no analysis. `"truncate"`
+    /// analyzes only the first `max_content_words` words anyway.
+    pub oversized_document_action: String,
 }
 
 impl Default for Settings {
@@ -196,6 +206,8 @@ impl Default for Settings {
             count_usable_only: false,
             respect_robots_txt: true,
             allowed_languages: Vec::new(),
+            max_content_words: 8000,
+            oversized_document_action: "skip".to_string(),
         }
     }
 }
@@ -302,6 +314,14 @@ impl Store {
                 .get_bool("respect_robots_txt")
                 .unwrap_or(defaults.respect_robots_txt),
             allowed_languages,
+            max_content_words: doc
+                .get_i64("max_content_words")
+                .unwrap_or(defaults.max_content_words as i64)
+                .max(0) as usize,
+            oversized_document_action: doc
+                .get_str("oversized_document_action")
+                .map(|s| s.to_string())
+                .unwrap_or(defaults.oversized_document_action),
         })
     }
 
@@ -317,6 +337,8 @@ impl Store {
                     "count_usable_only": settings.count_usable_only,
                     "respect_robots_txt": settings.respect_robots_txt,
                     "allowed_languages": settings.allowed_languages.join(", "),
+                    "max_content_words": settings.max_content_words as i64,
+                    "oversized_document_action": &settings.oversized_document_action,
                 } },
             )
             .upsert(true)
