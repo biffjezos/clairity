@@ -17,7 +17,9 @@ use crate::crawler::CrawlQueue;
 use crate::db::Store;
 use admin::{
     add_exclusion_handler, admin_events_stream_handler, admin_overview_handler,
-    delete_all_pages_handler, rebuild_queue_handler, remove_exclusion_handler, seed_handler,
+    admin_settings_handler, delete_all_pages_handler, pause_crawler_handler,
+    rebuild_queue_handler, remove_exclusion_handler, resume_crawler_handler, seed_handler,
+    update_settings_handler,
 };
 use handlers::{
     analyze_handler, crawler_status_handler, delete_page_handler, health_handler, pages_handler,
@@ -54,6 +56,12 @@ pub fn build_state(config: AppConfig, db: Option<Store>) -> SharedState {
     templates
         .register_template_string("admin", include_str!("../../templates/admin.hbs"))
         .expect("Failed to register admin.hbs template");
+    templates
+        .register_template_string(
+            "admin_settings",
+            include_str!("../../templates/admin_settings.hbs"),
+        )
+        .expect("Failed to register admin_settings.hbs template");
 
     Arc::new(AppState {
         config,
@@ -68,42 +76,68 @@ pub fn build_state(config: AppConfig, db: Option<Store>) -> SharedState {
 
 /// Create the Axum router with all routes, backed by the given shared state.
 ///
-/// `/analyze` and `/search` are gated by `middleware::require_api_auth`
-/// (a bearer token + quota check, inert unless API_AUTH_ENABLED=true).
-/// Everything else - the UI, static assets, health check, and token
-/// issuance itself - stays open.
+/// Routes are split across three path spaces:
+/// - `/api/*`: the user-facing analysis API (`/api/analyze`, `/api/search`,
+///   `/api/pages`, `/api/crawler/status`, `/api/token`), gated by
+///   `middleware::require_api_auth` (a bearer token + quota check, inert
+///   unless API_AUTH_ENABLED=true) except `/api/token` itself, which issues
+///   those tokens and so can't require one.
+/// - `/api/admin/*`: the admin area, gated by `middleware::require_admin_auth`
+///   (HTTP Basic Auth against ADMIN_EMAIL/ADMIN_TOKEN).
+/// - everything else (`/`, `/static/*`, `/health`): the public search UI,
+///   static assets, and health check, all open.
 pub fn create_router(state: SharedState) -> Router {
-    let protected = Router::new()
-        .route("/analyze", axum::routing::post(analyze_handler))
-        .route("/search", axum::routing::get(search_handler))
+    let api_protected = Router::new()
+        .route("/api/analyze", axum::routing::post(analyze_handler))
+        .route("/api/search", axum::routing::get(search_handler))
         .route(
-            "/pages",
+            "/api/pages",
             axum::routing::get(pages_handler).delete(delete_page_handler),
         )
-        .route("/crawler/status", axum::routing::get(crawler_status_handler))
+        .route(
+            "/api/crawler/status",
+            axum::routing::get(crawler_status_handler),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::require_api_auth,
         ));
 
+    let api_public = Router::new().route("/api/token", axum::routing::post(token_handler));
+
     let admin_area = Router::new()
-        .route("/admin", axum::routing::get(admin_overview_handler))
+        .route("/api/admin", axum::routing::get(admin_overview_handler))
         .route(
-            "/admin/events/stream",
+            "/api/admin/settings",
+            axum::routing::get(admin_settings_handler).post(update_settings_handler),
+        )
+        .route(
+            "/api/admin/events/stream",
             axum::routing::get(admin_events_stream_handler),
         )
-        .route("/admin/exclusions", axum::routing::post(add_exclusion_handler))
         .route(
-            "/admin/exclusions/delete",
+            "/api/admin/exclusions",
+            axum::routing::post(add_exclusion_handler),
+        )
+        .route(
+            "/api/admin/exclusions/delete",
             axum::routing::post(remove_exclusion_handler),
         )
         .route(
-            "/admin/crawler/rebuild-queue",
+            "/api/admin/crawler/rebuild-queue",
             axum::routing::post(rebuild_queue_handler),
         )
-        .route("/admin/seed", axum::routing::post(seed_handler))
         .route(
-            "/admin/index/delete-all",
+            "/api/admin/crawler/pause",
+            axum::routing::post(pause_crawler_handler),
+        )
+        .route(
+            "/api/admin/crawler/resume",
+            axum::routing::post(resume_crawler_handler),
+        )
+        .route("/api/admin/seed", axum::routing::post(seed_handler))
+        .route(
+            "/api/admin/index/delete-all",
             axum::routing::post(delete_all_pages_handler),
         )
         .route_layer(axum::middleware::from_fn_with_state(
@@ -119,8 +153,11 @@ pub fn create_router(state: SharedState) -> Router {
             "/static/bootstrap.bundle.min.js",
             axum::routing::get(bootstrap_js_handler),
         )
-        .route("/health", axum::routing::get(health_handler))
-        .route("/token", axum::routing::post(token_handler));
+        .route("/health", axum::routing::get(health_handler));
 
-    protected.merge(admin_area).merge(public).with_state(state)
+    api_protected
+        .merge(api_public)
+        .merge(admin_area)
+        .merge(public)
+        .with_state(state)
 }

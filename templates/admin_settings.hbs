@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clairity — Admin Settings</title>
+  <link href="/static/bootstrap.min.css?v={{git_commit}}" rel="stylesheet">
+  <link href="/static/style.css?v={{git_commit}}" rel="stylesheet">
+</head>
+<body class="d-flex flex-column min-vh-100">
+
+  <header>
+    <nav class="navbar navbar-expand">
+      <div class="container">
+        <a class="navbar-brand" href="/">CLAIRITY</a>
+        <a href="/api/admin" class="navbar-text hero-tagline d-none d-md-inline">← back to admin</a>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container py-4 flex-grow-1">
+
+    <h5 class="mb-4">Settings</h5>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <h6 class="card-subtitle mb-3">Seed new URLs to crawl</h6>
+        <form method="post" action="/api/admin/seed">
+          <label for="seed-urls" class="form-label hero-tagline small mb-1">URLs</label>
+          <textarea id="seed-urls" name="urls" class="form-control form-control-sm mb-2" rows="4"
+                    placeholder="https://example.com/article-one&#10;https://example.com/article-two"></textarea>
+          <div class="btn-group" role="group">
+            <button class="btn btn-search btn-sm" type="submit" name="mode" value="skip">Add to queue (skip already indexed)</button>
+            <button class="btn btn-outline-warning btn-sm" type="submit" name="mode" value="force">Add to queue (force re-index)</button>
+          </div>
+        </form>
+        <p class="hero-tagline small mb-0 mt-2">
+          One URL per line (or comma-separated). Excluded URLs are always skipped. "Skip already
+          indexed" leaves existing pages alone; "force re-index" deletes and re-crawls <em>only the
+          URLs listed above</em> from scratch - it never touches the rest of the index. Either way
+          this only queues them - the crawler bot picks them up on its own schedule, no separate
+          "start" needed.
+        </p>
+      </div>
+    </div>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <h6 class="card-subtitle mb-3">Crawl concurrency</h6>
+        <form method="post" action="/api/admin/settings" class="row g-2 align-items-end">
+          <div class="col-auto">
+            <label for="max-concurrent-domains" class="form-label hero-tagline small mb-1">
+              Domains crawled at the same time
+            </label>
+            <input type="number" min="1" step="1" id="max-concurrent-domains"
+                   name="max_concurrent_domains" class="form-control form-control-sm"
+                   value="{{max_concurrent_domains}}" style="width: 8rem;">
+          </div>
+          <div class="col-auto">
+            <button class="btn btn-search btn-sm" type="submit">Save</button>
+          </div>
+        </form>
+        <p class="hero-tagline small mb-0 mt-2">
+          1 (default) means the crawler processes one URL per tick, from whichever domain is next in
+          the queue - the original behavior. A higher number lets that many <em>different</em> domains
+          be crawled concurrently each tick, while each individual domain is still touched at most once
+          per tick (every {{interval_secs}}s) - so raising this increases overall throughput across many
+          domains without hammering any single one harder.
+        </p>
+      </div>
+    </div>
+
+  </main>
+
+  <footer class="container py-4 text-center small">
+    <p class="mb-0">Clairity — admin settings <span class="text-muted">· {{git_commit}}</span></p>
+  </footer>
+
+  <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
+</body>
+</html>

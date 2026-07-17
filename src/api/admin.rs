@@ -20,7 +20,7 @@ use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
 
 use crate::api::SharedState;
 
-/// `GET /admin`: a snapshot of database/crawler state, request counters,
+/// `GET /api/admin`: a snapshot of database/crawler state, request counters,
 /// recently indexed pages, and recent pipeline events.
 pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl IntoResponse {
     let stats = state.stats.snapshot();
@@ -69,6 +69,7 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         "db_configured": db_configured,
         "indexed_count": indexed_count,
         "crawler_enabled": state.config.crawler.enabled,
+        "crawler_paused": state.crawl_queue.is_paused(),
         "crawler_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
         "queue_len": state.crawl_queue.queue_len(),
         "seen_len": state.crawl_queue.seen_len(),
@@ -92,7 +93,7 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
     }
 }
 
-/// `GET /admin/events/stream`: a live server-sent-events feed of pipeline
+/// `GET /api/admin/events/stream`: a live server-sent-events feed of pipeline
 /// events as they happen (fetching, analyzing, storing, skips, failures).
 pub async fn admin_events_stream_handler(
     State(state): State<SharedState>,
@@ -127,7 +128,7 @@ pub struct SeedForm {
     pub mode: String,
 }
 
-/// `POST /admin/seed`: parse one or more URLs (one per line, or
+/// `POST /api/admin/seed`: parse one or more URLs (one per line, or
 /// comma-separated) out of a textarea, and queue whichever aren't excluded.
 /// Doesn't call the LLM itself - it just seeds the crawl queue; the
 /// background crawler bot (already running on its own timer, see
@@ -201,13 +202,13 @@ pub async fn seed_handler(
         )),
     );
 
-    Redirect::to("/admin")
+    Redirect::to("/api/admin/settings")
 }
 
-/// `POST /admin/exclusions`: add a crawl exclusion pattern (a substring
+/// `POST /api/admin/exclusions`: add a crawl exclusion pattern (a substring
 /// match against candidate URLs - domain, path segment, or anything else
 /// an admin recognizes as junk not worth crawling). Redirects back to
-/// `/admin` (POST-redirect-GET, so refreshing the result page doesn't
+/// `/api/admin` (POST-redirect-GET, so refreshing the result page doesn't
 /// resubmit the form).
 pub async fn add_exclusion_handler(
     State(state): State<SharedState>,
@@ -221,10 +222,10 @@ pub async fn add_exclusion_handler(
             }
         }
     }
-    Redirect::to("/admin")
+    Redirect::to("/api/admin")
 }
 
-/// `POST /admin/exclusions/delete`: remove a crawl exclusion pattern.
+/// `POST /api/admin/exclusions/delete`: remove a crawl exclusion pattern.
 pub async fn remove_exclusion_handler(
     State(state): State<SharedState>,
     Form(form): Form<ExclusionForm>,
@@ -234,10 +235,10 @@ pub async fn remove_exclusion_handler(
             eprintln!("Failed to remove exclusion pattern: {}", e);
         }
     }
-    Redirect::to("/admin")
+    Redirect::to("/api/admin")
 }
 
-/// `POST /admin/index/delete-all`: wipe every indexed page and reset the
+/// `POST /api/admin/index/delete-all`: wipe every indexed page and reset the
 /// in-memory crawl queue/seen-list. A full, irreversible reset - the
 /// template guards it with a JS confirm() since there's no undo.
 pub async fn delete_all_pages_handler(State(state): State<SharedState>) -> impl IntoResponse {
@@ -257,10 +258,10 @@ pub async fn delete_all_pages_handler(State(state): State<SharedState>) -> impl 
             }
         }
     }
-    Redirect::to("/admin")
+    Redirect::to("/api/admin")
 }
 
-/// `POST /admin/crawler/rebuild-queue`: rebuild the in-memory crawl queue
+/// `POST /api/admin/crawler/rebuild-queue`: rebuild the in-memory crawl queue
 /// from links already captured on indexed pages, so the crawler can resume
 /// after a restart without a manual `/analyze` reseed.
 pub async fn rebuild_queue_handler(State(state): State<SharedState>) -> impl IntoResponse {
@@ -277,5 +278,75 @@ pub async fn rebuild_queue_handler(State(state): State<SharedState>) -> impl Int
             state.events.push("(admin)", "queue rebuild failed", Some(e));
         }
     }
-    Redirect::to("/admin")
+    Redirect::to("/api/admin")
+}
+
+/// `POST /api/admin/crawler/pause`: stop the crawler bot from processing any
+/// more of the queue. The queue itself is untouched - resuming picks up
+/// exactly where it left off.
+pub async fn pause_crawler_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    state.crawl_queue.pause();
+    state.events.push("(admin)", "crawler paused", None);
+    Redirect::to("/api/admin")
+}
+
+/// `POST /api/admin/crawler/resume`: resume a paused crawler bot.
+pub async fn resume_crawler_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    state.crawl_queue.resume();
+    state.events.push("(admin)", "crawler resumed", None);
+    Redirect::to("/api/admin")
+}
+
+/// `GET /api/admin/settings`: seeding controls (with the force-reindex/
+/// skip-already-indexed choice) and admin-configurable runtime settings
+/// (currently just max_concurrent_domains).
+pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let settings = if let Some(db) = &state.db {
+        db.load_settings().await.unwrap_or_default()
+    } else {
+        crate::db::Settings::default()
+    };
+
+    let data = serde_json::json!({
+        "db_configured": state.db.is_some(),
+        "max_concurrent_domains": settings.max_concurrent_domains,
+        "interval_secs": state.config.crawler.interval_secs,
+        "git_commit": state.config.git_commit,
+    });
+
+    match state.templates.render("admin_settings", &data) {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            eprintln!("Admin settings template render failed: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+        }
+    }
+}
+
+/// Form body for updating runtime settings.
+#[derive(Debug, Deserialize)]
+pub struct SettingsForm {
+    pub max_concurrent_domains: usize,
+}
+
+/// `POST /api/admin/settings`: persist updated runtime settings.
+pub async fn update_settings_handler(
+    State(state): State<SharedState>,
+    Form(form): Form<SettingsForm>,
+) -> impl IntoResponse {
+    if let Some(db) = &state.db {
+        let settings = crate::db::Settings {
+            max_concurrent_domains: form.max_concurrent_domains.max(1),
+        };
+        if let Err(e) = db.save_settings(&settings).await {
+            eprintln!("Failed to save settings: {}", e);
+        } else {
+            state.events.push(
+                "(admin)",
+                "settings updated",
+                Some(format!("max_concurrent_domains={}", settings.max_concurrent_domains)),
+            );
+        }
+    }
+    Redirect::to("/api/admin/settings")
 }

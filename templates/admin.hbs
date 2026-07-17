@@ -13,7 +13,7 @@
     <nav class="navbar navbar-expand">
       <div class="container">
         <a class="navbar-brand" href="/">CLAIRITY</a>
-        <span class="navbar-text hero-tagline d-none d-md-inline">admin</span>
+        <a href="/api/admin/settings" class="navbar-text hero-tagline d-none d-md-inline">admin</a>
       </div>
     </nav>
   </header>
@@ -73,36 +73,32 @@
             <h6 class="card-subtitle mb-3">Crawler</h6>
             <ul class="list-unstyled admin-kv">
               <li><span>Enabled</span><span>{{crawler_enabled}}</span></li>
+              <li><span>Status</span><span>{{#if crawler_paused}}paused{{else}}running{{/if}}</span></li>
               <li><span>Scope</span><span>{{crawler_scope}}</span></li>
               <li><span>Max indexed pages</span><span>{{max_indexed_pages}}</span></li>
               <li><span>Interval (s)</span><span>{{interval_secs}}</span></li>
               <li><span>Min content words</span><span>{{min_content_words}}</span></li>
               <li><span>API auth enabled</span><span>{{api_auth_enabled}}</span></li>
             </ul>
-            <form method="post" action="/admin/crawler/rebuild-queue" class="mt-3">
-              <button class="btn btn-search btn-sm" type="submit">Rebuild queue from index</button>
-            </form>
+            <div class="d-flex flex-wrap gap-2 mt-3">
+              {{#if crawler_paused}}
+                <form method="post" action="/api/admin/crawler/resume">
+                  <button class="btn btn-search btn-sm" type="submit">Resume crawler</button>
+                </form>
+              {{else}}
+                <form method="post" action="/api/admin/crawler/pause">
+                  <button class="btn btn-outline-warning btn-sm" type="submit">Pause crawler</button>
+                </form>
+              {{/if}}
+              <form method="post" action="/api/admin/crawler/rebuild-queue">
+                <button class="btn btn-search btn-sm" type="submit">Rebuild queue from index</button>
+              </form>
+            </div>
             <p class="hero-tagline small mb-0 mt-2">
-              Re-seeds the crawl queue from links already found on indexed pages - use this after a
-              restart instead of manually re-running /analyze.
-            </p>
-
-            <hr class="my-3">
-
-            <form method="post" action="/admin/seed">
-              <label for="seed-urls" class="form-label hero-tagline small mb-1">Seed new URLs to crawl</label>
-              <textarea id="seed-urls" name="urls" class="form-control form-control-sm mb-2" rows="3"
-                        placeholder="https://example.com/article-one&#10;https://example.com/article-two"></textarea>
-              <div class="btn-group" role="group">
-                <button class="btn btn-search btn-sm" type="submit" name="mode" value="skip">Add to queue (skip already indexed)</button>
-                <button class="btn btn-outline-warning btn-sm" type="submit" name="mode" value="force">Add to queue (force re-index)</button>
-              </div>
-            </form>
-            <p class="hero-tagline small mb-0 mt-2">
-              One URL per line (or comma-separated). Excluded URLs are always skipped. "Skip already
-              indexed" leaves existing pages alone; "force re-index" deletes and re-crawls them from
-              scratch. Either way this only queues them - the crawler bot above (when enabled) picks
-              them up on its own schedule, no separate "start" needed.
+              Pausing freezes the queue in place - nothing is lost, the bot just stops dequeuing until
+              resumed. Rebuilding re-seeds the queue from links already found on indexed pages - use
+              after a restart instead of manually re-running /analyze. Seeding new URLs and other
+              settings live on the <a href="/api/admin/settings">settings page</a>.
             </p>
           </div>
         </div>
@@ -122,7 +118,7 @@
               <li><span>Pages skipped (thin content)</span><span>{{stats.pages_skipped}}</span></li>
               <li><span>Pages failed</span><span>{{stats.pages_failed}}</span></li>
             </ul>
-            <p class="hero-tagline small mb-0 mt-2">Counters reset on restart.</p>
+            <p class="hero-tagline small mb-0 mt-2">Persisted - survives a restart.</p>
           </div>
         </div>
       </div>
@@ -173,7 +169,7 @@
           Any candidate URL containing one of these (case-insensitive) is never queued for crawling.
           Domains, path segments, anything - e.g. <code>cdn-cgi</code>, <code>wp-admin</code>, <code>otherdomain.com</code>.
         </p>
-        <form class="search-form mb-3" action="/admin/exclusions" method="post">
+        <form class="search-form mb-3" action="/api/admin/exclusions" method="post">
           <div class="input-group">
             <input type="text" class="form-control" name="pattern" placeholder="e.g. /wp-admin/" required>
             <button class="btn btn-search" type="submit">Add</button>
@@ -184,7 +180,7 @@
             {{#each exclusions}}
               <li>
                 <span>{{this}}</span>
-                <form action="/admin/exclusions/delete" method="post">
+                <form action="/api/admin/exclusions/delete" method="post">
                   <input type="hidden" name="pattern" value="{{this}}">
                   <button class="btn btn-sm btn-outline-danger" type="submit">Remove</button>
                 </form>
@@ -204,7 +200,7 @@
           Permanently deletes every indexed page and resets the crawl queue. There is no undo -
           the crawler will start re-discovering pages from scratch on its next tick.
         </p>
-        <form method="post" action="/admin/index/delete-all"
+        <form method="post" action="/api/admin/index/delete-all"
               onsubmit="return confirm('Delete the entire index? This cannot be undone.');">
           <button class="btn btn-outline-danger btn-sm" type="submit">Delete entire index</button>
         </form>
@@ -222,7 +218,7 @@
     (function () {
       var log = document.getElementById('event-log');
       var indicator = document.getElementById('live-indicator');
-      var source = new EventSource('/admin/events/stream');
+      var source = new EventSource('/api/admin/events/stream');
 
       source.onopen = function () {
         indicator.textContent = 'live';
