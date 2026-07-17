@@ -80,6 +80,7 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         "recent_pages": recent_pages,
         "recent_events": recent_events,
         "exclusions": exclusions,
+        "git_commit": state.config.git_commit,
     });
 
     match state.templates.render("admin", &data) {
@@ -143,6 +144,29 @@ pub async fn remove_exclusion_handler(
     if let Some(db) = &state.db {
         if let Err(e) = db.remove_exclusion(&form.pattern).await {
             eprintln!("Failed to remove exclusion pattern: {}", e);
+        }
+    }
+    Redirect::to("/admin")
+}
+
+/// `POST /admin/index/delete-all`: wipe every indexed page and reset the
+/// in-memory crawl queue/seen-list. A full, irreversible reset - the
+/// template guards it with a JS confirm() since there's no undo.
+pub async fn delete_all_pages_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    if let Some(db) = &state.db {
+        match db.delete_all_pages().await {
+            Ok(count) => {
+                state.crawl_queue.clear();
+                state.events.push(
+                    "(admin)",
+                    "index wiped",
+                    Some(format!("{} pages deleted", count)),
+                );
+            }
+            Err(e) => {
+                eprintln!("Failed to delete all pages: {}", e);
+                state.events.push("(admin)", "index wipe failed", Some(e));
+            }
         }
     }
     Redirect::to("/admin")

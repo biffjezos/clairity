@@ -44,15 +44,32 @@ pub struct StoredPage {
     pub score: Option<f64>,
 }
 
+/// Status of a stored page that's a genuine search result, findable via
+/// search/topic-browsing.
+pub const STATUS_INDEXED: &str = "indexed";
+/// Status of a stored page kept only to avoid re-crawling it and to keep
+/// its links feeding the crawl queue - never shown as a search result.
+pub const STATUS_LINK_ONLY: &str = "link_only";
+
 impl StoredPage {
     /// Build a stored page from a URL, its analysis result, and the links
-    /// discovered on the page.
+    /// discovered on the page. Pages the LLM flagged as overview/index/
+    /// listing pages (see `DocumentAnalysis::is_overview_page`) are stored
+    /// as `link_only` - cached and still feeding the crawl queue, but never
+    /// surfaced in search or topic browsing.
     pub fn from_analysis(
         url: String,
         analysis: DocumentAnalysis,
         internal_links: Vec<String>,
         external_links: Vec<String>,
     ) -> Self {
+        let status = if analysis.is_overview_page == Some(true) {
+            STATUS_LINK_ONLY
+        } else {
+            STATUS_INDEXED
+        }
+        .to_string();
+
         Self {
             url,
             title: analysis.title.clone(),
@@ -66,7 +83,7 @@ impl StoredPage {
             internal_links,
             external_links,
             fetched_at: Utc::now(),
-            status: "indexed".to_string(),
+            status,
             score: None,
         }
     }
@@ -291,6 +308,18 @@ impl Store {
         Ok(result.deleted_count > 0)
     }
 
+    /// Delete every indexed page. Returns how many were removed. Used by
+    /// the admin "wipe index" action - a full reset, not something the
+    /// crawler or `/analyze` ever call on their own.
+    pub async fn delete_all_pages(&self) -> Result<u64, String> {
+        let result = self
+            .pages
+            .delete_many(doc! {})
+            .await
+            .map_err(|e| format!("Failed to delete all pages: {}", e))?;
+        Ok(result.deleted_count)
+    }
+
     /// List indexed pages, most recently fetched first. Unlike `search`,
     /// this doesn't require a text query - it's a plain overview/browse.
     pub async fn list_pages(&self, limit: i64, skip: u64) -> Result<Vec<StoredPage>, String> {
@@ -331,7 +360,10 @@ impl Store {
     pub async fn topic_counts(&self, limit: usize) -> Result<Vec<(String, u64)>, String> {
         let mut cursor = self
             .pages
-            .find(doc! { "topic": { "$ne": mongodb::bson::Bson::Null } })
+            .find(doc! {
+                "topic": { "$ne": mongodb::bson::Bson::Null },
+                "status": STATUS_INDEXED,
+            })
             .projection(doc! { "topic": 1 })
             .await
             .map_err(|e| format!("Failed to fetch topics: {}", e))?;
@@ -362,7 +394,10 @@ impl Store {
     /// string), best (highest self-reported confidence) first.
     pub async fn find_by_topic(&self, topic: &str, limit: i64) -> Result<Vec<StoredPage>, String> {
         let pattern = regex::escape(topic);
-        let filter = doc! { "topic": { "$regex": &pattern, "$options": "i" } };
+        let filter = doc! {
+            "topic": { "$regex": &pattern, "$options": "i" },
+            "status": STATUS_INDEXED,
+        };
 
         let mut cursor = self
             .pages
@@ -406,7 +441,10 @@ impl Store {
     }
 
     async fn text_search(&self, query: &str, limit: i64) -> Result<Vec<StoredPage>, String> {
-        let filter = doc! { "$text": { "$search": query } };
+        let filter = doc! {
+            "$text": { "$search": query },
+            "status": STATUS_INDEXED,
+        };
         // A projection containing only the $meta score field puts MongoDB
         // into inclusion mode, silently dropping every other field (title,
         // summary, etc.) from the results. Every field StoredPage needs
@@ -458,7 +496,8 @@ impl Store {
                 { "url": { "$regex": &pattern, "$options": "i" } },
                 { "title": { "$regex": &pattern, "$options": "i" } },
                 { "summary": { "$regex": &pattern, "$options": "i" } },
-            ]
+            ],
+            "status": STATUS_INDEXED,
         };
 
         let mut cursor = self

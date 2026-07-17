@@ -91,6 +91,15 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
         Some(format!("{} chars", fetched.content.len())),
     );
 
+    // Use the post-redirect, normalized URL as the identity key from here
+    // on, so a queued URL that redirects to an already-canonical page
+    // doesn't create a second index entry. Mark it seen too, so any other
+    // queued variant that redirects to the same target is skipped later.
+    let canonical_url = fetched.final_url.clone();
+    if canonical_url != url {
+        state.crawl_queue.mark_seen(&canonical_url);
+    }
+
     // Drop excluded links before they can ever reach the queue, regardless
     // of which branch below ends up enqueueing them.
     fetched
@@ -104,7 +113,7 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
 
     let document = Document {
         text: fetched.content,
-        url: Some(url.clone()),
+        url: Some(canonical_url.clone()),
         format: Some("html".to_string()),
         metadata: Default::default(),
     };
@@ -163,7 +172,7 @@ async fn crawl_one(state: &SharedState, db: &Store) -> Result<(), String> {
     state.events.push(url.as_str(), "received analysis", None);
 
     let page = StoredPage::from_analysis(
-        url.clone(),
+        canonical_url.clone(),
         outcome.parsed,
         fetched.links.internal.clone(),
         fetched.links.external.clone(),

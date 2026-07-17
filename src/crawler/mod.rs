@@ -139,6 +139,14 @@ impl CrawlQueue {
     pub fn seen_len(&self) -> usize {
         self.seen.lock().unwrap().len()
     }
+
+    /// Reset the queue and seen-list to empty. Used alongside wiping the
+    /// index, so a fresh crawl doesn't start out thinking every page it
+    /// used to know about is still "seen".
+    pub fn clear(&self) {
+        self.todo.lock().unwrap().clear();
+        self.seen.lock().unwrap().clear();
+    }
 }
 
 impl Default for CrawlQueue {

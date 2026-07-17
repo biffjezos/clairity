@@ -150,6 +150,7 @@ fn test_config_loading() {
             max_tokens_per_ip: 5,
         },
         admin: None,
+        git_commit: "test".to_string(),
     };
 
     assert_eq!(config.port, 3000);
