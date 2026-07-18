@@ -203,13 +203,15 @@ pub struct Settings {
     /// keyword-only if semantic search isn't actually configured, so this
     /// setting can never silently produce zero results.
     pub search_mode: String,
-    /// Whether the crawler bot is paused. Mirrors `CrawlQueue::is_paused`,
-    /// which is otherwise in-memory only and would silently reset to
-    /// "running" on every restart/redeploy regardless of what an admin had
-    /// deliberately set - this is what makes the `/admin` pause/resume
-    /// toggle survive a restart. Not to be confused with `CRAWLER_ENABLED`
-    /// (an env var - whether the crawler bot runs at all); this only
-    /// matters when the bot is enabled in the first place.
+    /// Whether the crawler bot's *regular* queue is paused. Mirrors
+    /// `CrawlQueue::is_paused`, which is otherwise in-memory only and would
+    /// silently reset to "running" on every restart/redeploy regardless of
+    /// what an admin had deliberately set - this is what makes the
+    /// `/admin` pause/resume toggle survive a restart. Not to be confused
+    /// with `CRAWLER_ENABLED` (an env var - whether the crawler bot runs at
+    /// all); this only matters when the bot is enabled in the first place.
+    /// Doesn't affect the priority queue (see `priority_seed_mode` below) -
+    /// an admin-prioritized seed still gets crawled while this is on.
     pub crawler_paused: bool,
     /// How an admin-submitted seed (and, depending on the mode, its
     /// discovered links) jumps ahead of the regular crawl queue instead of
@@ -230,6 +232,15 @@ pub struct Settings {
     /// to. Switching this back to `"off"` only stops *new* URLs from being
     /// added to that queue - whatever's already pending in it still gets
     /// processed before the regular queue resumes.
+    ///
+    /// Also ignores `crawler_paused` entirely - see that field's doc
+    /// comment. A seed added while the crawler is paused still gets
+    /// crawled; once its priority backlog is empty, the bot goes right
+    /// back to doing nothing each tick (still paused), never spilling
+    /// into the regular queue. Pausing an already-running crawler part-way
+    /// through a priority crawl doesn't stop that crawl either - it only
+    /// stops the regular queue picking back up once the priority queue
+    /// empties.
     pub priority_seed_mode: String,
 }
 

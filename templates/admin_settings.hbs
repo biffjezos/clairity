@@ -204,7 +204,11 @@
             on the choice below, its links) lives in a separate queue that's always drained completely
             before the regular queue is touched at all, currently
             <strong>{{priority_queue_len}} URL(s) pending</strong>. Switching back to "Off" only stops
-            <em>new</em> URLs from being added to it - anything already pending still finishes first.
+            <em>new</em> URLs from being added to it - anything already pending still finishes first. This
+            also ignores the crawler's pause state entirely: a prioritized seed still gets crawled even
+            while the crawler is paused on <a href="/admin">the overview page</a>, and once its backlog is
+            empty the bot goes right back to sitting idle - it never falls through into the regular queue
+            on its own.
           </p>
           <div class="form-check">
             <input type="radio" class="form-check-input" id="priority-seed-off"

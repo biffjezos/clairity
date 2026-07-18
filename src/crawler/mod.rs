@@ -91,8 +91,14 @@ pub async fn rebuild_queue_from_index(
 pub struct CrawlQueue {
     todo: Mutex<VecDeque<String>>,
     seen: Mutex<HashMap<String, DateTime<Utc>>>,
-    /// When true, the bot's tick loop skips processing entirely (queue
-    /// contents are untouched, just frozen) until resumed.
+    /// When true, the bot's tick loop skips *this* queue (contents are
+    /// untouched, just frozen) until resumed - link-liveness checks
+    /// (`state.verify_queue`) are paused along with it. Deliberately does
+    /// NOT affect `state.priority_queue`: an admin-prioritized seed still
+    /// gets crawled even while this is paused, and once it's fully
+    /// drained the bot goes right back to doing nothing each tick - no
+    /// separate "auto-pause" needed, since this flag was never actually
+    /// cleared in the first place.
     paused: AtomicBool,
 }
 
