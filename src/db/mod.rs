@@ -311,12 +311,24 @@ pub struct Settings {
     /// Unlike `semantic_min_similarity`'s well-understood `-1.0..1.0`
     /// cosine-similarity scale, `textScore` has no fixed range - it's a
     /// function of term frequency and field length that varies with your
-    /// corpus and query, so this default (`1.0`) is a reasoned starting
-    /// point, not a normalized threshold. Turn on the score display on
-    /// `/admin/settings/ui`, watch the raw score on real results, and
-    /// adjust. `0.0` disables filtering entirely (the pre-existing
-    /// behavior). Only applies to the keyword side; semantic matches are
-    /// unaffected.
+    /// corpus and query. `5.0` is calibrated from a real observed gap on
+    /// one production corpus: genuinely relevant matches scored `8.5..15.3`
+    /// (e.g. an article actually about building team trust, for a query
+    /// asking about building team trust), while incidental-word-only
+    /// matches scored `2.9..3.4` (e.g. a *productivity* article surfacing
+    /// for a *compound interest* query, purely because "work" appears in
+    /// both "workweek" and "does...work") - both bands well clear of the
+    /// old `1.0` default, which is why raising this was necessary even
+    /// after `semantic_min_similarity` was already in place. Still corpus-
+    /// and query-dependent, not a normalized threshold - turn on the score
+    /// display on `/admin/settings/ui`, watch the raw score on real
+    /// results, and adjust from there. `0.0` disables filtering entirely.
+    /// Only applies to the keyword side; semantic matches are unaffected.
+    ///
+    /// A code-level default change here only affects a *fresh* settings
+    /// document (nothing saved yet) - an already-configured deployment
+    /// keeps whatever value it last saved, and needs this raised through
+    /// `/admin/search` directly to actually take effect.
     pub keyword_min_score: f64,
     /// Whether `pipeline::hybrid_search` applies the LLM-judged quality
     /// multiplier on top of relevance (RRF) at all. `true` (the default):
@@ -570,7 +582,7 @@ impl Default for Settings {
             oversized_document_action: "skip".to_string(),
             search_mode: "hybrid".to_string(),
             semantic_min_similarity: 0.4,
-            keyword_min_score: 1.0,
+            keyword_min_score: 5.0,
             quality_ranking_enabled: true,
             ranking_quality_influence: 0.5,
             ranking_strategy: "relevance_first".to_string(),
