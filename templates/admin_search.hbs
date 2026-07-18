@@ -91,9 +91,10 @@
             Each weight scales that dimension's contribution to the single quality number used in the
             boost - <code>1.0</code> is its original, unweighted contribution; <code>0.0</code> excludes
             it from ranking entirely (it's still shown on result cards either way, this only affects
-            ranking). "Overall influence" is how much the whole quality number can move a result's score,
-            as a fraction of its relevance score.
+            ranking). These are three different kinds of number, grouped below so it's clear which is
+            which.
           </p>
+
           <div class="row g-2 mb-2">
             <div class="col-6 col-md-3">
               <label for="ranking-quality-influence" class="form-label hero-tagline small mb-1">Overall influence</label>
@@ -101,6 +102,21 @@
                      name="ranking_quality_influence" class="form-control form-control-sm"
                      value="{{ranking_quality_influence}}">
             </div>
+          </div>
+          <p class="hero-tagline small mb-3">
+            Not a document field - a pure ranking-algorithm setting. How much the whole quality number
+            (everything below) can move a result's score, as a fraction of its relevance score.
+          </p>
+
+          <p class="hero-tagline small mb-2">
+            <strong>LLM-judged.</strong> Each of these is a real field the LLM returns for every document
+            (<code>quality.answer_quality</code>, etc. - see the prompt schema), a holistic 0.0-1.0 (or
+            -1.0-0.0 for the two penalties) judgment made with the whole document in view. Note
+            "unanswered penalty" is <em>not</em> a count of unanswered questions - it's the LLM's separate
+            judgment of how much it matters that they're unanswered, given what the document itself is
+            trying to do.
+          </p>
+          <div class="row g-2 mb-3">
             <div class="col-6 col-md-3">
               <label for="ranking-weight-answer" class="form-label hero-tagline small mb-1">Answer quality</label>
               <input type="number" min="0" step="0.05" id="ranking-weight-answer"
@@ -119,20 +135,27 @@
                      name="ranking_weight_solving_quality" class="form-control form-control-sm"
                      value="{{ranking_weight_solving_quality}}">
             </div>
-          </div>
-          <div class="row g-2 mb-3">
             <div class="col-6 col-md-3">
               <label for="ranking-weight-unanswered" class="form-label hero-tagline small mb-1">Unanswered penalty</label>
               <input type="number" min="0" step="0.05" id="ranking-weight-unanswered"
                      name="ranking_weight_unanswered_penalty" class="form-control form-control-sm"
                      value="{{ranking_weight_unanswered_penalty}}">
             </div>
-            <div class="col-6 col-md-3">
+            <div class="col-6 col-md-3 mt-2">
               <label for="ranking-weight-unsupported" class="form-label hero-tagline small mb-1">Unsupported claims penalty</label>
               <input type="number" min="0" step="0.05" id="ranking-weight-unsupported"
                      name="ranking_weight_unsupported_claims_penalty" class="form-control form-control-sm"
                      value="{{ranking_weight_unsupported_claims_penalty}}">
             </div>
+          </div>
+
+          <p class="hero-tagline small mb-2">
+            <strong>Derived, not LLM-judged.</strong> The LLM never scores these - they're computed here
+            from how many items are in the document's <code>limitations</code>/<code>meta.warnings</code>
+            lists (-0.1 per item, capped at -1.0). A cruder signal than the five above, which is why both
+            default to <code>0.0</code> (excluded).
+          </p>
+          <div class="row g-2 mb-3">
             <div class="col-6 col-md-3">
               <label for="ranking-weight-limitations" class="form-label hero-tagline small mb-1">Limitations penalty</label>
               <input type="number" min="0" step="0.05" id="ranking-weight-limitations"
@@ -146,12 +169,6 @@
                      value="{{ranking_weight_warnings}}">
             </div>
           </div>
-          <p class="hero-tagline small mb-0 mt-n2 mb-3">
-            "Limitations" and "warnings" aren't part of the original quality score - they're derived from
-            how many limitations/warnings the LLM listed for a document (-0.1 each, capped at -1.0), and
-            default to <code>0.0</code> (excluded) since they're new. Set either above <code>0.0</code> to
-            include it.
-          </p>
 
           <hr class="my-3">
 
