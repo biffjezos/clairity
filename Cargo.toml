@@ -52,6 +52,12 @@ rand = "0.8"
 # Wraps the event log's broadcast channel as a Stream for SSE
 tokio-stream = { version = "0.1", features = ["sync"] }
 
+# Already pulled in transitively via axum's Form extractor - made direct so
+# update_search_settings_handler can parse the scalar fields of a raw form
+# body itself (see its doc comment for why axum::Form alone can't handle a
+# repeated checkbox field there).
+serde_urlencoded = "0.7"
+
 [build-dependencies]
 # SCSS -> CSS compilation at build time (pure Rust, no Node required)
 grass = "0.13"
