@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::models::{AnalysisConfig, Document};
 
-use super::{BackendType, LlmBackend, LlmError};
+use super::{BackendType, BatchRequest, BatchResult, BatchStatus, LlmBackend, LlmError};
 
 /// OpenAI API request body.
 #[derive(Debug, Serialize)]
@@ -101,6 +101,72 @@ impl OpenAiBackend {
             base_url,
         }
     }
+
+    /// Where to upload a batch's input file - OpenAI and Mistral both use a
+    /// generic Files API at their respective API roots.
+    fn files_url(&self) -> String {
+        match self.backend_type {
+            BackendType::Mistral => "https://api.mistral.ai/v1/files".to_string(),
+            _ => "https://api.openai.com/v1/files".to_string(),
+        }
+    }
+
+    /// Where to create/list batch jobs - the one part of this that isn't
+    /// shared: OpenAI calls this `/v1/batches`, Mistral `/v1/batch/jobs`.
+    fn batch_jobs_url(&self) -> String {
+        match self.backend_type {
+            BackendType::Mistral => "https://api.mistral.ai/v1/batch/jobs".to_string(),
+            _ => "https://api.openai.com/v1/batches".to_string(),
+        }
+    }
+
+    fn batch_job_url(&self, batch_id: &str) -> String {
+        format!("{}/{}", self.batch_jobs_url(), batch_id)
+    }
+
+    fn file_content_url(&self, file_id: &str) -> String {
+        format!("{}/{}/content", self.files_url(), file_id)
+    }
+
+    /// Upload a batch's request file (one JSON object per line) and return
+    /// its file ID, for use as `submit_batch`'s first step.
+    async fn upload_batch_file(&self, jsonl: String) -> Result<String, LlmError> {
+        let part = reqwest::multipart::Part::bytes(jsonl.into_bytes())
+            .file_name("batch.jsonl")
+            .mime_str("application/jsonl")
+            .map_err(|e| LlmError::backend(e.to_string()))?;
+        let form = reqwest::multipart::Form::new()
+            .text("purpose", "batch")
+            .part("file", part);
+
+        let response = tokio::time::timeout(
+            self.timeout,
+            self.client
+                .post(self.files_url())
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .multipart(form)
+                .send(),
+        )
+        .await
+        .map_err(|_| LlmError::timeout(self.timeout.as_secs()))?
+        .map_err(|e| LlmError::api(e.to_string()))?;
+
+        let status = response.status();
+        let body = response.text().await.map_err(|e| LlmError::api(e.to_string()))?;
+        if !status.is_success() {
+            return Err(LlmError::api(format!(
+                "{:?} file upload returned HTTP {}: {}",
+                self.backend_type, status, body
+            )));
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| LlmError::parse(e.to_string()))?;
+        parsed
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| LlmError::parse(format!("No 'id' in file upload response: {}", body)))
+    }
 }
 
 #[async_trait::async_trait]
@@ -166,5 +232,206 @@ impl LlmBackend for OpenAiBackend {
 
     fn model(&self) -> &str {
         &self.model
+    }
+
+    async fn submit_batch(&self, requests: &[BatchRequest]) -> Result<String, LlmError> {
+        if !matches!(self.backend_type, BackendType::OpenAI | BackendType::Mistral) {
+            return Err(LlmError::UnsupportedBackend(format!(
+                "{:?} does not support batch processing",
+                self.backend_type
+            )));
+        }
+
+        // One JSON object per line, each a full chat-completions request
+        // body addressed back to its page via `custom_id` - the shape both
+        // OpenAI's and Mistral's batch file formats expect.
+        let mut jsonl = String::new();
+        for r in requests {
+            let line = serde_json::json!({
+                "custom_id": r.custom_id,
+                "method": "POST",
+                "url": "/v1/chat/completions",
+                "body": {
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": r.prompt}],
+                    "max_tokens": 4096,
+                }
+            });
+            jsonl.push_str(&line.to_string());
+            jsonl.push('\n');
+        }
+
+        let file_id = self.upload_batch_file(jsonl).await?;
+
+        let job_body = match self.backend_type {
+            BackendType::Mistral => serde_json::json!({
+                "input_files": [file_id],
+                "endpoint": "/v1/chat/completions",
+                "model": self.model,
+            }),
+            _ => serde_json::json!({
+                "input_file_id": file_id,
+                "endpoint": "/v1/chat/completions",
+                "completion_window": "24h",
+            }),
+        };
+
+        let response = tokio::time::timeout(
+            self.timeout,
+            self.client
+                .post(self.batch_jobs_url())
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .header("Content-Type", "application/json")
+                .json(&job_body)
+                .send(),
+        )
+        .await
+        .map_err(|_| LlmError::timeout(self.timeout.as_secs()))?
+        .map_err(|e| LlmError::api(e.to_string()))?;
+
+        let status = response.status();
+        let body = response.text().await.map_err(|e| LlmError::api(e.to_string()))?;
+        if !status.is_success() {
+            return Err(LlmError::api(format!(
+                "{:?} batch create returned HTTP {}: {}",
+                self.backend_type, status, body
+            )));
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| LlmError::parse(e.to_string()))?;
+        parsed
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| LlmError::parse(format!("No 'id' in batch create response: {}", body)))
+    }
+
+    async fn poll_batch(&self, batch_id: &str) -> Result<BatchStatus, LlmError> {
+        let response = tokio::time::timeout(
+            self.timeout,
+            self.client
+                .get(self.batch_job_url(batch_id))
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .send(),
+        )
+        .await
+        .map_err(|_| LlmError::timeout(self.timeout.as_secs()))?
+        .map_err(|e| LlmError::api(e.to_string()))?;
+
+        let status = response.status();
+        let body = response.text().await.map_err(|e| LlmError::api(e.to_string()))?;
+        if !status.is_success() {
+            return Err(LlmError::api(format!(
+                "{:?} batch poll returned HTTP {}: {}",
+                self.backend_type, status, body
+            )));
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| LlmError::parse(e.to_string()))?;
+        let job_status = parsed.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        Ok(match job_status {
+            "completed" | "SUCCESS" => BatchStatus::Completed,
+            "validating" | "in_progress" | "finalizing" | "QUEUED" | "RUNNING" => BatchStatus::Pending,
+            "failed" | "expired" | "cancelled" | "FAILED" | "TIMEOUT_EXCEEDED" | "CANCELLED" => {
+                BatchStatus::Failed(format!("Batch job status: {}", job_status))
+            }
+            // An unrecognized status is more likely a provider-side value
+            // we haven't seen than a hard failure - keep waiting rather
+            // than giving up on the batch.
+            _ => BatchStatus::Pending,
+        })
+    }
+
+    async fn fetch_batch_results(&self, batch_id: &str) -> Result<Vec<BatchResult>, LlmError> {
+        let response = tokio::time::timeout(
+            self.timeout,
+            self.client
+                .get(self.batch_job_url(batch_id))
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .send(),
+        )
+        .await
+        .map_err(|_| LlmError::timeout(self.timeout.as_secs()))?
+        .map_err(|e| LlmError::api(e.to_string()))?;
+
+        let status = response.status();
+        let body = response.text().await.map_err(|e| LlmError::api(e.to_string()))?;
+        if !status.is_success() {
+            return Err(LlmError::api(format!(
+                "{:?} batch status returned HTTP {}: {}",
+                self.backend_type, status, body
+            )));
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| LlmError::parse(e.to_string()))?;
+        let output_field = match self.backend_type {
+            BackendType::Mistral => "output_file",
+            _ => "output_file_id",
+        };
+        let output_file_id = parsed
+            .get(output_field)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| LlmError::backend("Batch job has no output file yet - it hasn't actually completed"))?
+            .to_string();
+
+        let content_response = tokio::time::timeout(
+            self.timeout,
+            self.client
+                .get(self.file_content_url(&output_file_id))
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .send(),
+        )
+        .await
+        .map_err(|_| LlmError::timeout(self.timeout.as_secs()))?
+        .map_err(|e| LlmError::api(e.to_string()))?;
+
+        let content_status = content_response.status();
+        let text = content_response
+            .text()
+            .await
+            .map_err(|e| LlmError::api(e.to_string()))?;
+        if !content_status.is_success() {
+            return Err(LlmError::api(format!(
+                "{:?} batch output file returned HTTP {}: {}",
+                self.backend_type, content_status, text
+            )));
+        }
+
+        // One JSON object per line - one bad line is skipped rather than
+        // failing the whole batch, same reasoning as the Anthropic backend.
+        let mut results = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let parsed_line: serde_json::Value = match serde_json::from_str(line) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Failed to parse {:?} batch result line: {}", self.backend_type, e);
+                    continue;
+                }
+            };
+            let Some(custom_id) = parsed_line.get("custom_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let custom_id = custom_id.to_string();
+            let response = if let Some(error) = parsed_line.get("error").filter(|e| !e.is_null()) {
+                Err(error.to_string())
+            } else {
+                parsed_line
+                    .get("response")
+                    .and_then(|r| r.get("body"))
+                    .and_then(|b| b.get("choices"))
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("message"))
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_str())
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| format!("No content found in batch result: {}", line))
+            };
+            results.push(BatchResult { custom_id, response });
+        }
+        Ok(results)
     }
 }
