@@ -943,6 +943,7 @@ mod hybrid_search_tests {
             answers: vec![],
             claims: vec![],
             word_count: None,
+            reasoning_model: None,
             analysis: DocumentAnalysis {
                 quality: Quality {
                     answer_quality: Some((quality_total).clamp(0.0, 1.0)),

@@ -44,6 +44,15 @@ pub struct StoredPage {
     /// mode's pool bookkeeping (see `Settings::max_content_words_mode`).
     #[serde(default)]
     pub word_count: Option<usize>,
+    /// Which LLM model actually produced this page's analysis (e.g.
+    /// "mistral-small-latest", "claude-3-sonnet-20240229") - recorded from
+    /// `LlmConfig::model` at storage time, not asked of the LLM itself (a
+    /// model can't be trusted to reliably self-report its own identity).
+    /// Lets you compare analysis quality across models on a mixed corpus
+    /// after a backend switch, without needing to re-run everything under
+    /// one model first. `None` for pages stored before this field existed.
+    #[serde(default)]
+    pub reasoning_model: Option<String>,
     pub analysis: DocumentAnalysis,
     /// Links to other pages on the same host, discovered on this page.
     #[serde(default)]
@@ -210,6 +219,7 @@ impl StoredPage {
             answers: analysis.answers.clone(),
             claims: analysis.claims.clone(),
             word_count: None,
+            reasoning_model: None,
             analysis,
             internal_links,
             external_links,

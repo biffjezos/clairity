@@ -14,13 +14,18 @@ Return a JSON object with this structure:
   "summary": "Concise 1-3 sentence summary",
   "type": "One of: {document_types}, or null",
   "topic": "Primary topic in a couple words (e.g., technology, finance, health) or null",
+  "related_topics": ["Other topics this document meaningfully touches on, beyond the single primary 'topic' above (e.g. an article whose primary topic is 'health' might also touch 'nutrition' and 'exercise'). Empty array if there are none beyond the primary topic."],
   "language": "The document's primary language as a lowercase ISO 639-1 code (e.g. \"en\", \"de\", \"fr\") or null if it can't be determined",
-  "promotional": "true if the document's primary purpose is promoting a product, service, book, business, or affiliate offer rather than informing objectively; false otherwise",
+  "education_level": "The education level a reader needs to fully follow this document. One of: elementary, middle_school, high_school, undergraduate, graduate, postdoctoral_or_expert, or null if it can't be determined",
+  "promotional": "0.0 to 1.0: how promotional the document is. 0.0 = no promotional content at all. Around 0.3-0.6 = native marketing - self-promotion, dropping the author's own book/product/brand names, soft plugs woven into otherwise-informative content. 1.0 = the document's entire purpose is to sell or advertise a product, service, or offer",
+  "is_social_media": "0.0 to 1.0: how much this reads like social media content (a post, thread, short-form caption-style writing, engagement-bait) rather than a written article or document. 0.0 = clearly a conventional article/document; 1.0 = clearly a social media post",
   "is_overview_page": "true if this document is primarily a list, index, category/tag archive, homepage, or navigation page (little substantive content of its own, mainly links to other pages) rather than a standalone article; false otherwise",
+  "is_paywalled": "true if the document's content appears cut off by a paywall or login/subscription wall - an abrupt stop, a \"subscribe to continue reading\" message, or a wall of unrelated teaser text - rather than ending naturally; false otherwise",
   "questions": ["List of questions raised (explicit or implicit)"],
   "answers": ["List of overall answers/solutions provided"],
   "unanswered": ["List of open questions (explicit or implied)"],
   "claims": ["List of assertions, arguments, or debatable statements"],
+  "citation_count": "Number of distinct external sources, studies, or citations the document explicitly references or links to as evidence for its claims (0 if none)",
   "problems": {
     "solved": ["Problems explicitly solved"],
     "discussed": ["Problems discussed but not solved"],
@@ -94,14 +99,25 @@ pub const INSTRUCTIONS: &str = r#"[INSTRUCTIONS]
 5. For string fields (title, summary, owner, stance):
    - Use null if the value cannot be determined
 6. Be precise. Only extract information explicitly stated or strongly implied.
-7. For 'promotional': set true for marketing copy, sponsored posts, affiliate content, book/product summaries
-   whose primary goal is to sell or promote something, or landing pages for a paid service. Set false for
-   independent journalism, personal essays, research, or documentation - even if they mention products/companies
-   in passing. When genuinely unsure, prefer false.
+7. For 'promotional': score 1.0 for marketing copy, sponsored posts, affiliate content, book/product summaries
+   whose primary goal is to sell or promote something, or landing pages for a paid service. Score 0.0 for
+   independent journalism, personal essays, research, or documentation that doesn't mention products/companies
+   at all. Score in between for native marketing - content that's genuinely informative but weaves in
+   self-promotion, the author's own book/product/brand names, or soft plugs. When genuinely unsure, prefer a
+   lower score.
 7a. For 'is_overview_page': set true for category/tag archive pages, listing/index pages, homepages, search-results
    pages, or "best of" link roundups whose main content is a list of links/summaries to other pages rather than
    original substantive content of its own. Set false for standalone articles, guides, or analyses - even if they
    contain some links. When genuinely unsure, prefer false.
+7b. For 'is_social_media': score based on form, not platform - a well-edited article republished on a blog is
+   still 0.0-ish even if the source happens to be a social platform, while a caption-and-hashtags style post
+   pasted into an otherwise article-shaped page is high regardless of where it's hosted.
+7c. For 'is_paywalled': only set true when the cutoff looks like a deliberate content wall, not simply a short
+   document. A genuinely brief but complete piece (e.g. a short FAQ answer) is false.
+7d. For 'related_topics': list only topics the document substantively engages with, not passing mentions - if
+   you wouldn't confidently tag the whole document with that topic, leave it out.
+7e. For 'citation_count': count distinct sources (a source cited twice counts once), not every sentence with a
+   number in it - a study named once, a linked source, a "according to X" attribution all count.
 8. For 'quality': judge each dimension against what THIS DOCUMENT ITSELF is trying to do, not a universal
    checklist. First infer its purpose from its type/topic/stance (does it promise to answer questions, entertain,
    report findings, persuade, or something else?). Only penalize it for failing at that purpose - a piece that
@@ -166,5 +182,21 @@ mod tests {
         let type_desc = parsed["type"].as_str().expect("type description should be a string");
         assert!(type_desc.contains("news, blog, tutorial"));
         assert!(!type_desc.contains("{document_types}"));
+    }
+
+    #[test]
+    fn schema_json_includes_the_corpus_quality_fields() {
+        let schema = schema_json(false, &sample_document_types());
+        let parsed = parse_object(&schema);
+        for field in [
+            "related_topics",
+            "education_level",
+            "promotional",
+            "is_social_media",
+            "is_paywalled",
+            "citation_count",
+        ] {
+            assert!(parsed.get(field).is_some(), "schema should include '{}'", field);
+        }
     }
 }
