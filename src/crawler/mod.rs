@@ -25,6 +25,11 @@ const MAX_QUEUE_SIZE: usize = 10_000;
 /// operation.
 const MAX_VERIFY_QUEUE_SIZE: usize = 2_000;
 
+/// Hard cap on `PriorityQueue` - as generous as `MAX_QUEUE_SIZE` since a
+/// "finish indexing this whole site" priority crawl can legitimately grow
+/// as large as a normal crawl.
+const MAX_PRIORITY_QUEUE_SIZE: usize = 10_000;
+
 /// Whether `url` matches any admin-configured exclusion pattern (simple
 /// case-insensitive substring match against the full URL - deliberately
 /// unstructured so a pattern can be a domain, a path segment, or anything
@@ -123,6 +128,13 @@ impl CrawlQueue {
     /// Whether a URL has already been seen.
     pub fn is_seen(&self, url: &str) -> bool {
         self.seen.lock().unwrap().contains_key(url)
+    }
+
+    /// Clear a single URL's seen mark, if any - e.g. a force-re-index seed
+    /// that's being routed to `PriorityQueue` instead of `force_seed`
+    /// (which does this internally as part of re-adding to its own queue).
+    pub fn clear_seen(&self, url: &str) {
+        self.seen.lock().unwrap().remove(url);
     }
 
     /// Queue links for later crawling, respecting `scope` and the bounded
@@ -396,6 +408,100 @@ impl Default for VerifyQueue {
     }
 }
 
+/// A small, separate queue for admin-prioritized seeds (see
+/// `Settings::priority_seed_mode`) and, depending on that mode, links
+/// discovered while crawling them.
+///
+/// Deliberately kept apart from `CrawlQueue` rather than tagging entries
+/// in it: prioritization here means "always drain this queue completely
+/// before touching the regular one at all," which is a different
+/// scheduling model from `CrawlQueue`'s per-domain-fairness dequeue - and
+/// keeping them separate is what guarantees the regular queue's own
+/// contents and order are never touched while a priority crawl is in
+/// progress, exactly as `Settings::priority_seed_mode` promises.
+pub struct PriorityQueue {
+    pending: Mutex<VecDeque<String>>,
+    /// Membership set mirroring `pending` - `enqueue` uses this to reject
+    /// a URL that's already pending in O(1), so a link discovered on
+    /// multiple prioritized pages only ever gets one entry.
+    queued: Mutex<HashSet<String>>,
+}
+
+impl PriorityQueue {
+    pub fn new() -> Self {
+        Self {
+            pending: Mutex::new(VecDeque::new()),
+            queued: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Queue a URL for prioritized crawling, unless it's already pending
+    /// here or already seen by the regular queue (i.e. already indexed or
+    /// otherwise handled) - mirrors the seen-check `CrawlQueue::enqueue_links`
+    /// does internally, since this is a substitute for that path, not an
+    /// addition to it.
+    pub fn enqueue(&self, url: &str, crawl_queue: &CrawlQueue) {
+        if crawl_queue.is_seen(url) {
+            return;
+        }
+        let mut queued = self.queued.lock().unwrap();
+        if queued.len() >= MAX_PRIORITY_QUEUE_SIZE || !queued.insert(url.to_string()) {
+            return;
+        }
+        self.pending.lock().unwrap().push_back(url.to_string());
+    }
+
+    /// Pop up to `max` URLs to crawl this tick. FIFO, unless `random_order`
+    /// (mirroring `Settings::random_order`, reused here rather than adding
+    /// a second setting just for this queue's own order).
+    pub fn dequeue_batch(&self, max: usize, random_order: bool) -> Vec<String> {
+        let mut pending = self.pending.lock().unwrap();
+        let mut queued = self.queued.lock().unwrap();
+        if max == 0 {
+            return Vec::new();
+        }
+
+        if random_order {
+            use rand::seq::SliceRandom;
+            let mut rng = rand::thread_rng();
+            let mut items: Vec<String> = pending.drain(..).collect();
+            items.shuffle(&mut rng);
+            let split = max.min(items.len());
+            let selected: Vec<String> = items[..split].to_vec();
+            for url in &selected {
+                queued.remove(url);
+            }
+            *pending = items[split..].iter().cloned().collect();
+            selected
+        } else {
+            let mut batch = Vec::with_capacity(max);
+            while batch.len() < max {
+                let Some(url) = pending.pop_front() else { break };
+                queued.remove(&url);
+                batch.push(url);
+            }
+            batch
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+
+    /// Reset to empty - used alongside wiping the index, same reasoning as
+    /// `CrawlQueue::clear`.
+    pub fn clear(&self) {
+        self.pending.lock().unwrap().clear();
+        self.queued.lock().unwrap().clear();
+    }
+}
+
+impl Default for PriorityQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,6 +700,74 @@ mod tests {
         queue.dequeue_batch(1);
         queue.enqueue("https://a.com/1");
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn priority_queue_dedupes_pending_urls() {
+        let crawl_queue = CrawlQueue::new();
+        let priority_queue = PriorityQueue::new();
+        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        assert_eq!(priority_queue.len(), 1);
+    }
+
+    #[test]
+    fn priority_queue_skips_already_seen_urls() {
+        let crawl_queue = CrawlQueue::new();
+        crawl_queue.mark_seen("https://a.com/1");
+        let priority_queue = PriorityQueue::new();
+        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        assert_eq!(priority_queue.len(), 0);
+    }
+
+    #[test]
+    fn priority_queue_dequeue_batch_is_fifo_and_capped() {
+        let crawl_queue = CrawlQueue::new();
+        let priority_queue = PriorityQueue::new();
+        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        priority_queue.enqueue("https://a.com/2", &crawl_queue);
+        priority_queue.enqueue("https://a.com/3", &crawl_queue);
+
+        let batch = priority_queue.dequeue_batch(2, false);
+        assert_eq!(batch, vec!["https://a.com/1".to_string(), "https://a.com/2".to_string()]);
+        assert_eq!(priority_queue.len(), 1);
+    }
+
+    #[test]
+    fn priority_queue_random_dequeue_batch_returns_requested_count() {
+        let crawl_queue = CrawlQueue::new();
+        let priority_queue = PriorityQueue::new();
+        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        priority_queue.enqueue("https://a.com/2", &crawl_queue);
+        priority_queue.enqueue("https://a.com/3", &crawl_queue);
+
+        let batch = priority_queue.dequeue_batch(2, true);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(priority_queue.len(), 1);
+    }
+
+    #[test]
+    fn priority_queue_clear_empties_pending_and_allows_re_enqueue() {
+        let crawl_queue = CrawlQueue::new();
+        let priority_queue = PriorityQueue::new();
+        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        priority_queue.clear();
+        assert_eq!(priority_queue.len(), 0);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        assert_eq!(priority_queue.len(), 1);
+    }
+
+    #[test]
+    fn clear_seen_allows_a_url_to_be_prioritized_again() {
+        let crawl_queue = CrawlQueue::new();
+        crawl_queue.mark_seen("https://a.com/1");
+        let priority_queue = PriorityQueue::new();
+        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        assert_eq!(priority_queue.len(), 0);
+
+        crawl_queue.clear_seen("https://a.com/1");
+        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        assert_eq!(priority_queue.len(), 1);
     }
 
     #[test]

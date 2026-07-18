@@ -14,7 +14,7 @@ use crate::admin::{AdminSessions, EventLog, RequestStats};
 use crate::auth::AuthStore;
 use crate::config::AppConfig;
 use crate::crawler::robots::RobotsCache;
-use crate::crawler::{CrawlQueue, VerifyQueue};
+use crate::crawler::{CrawlQueue, PriorityQueue, VerifyQueue};
 use crate::db::Store;
 use admin::{
     add_exclusion_handler, admin_events_stream_handler, admin_login_handler,
@@ -45,6 +45,10 @@ pub struct AppState {
     /// `POST /api/link-check` and drained a few at a time by the crawler
     /// bot's tick (see `pipeline::verify_and_prune_if_dead`).
     pub verify_queue: VerifyQueue,
+    /// Deduplicated queue of URLs an admin has prioritized (see
+    /// `Settings::priority_seed_mode`), always drained by the crawler bot
+    /// before the regular queue, whenever it's non-empty.
+    pub priority_queue: PriorityQueue,
     /// Per-domain robots.txt cache, consulted by the crawler bot when
     /// `Settings::respect_robots_txt` is enabled.
     pub robots: RobotsCache,
@@ -94,6 +98,7 @@ pub fn build_state(
         semantic,
         crawl_queue: CrawlQueue::new(),
         verify_queue: VerifyQueue::new(),
+        priority_queue: PriorityQueue::new(),
         robots: RobotsCache::new(crate::pipeline::USER_AGENT),
         templates,
         auth: AuthStore::new(),

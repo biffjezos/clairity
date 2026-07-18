@@ -211,6 +211,26 @@ pub struct Settings {
     /// (an env var - whether the crawler bot runs at all); this only
     /// matters when the bot is enabled in the first place.
     pub crawler_paused: bool,
+    /// How an admin-submitted seed (and, depending on the mode, its
+    /// discovered links) jumps ahead of the regular crawl queue instead of
+    /// entering it. `"off"` (the default): seeds go into the regular queue
+    /// like any other URL, no special treatment. `"seed_only"`: just the
+    /// submitted URL(s) are prioritized; links found while crawling them go
+    /// into the regular queue as usual. `"seed_and_internal"`: the seed(s)
+    /// AND every internal link discovered while crawling a prioritized page
+    /// are prioritized too (recursively - this is what lets "seed one page
+    /// on a site" become "finish indexing the whole site before touching
+    /// the regular queue"). `"seed_and_all_links"`: same, but external
+    /// links discovered along the way are prioritized as well.
+    ///
+    /// The regular queue's own contents and order are never touched by
+    /// this - prioritized URLs live in a completely separate queue
+    /// (`crawler::PriorityQueue`) that's always drained first, whenever
+    /// it's non-empty, regardless of what this setting is currently set
+    /// to. Switching this back to `"off"` only stops *new* URLs from being
+    /// added to that queue - whatever's already pending in it still gets
+    /// processed before the regular queue resumes.
+    pub priority_seed_mode: String,
 }
 
 impl Default for Settings {
@@ -226,6 +246,7 @@ impl Default for Settings {
             oversized_document_action: "skip".to_string(),
             search_mode: "hybrid".to_string(),
             crawler_paused: false,
+            priority_seed_mode: "off".to_string(),
         }
     }
 }
@@ -345,6 +366,10 @@ impl Store {
                 .map(|s| s.to_string())
                 .unwrap_or(defaults.search_mode),
             crawler_paused: doc.get_bool("crawler_paused").unwrap_or(defaults.crawler_paused),
+            priority_seed_mode: doc
+                .get_str("priority_seed_mode")
+                .map(|s| s.to_string())
+                .unwrap_or(defaults.priority_seed_mode),
         })
     }
 
@@ -364,6 +389,7 @@ impl Store {
                     "oversized_document_action": &settings.oversized_document_action,
                     "search_mode": &settings.search_mode,
                     "crawler_paused": settings.crawler_paused,
+                    "priority_seed_mode": &settings.priority_seed_mode,
                 } },
             )
             .upsert(true)
