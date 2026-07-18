@@ -12,6 +12,7 @@ use crate::config::CrawlScope;
 use crate::db::{Store, StoredPage};
 use crate::models::{AnalysisConfig, Document, DocumentAnalysis};
 use crate::pipeline;
+use crate::prompt::PromptBuilder;
 
 /// Max link-liveness checks (see `pipeline::verify_and_prune_if_dead`)
 /// processed per crawler tick. Small and fixed - unlike crawling, a verify
@@ -93,6 +94,12 @@ pub async fn run(state: SharedState) {
         }
 
         let settings = db.load_settings().await.unwrap_or_default();
+
+        // Deliberately not gated by `paused`, same reasoning as the
+        // priority queue below: pausing means "don't advance the regular
+        // queue," not "abandon batch jobs already submitted and awaiting
+        // results."
+        process_batches(&state, &db, &settings).await;
 
         let indexed_count = if settings.count_usable_only {
             db.count_usable().await
@@ -463,7 +470,6 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         }
     }
 
-    state.events.push(url.as_str(), "analyzing", None);
     // Bulk background indexing uses the optional cheaper LLM_INDEX_*
     // backend when configured, falling back to the same backend
     // /api/analyze uses when it isn't - see `AppConfig.llm_index`.
@@ -473,8 +479,59 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         document_types: settings.document_types.clone(),
         ..Default::default()
     };
+
+    let pending = crate::crawler::batch::PendingPage {
+        url: url.clone(),
+        canonical_url: canonical_url.clone(),
+        internal_links: fetched.links.internal.clone(),
+        external_links: fetched.links.external.clone(),
+        word_count,
+        from_priority,
+        prompt: PromptBuilder::new().build_prompt(&cleaned_document, &analysis_config),
+        queued_at: chrono::Utc::now(),
+    };
+
+    if settings.batch_processing_enabled {
+        // Defer the actual LLM call - see `process_batches`, which submits
+        // once the buffer is full (or `batch_timeout_hours` forces an
+        // early submission) and finishes each page once results arrive.
+        state.events.push(
+            url.as_str(),
+            "queued for batch",
+            Some(format!("{} words", word_count)),
+        );
+        state.batch_queue.push(pending);
+        return Ok(());
+    }
+
+    state.events.push(url.as_str(), "analyzing", None);
     let outcome = match pipeline::run_analysis(llm_config, &cleaned_document, &analysis_config).await {
-        Ok(o) => o,
+        Ok(o) => Ok(o.raw_response),
+        Err(e) => Err(e),
+    };
+    finish_page(state, db, &settings, &pending, &llm_config.model, outcome).await
+}
+
+/// Finish a page whose LLM analysis has come back - parse it, build the
+/// stored page, check for near-duplicates, persist it, embed it if
+/// indexed, and distribute its links. Shared by `crawl_one`'s synchronous
+/// path and `process_batches`' batch-result path so the two can't drift
+/// apart. `raw_response` is `Err` for a page whose LLM call itself failed
+/// (network/API error for the synchronous path; a per-item failure within
+/// an otherwise-successful batch job for the batch path).
+async fn finish_page(
+    state: &SharedState,
+    db: &Store,
+    settings: &crate::db::Settings,
+    pending: &crate::crawler::batch::PendingPage,
+    model_name: &str,
+    raw_response: Result<String, String>,
+) -> Result<(), String> {
+    let url = &pending.url;
+    let canonical_url = &pending.canonical_url;
+
+    let raw = match raw_response {
+        Ok(r) => r,
         Err(e) => {
             tracing::warn!("Failed to analyze {}: {}", url, e);
             state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
@@ -483,13 +540,14 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         }
     };
 
-    if let Some(parse_error) = &outcome.parse_error {
+    let (parsed, parse_error) = pipeline::parse_analysis_response(&raw);
+    if let Some(parse_error) = parse_error {
         tracing::warn!("Failed to parse analysis for {}: {}", url, parse_error);
         state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
         state.events.push(
             url.as_str(),
             "received analysis: parse failed",
-            Some(parse_error.clone()),
+            Some(parse_error),
         );
         return Ok(());
     }
@@ -497,14 +555,14 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
 
     let mut page = StoredPage::from_analysis(
         canonical_url.clone(),
-        outcome.parsed,
-        fetched.links.internal.clone(),
-        fetched.links.external.clone(),
-        &settings,
+        parsed,
+        pending.internal_links.clone(),
+        pending.external_links.clone(),
+        settings,
     );
-    page.word_count = Some(word_count);
-    page.reasoning_model = Some(llm_config.model.clone());
-    if let Some(reason) = pipeline::near_duplicate_reason(Some(db), state.semantic.as_ref(), &page, &settings).await {
+    page.word_count = Some(pending.word_count);
+    page.reasoning_model = Some(model_name.to_string());
+    if let Some(reason) = pipeline::near_duplicate_reason(Some(db), state.semantic.as_ref(), &page, settings).await {
         state.events.push(url.as_str(), "downgraded: near-duplicate", Some(reason));
         page.status = crate::db::STATUS_LINK_ONLY.to_string();
     }
@@ -526,10 +584,10 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
 
     distribute_links(
         state,
-        &fetched.links.internal,
-        &fetched.links.external,
-        from_priority,
-        &settings,
+        &pending.internal_links,
+        &pending.external_links,
+        pending.from_priority,
+        settings,
     );
 
     Ok(())
@@ -578,6 +636,188 @@ fn distribute_links(
     if propagate_external && matches!(scope, CrawlScope::External | CrawlScope::Both) {
         for link in external {
             state.priority_queue.enqueue(link, &state.crawl_queue);
+        }
+    }
+}
+
+/// Submit full (or timed-out) batches, and check already-submitted ones for
+/// completed results - called once per crawler tick, alongside the regular
+/// crawl work (see `run`). Cheap no-op whenever the buffer and in-flight
+/// list are both empty, which is always true unless
+/// `Settings.batch_processing_enabled` is on.
+async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::Settings) {
+    let timeout = chrono::Duration::hours(settings.batch_timeout_hours.max(1) as i64);
+
+    // Submit: the buffer is full, or (if not) the oldest pending page has
+    // waited longer than the timeout - don't let a slow trickle of pages
+    // sit forever just because a full batch never fills up.
+    let timed_out_buffer = state
+        .batch_queue
+        .oldest_pending_age()
+        .map(|age| age > timeout)
+        .unwrap_or(false);
+    let to_submit = if timed_out_buffer {
+        let pages = state.batch_queue.drain_all();
+        (!pages.is_empty()).then_some(pages)
+    } else {
+        state.batch_queue.drain_if_full(settings.batch_size)
+    };
+    if let Some(pages) = to_submit {
+        submit_pending_batch(state, pages).await;
+    }
+
+    let batch_ids = state.batch_queue.in_flight_batch_ids();
+    if batch_ids.is_empty() {
+        return;
+    }
+
+    let llm_config = state.config.llm_index.as_ref().unwrap_or(&state.config.llm);
+    let backend = match crate::llm::create_backend(llm_config).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!("Failed to create LLM backend for batch polling: {}", e);
+            return;
+        }
+    };
+
+    for batch_id in batch_ids {
+        match backend.poll_batch(&batch_id).await {
+            Ok(crate::llm::BatchStatus::Completed) => {
+                for batch in state.batch_queue.take_matching(|b| b.batch_id == batch_id) {
+                    finish_completed_batch(state, db, backend.as_ref(), &batch, &llm_config.model).await;
+                }
+            }
+            Ok(crate::llm::BatchStatus::Pending) => {}
+            Ok(crate::llm::BatchStatus::Failed(reason)) => {
+                tracing::warn!("Batch {} failed: {}", batch_id, reason);
+                for batch in state.batch_queue.take_matching(|b| b.batch_id == batch_id) {
+                    requeue_batch(state, &batch, &format!("batch job failed: {}", reason));
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Failed to poll batch {}: {}", batch_id, e);
+            }
+        }
+    }
+
+    // A batch that's been outstanding too long gets its pages requeued for
+    // a normal crawl retry rather than waiting on it indefinitely.
+    for batch in state
+        .batch_queue
+        .take_matching(|b| chrono::Utc::now() - b.submitted_at > timeout)
+    {
+        requeue_batch(
+            state,
+            &batch,
+            &format!("batch job timed out after {}h", settings.batch_timeout_hours),
+        );
+    }
+}
+
+/// Submit one full/timed-out batch to the active LLM backend. On failure,
+/// the pages are requeued for a normal crawl retry rather than lost - the
+/// same fallback used for a batch job that times out or fails after being
+/// accepted.
+async fn submit_pending_batch(state: &SharedState, pages: Vec<crate::crawler::batch::PendingPage>) {
+    let llm_config = state.config.llm_index.as_ref().unwrap_or(&state.config.llm);
+    let backend = match crate::llm::create_backend(llm_config).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!("Failed to create LLM backend for batch submission: {}", e);
+            let batch = crate::crawler::batch::InFlightBatch {
+                batch_id: String::new(),
+                pages,
+                submitted_at: chrono::Utc::now(),
+            };
+            requeue_batch(state, &batch, "no LLM backend available");
+            return;
+        }
+    };
+
+    let requests: Vec<crate::llm::BatchRequest> = pages
+        .iter()
+        .map(|p| crate::llm::BatchRequest {
+            custom_id: p.canonical_url.clone(),
+            prompt: p.prompt.clone(),
+        })
+        .collect();
+
+    state.events.push(
+        "(batch)",
+        "submitting batch",
+        Some(format!("{} pages", pages.len())),
+    );
+
+    match backend.submit_batch(&requests).await {
+        Ok(batch_id) => {
+            state.events.push(
+                "(batch)",
+                "batch submitted",
+                Some(format!("{} ({} pages)", batch_id, pages.len())),
+            );
+            state.batch_queue.record_in_flight(crate::crawler::batch::InFlightBatch {
+                batch_id,
+                pages,
+                submitted_at: chrono::Utc::now(),
+            });
+        }
+        Err(e) => {
+            tracing::warn!("Batch submission failed: {}", e);
+            let batch = crate::crawler::batch::InFlightBatch {
+                batch_id: String::new(),
+                pages,
+                submitted_at: chrono::Utc::now(),
+            };
+            requeue_batch(state, &batch, &format!("batch submission failed: {}", e));
+        }
+    }
+}
+
+/// Fetch and process every page's result from a batch job `poll_batch`
+/// already reported `Completed` for. A `custom_id` (the canonical URL - see
+/// `submit_pending_batch`) with no matching result, or a fetch failure for
+/// the whole job, requeues the affected pages the same way a timeout does -
+/// results should never just silently vanish.
+async fn finish_completed_batch(
+    state: &SharedState,
+    db: &Store,
+    backend: &dyn crate::llm::LlmBackend,
+    batch: &crate::crawler::batch::InFlightBatch,
+    model_name: &str,
+) {
+    let results = match backend.fetch_batch_results(&batch.batch_id).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("Failed to fetch results for batch {}: {}", batch.batch_id, e);
+            requeue_batch(state, batch, &format!("failed to fetch batch results: {}", e));
+            return;
+        }
+    };
+    let mut by_custom_id: std::collections::HashMap<String, Result<String, String>> =
+        results.into_iter().map(|r| (r.custom_id, r.response)).collect();
+
+    let settings = db.load_settings().await.unwrap_or_default();
+    for page in &batch.pages {
+        let outcome = by_custom_id
+            .remove(&page.canonical_url)
+            .unwrap_or_else(|| Err("No result returned for this page in the batch".to_string()));
+        if let Err(e) = finish_page(state, db, &settings, page, model_name, outcome).await {
+            tracing::warn!("Failed to finish batched page {}: {}", page.url, e);
+        }
+    }
+}
+
+/// Requeue every page in a batch that failed, timed out, or otherwise
+/// couldn't be finished - undoes the seen-mark set when each page was
+/// first dequeued, so a future crawl tick can retry it from scratch. Same
+/// principle as the `"adaptive"` word-limit deferral: a setback isn't a
+/// reason to lose the page permanently.
+fn requeue_batch(state: &SharedState, batch: &crate::crawler::batch::InFlightBatch, reason: &str) {
+    for page in &batch.pages {
+        state.events.push(page.url.as_str(), "deferred: batch retry", Some(reason.to_string()));
+        state.crawl_queue.force_seed(&[page.canonical_url.clone()]);
+        if page.canonical_url != page.url {
+            state.crawl_queue.force_seed(&[page.url.clone()]);
         }
     }
 }

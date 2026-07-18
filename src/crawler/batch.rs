@@ -1,0 +1,206 @@
+//! In-memory buffer for LLM batch-processing mode (see
+//! `Settings.batch_processing_enabled`).
+//!
+//! Mirrors `CrawlQueue`'s own not-persisted-across-restarts tradeoff: pages
+//! waiting to be batched live only in memory - if the process restarts
+//! before a batch fills up and gets submitted, those pages are simply
+//! re-crawled next time (they were never marked stored/indexed), same as
+//! any other in-flight crawl work that gets interrupted.
+//!
+//! `Mutex`-protected throughout, same as `CrawlQueue`: multiple concurrent
+//! crawl workers (however many `Settings.max_concurrent_domains` allows to
+//! run at once) push into the same buffer concurrently, whether they're
+//! going straight to the LLM or into this buffer instead.
+
+use chrono::{DateTime, Utc};
+use std::sync::Mutex;
+
+/// One page's fetched-and-preprocessed content, waiting to be included in a
+/// batch submission - everything `crawl_one` needs to finish storing the
+/// page once a result comes back, since the page itself isn't stored yet.
+pub struct PendingPage {
+    /// The originally-queued URL (for event logging).
+    pub url: String,
+    /// The post-redirect, normalized URL - the actual storage key.
+    pub canonical_url: String,
+    pub internal_links: Vec<String>,
+    pub external_links: Vec<String>,
+    pub word_count: usize,
+    /// Whether `url` came from the priority queue - see `distribute_links`.
+    pub from_priority: bool,
+    /// The fully-built prompt, ready to submit - built once at buffering
+    /// time rather than re-derived later, so a mid-buffer settings change
+    /// (e.g. `document_types`) can't produce a mismatched prompt/schema
+    /// pair between submission and result parsing.
+    pub prompt: String,
+    pub queued_at: DateTime<Utc>,
+}
+
+/// A batch job already submitted to the LLM provider, awaiting results.
+pub struct InFlightBatch {
+    pub batch_id: String,
+    pub pages: Vec<PendingPage>,
+    pub submitted_at: DateTime<Utc>,
+}
+
+/// Thread-safe buffer of pages awaiting batch submission, plus a record of
+/// batch jobs already submitted and awaiting results.
+pub struct BatchQueue {
+    pending: Mutex<Vec<PendingPage>>,
+    in_flight: Mutex<Vec<InFlightBatch>>,
+}
+
+impl BatchQueue {
+    pub fn new() -> Self {
+        Self {
+            pending: Mutex::new(Vec::new()),
+            in_flight: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Add a page to the buffer.
+    pub fn push(&self, page: PendingPage) {
+        self.pending.lock().unwrap().push(page);
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+
+    /// The oldest pending page's age, if any - used to decide whether
+    /// `Settings.batch_timeout_hours` should force a submission of a
+    /// not-yet-full buffer.
+    pub fn oldest_pending_age(&self) -> Option<chrono::Duration> {
+        self.pending
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| Utc::now() - p.queued_at)
+            .max()
+    }
+
+    /// Atomically drain the whole buffer if it has at least `size` pages -
+    /// used to submit a full batch. Returns `None` (buffer untouched) if
+    /// there aren't enough pages yet.
+    pub fn drain_if_full(&self, size: usize) -> Option<Vec<PendingPage>> {
+        let mut pending = self.pending.lock().unwrap();
+        if size == 0 || pending.len() < size {
+            None
+        } else {
+            Some(std::mem::take(&mut *pending))
+        }
+    }
+
+    /// Drain the whole buffer regardless of size - used for the
+    /// `batch_timeout_hours` fallback (submit whatever's waiting rather
+    /// than let it sit indefinitely if traffic is too slow to ever fill a
+    /// batch).
+    pub fn drain_all(&self) -> Vec<PendingPage> {
+        std::mem::take(&mut *self.pending.lock().unwrap())
+    }
+
+    pub fn record_in_flight(&self, batch: InFlightBatch) {
+        self.in_flight.lock().unwrap().push(batch);
+    }
+
+    /// Remove and return every in-flight batch `predicate` matches,
+    /// leaving the rest untouched - used to pull out batches that just
+    /// completed, or that have timed out.
+    pub fn take_matching<F: Fn(&InFlightBatch) -> bool>(&self, predicate: F) -> Vec<InFlightBatch> {
+        let mut in_flight = self.in_flight.lock().unwrap();
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        for batch in in_flight.drain(..) {
+            if predicate(&batch) {
+                taken.push(batch);
+            } else {
+                kept.push(batch);
+            }
+        }
+        *in_flight = kept;
+        taken
+    }
+
+    pub fn in_flight_batch_ids(&self) -> Vec<String> {
+        self.in_flight
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| b.batch_id.clone())
+            .collect()
+    }
+}
+
+impl Default for BatchQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(url: &str) -> PendingPage {
+        PendingPage {
+            url: url.to_string(),
+            canonical_url: url.to_string(),
+            internal_links: vec![],
+            external_links: vec![],
+            word_count: 100,
+            from_priority: false,
+            prompt: "prompt".to_string(),
+            queued_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn drain_if_full_returns_none_below_the_threshold() {
+        let queue = BatchQueue::new();
+        queue.push(page("https://a.com"));
+        assert!(queue.drain_if_full(2).is_none());
+        assert_eq!(queue.pending_len(), 1);
+    }
+
+    #[test]
+    fn drain_if_full_drains_once_the_threshold_is_met() {
+        let queue = BatchQueue::new();
+        queue.push(page("https://a.com"));
+        queue.push(page("https://b.com"));
+        let drained = queue.drain_if_full(2).expect("should be full");
+        assert_eq!(drained.len(), 2);
+        assert_eq!(queue.pending_len(), 0);
+    }
+
+    #[test]
+    fn drain_if_full_with_zero_size_never_drains() {
+        let queue = BatchQueue::new();
+        queue.push(page("https://a.com"));
+        assert!(queue.drain_if_full(0).is_none());
+    }
+
+    #[test]
+    fn take_matching_removes_only_matching_batches() {
+        let queue = BatchQueue::new();
+        queue.record_in_flight(InFlightBatch {
+            batch_id: "keep".to_string(),
+            pages: vec![],
+            submitted_at: Utc::now(),
+        });
+        queue.record_in_flight(InFlightBatch {
+            batch_id: "take".to_string(),
+            pages: vec![],
+            submitted_at: Utc::now(),
+        });
+        let taken = queue.take_matching(|b| b.batch_id == "take");
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].batch_id, "take");
+        assert_eq!(queue.in_flight_batch_ids(), vec!["keep".to_string()]);
+    }
+
+    #[test]
+    fn oldest_pending_age_is_none_when_empty() {
+        let queue = BatchQueue::new();
+        assert!(queue.oldest_pending_age().is_none());
+    }
+}
