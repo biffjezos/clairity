@@ -212,7 +212,7 @@ pub async fn ui_handler(
             match crate::pipeline::hybrid_search(
                 db,
                 state.semantic.as_ref(),
-                &settings.search_mode,
+                &settings,
                 &trimmed,
                 MAX_DISPLAYED_RESULTS,
             )

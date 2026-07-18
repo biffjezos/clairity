@@ -192,6 +192,17 @@
               search isn't configured, so this can't silently return zero results.
             </label>
           </div>
+          <div class="form-check mb-3">
+            <input type="checkbox" class="form-check-input" id="quality-ranking-enabled"
+                   name="quality_ranking_enabled" value="true"
+                   {{#if quality_ranking_enabled}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="quality-ranking-enabled">
+              Apply LLM-judged quality as a ranking boost (default on) - lets a well-evidenced result
+              outrank an equally relevant but weak one (up to 50% higher score), but never demotes a
+              result below its raw relevance or lets quality alone beat a more relevant result. Off ranks
+              purely by relevance (keyword/semantic), ignoring quality entirely.
+            </label>
+          </div>
 
           <hr class="my-3">
 

@@ -513,6 +513,7 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
         "search_mode_is_hybrid": settings.search_mode != "keyword_only" && settings.search_mode != "semantic_only",
         "search_mode_is_keyword_only": settings.search_mode == "keyword_only",
         "search_mode_is_semantic_only": settings.search_mode == "semantic_only",
+        "quality_ranking_enabled": settings.quality_ranking_enabled,
         "priority_seed_mode_is_off": settings.priority_seed_mode == "off",
         "priority_seed_mode_is_seed_only": settings.priority_seed_mode == "seed_only",
         "priority_seed_mode_is_seed_and_internal": settings.priority_seed_mode == "seed_and_internal",
@@ -568,6 +569,8 @@ pub struct SettingsForm {
     #[serde(default)]
     pub search_mode: String,
     #[serde(default)]
+    pub quality_ranking_enabled: bool,
+    #[serde(default)]
     pub priority_seed_mode: String,
 }
 
@@ -617,6 +620,7 @@ pub async fn update_settings_handler(
             max_content_words: form.max_content_words,
             oversized_document_action,
             search_mode,
+            quality_ranking_enabled: form.quality_ranking_enabled,
             crawler_paused,
             priority_seed_mode,
         };
@@ -627,7 +631,7 @@ pub async fn update_settings_handler(
                 "(admin)",
                 "settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, search_mode={}, priority_seed_mode={}",
+                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, search_mode={}, quality_ranking_enabled={}, priority_seed_mode={}",
                     settings.max_concurrent_domains,
                     settings.random_order,
                     settings.require_title,
@@ -637,6 +641,7 @@ pub async fn update_settings_handler(
                     settings.max_content_words,
                     settings.oversized_document_action,
                     settings.search_mode,
+                    settings.quality_ranking_enabled,
                     settings.priority_seed_mode,
                 )),
             );

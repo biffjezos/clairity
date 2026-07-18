@@ -203,6 +203,15 @@ pub struct Settings {
     /// keyword-only if semantic search isn't actually configured, so this
     /// setting can never silently produce zero results.
     pub search_mode: String,
+    /// Whether `pipeline::hybrid_search` applies the LLM-judged quality
+    /// multiplier on top of relevance (RRF). `true` (the default): quality
+    /// can boost a result's score by up to 50% (`final = rrf_score * (1.0
+    /// + 0.5 * quality_norm)`), but can never demote a result below its raw
+    /// relevance ranking, and can never let an irrelevant-but-excellent
+    /// page beat a clearly relevant one - it only ever scales, never
+    /// inverts, relevance order. `false`: rank purely by relevance,
+    /// ignoring `Quality::total()` entirely.
+    pub quality_ranking_enabled: bool,
     /// Whether the crawler bot's *regular* queue is paused. Mirrors
     /// `CrawlQueue::is_paused`, which is otherwise in-memory only and would
     /// silently reset to "running" on every restart/redeploy regardless of
@@ -256,6 +265,7 @@ impl Default for Settings {
             max_content_words: 8000,
             oversized_document_action: "skip".to_string(),
             search_mode: "hybrid".to_string(),
+            quality_ranking_enabled: true,
             crawler_paused: false,
             priority_seed_mode: "off".to_string(),
         }
@@ -376,6 +386,9 @@ impl Store {
                 .get_str("search_mode")
                 .map(|s| s.to_string())
                 .unwrap_or(defaults.search_mode),
+            quality_ranking_enabled: doc
+                .get_bool("quality_ranking_enabled")
+                .unwrap_or(defaults.quality_ranking_enabled),
             crawler_paused: doc.get_bool("crawler_paused").unwrap_or(defaults.crawler_paused),
             priority_seed_mode: doc
                 .get_str("priority_seed_mode")
@@ -399,6 +412,7 @@ impl Store {
                     "max_content_words": settings.max_content_words as i64,
                     "oversized_document_action": &settings.oversized_document_action,
                     "search_mode": &settings.search_mode,
+                    "quality_ranking_enabled": settings.quality_ranking_enabled,
                     "crawler_paused": settings.crawler_paused,
                     "priority_seed_mode": &settings.priority_seed_mode,
                 } },
