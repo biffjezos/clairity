@@ -10,12 +10,22 @@
 <body class="d-flex flex-column min-vh-100">
 
   <header>
-    <nav class="navbar navbar-expand">
+    <nav class="navbar navbar-expand-md">
       <div class="container">
         <a class="navbar-brand" href="/">CLAIRITY</a>
-        <a href="/admin/settings" class="navbar-text hero-tagline d-none d-md-inline">settings</a>
-        <a href="/admin/corpus" class="navbar-text hero-tagline d-none d-md-inline ms-3">corpus</a>
-        <a href="/admin/logout" class="navbar-text hero-tagline d-none d-md-inline ms-auto">log out</a>
+        <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#adminNav"
+                aria-controls="adminNav" aria-expanded="false" aria-label="Toggle navigation">
+          <span class="navbar-toggler-icon"></span>
+        </button>
+        <div class="collapse navbar-collapse" id="adminNav">
+          <ul class="navbar-nav ms-md-auto">
+            <li class="nav-item"><a href="/admin" class="nav-link hero-tagline">overview</a></li>
+            <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawler</a></li>
+            <li class="nav-item"><a href="/admin/search" class="nav-link hero-tagline">search</a></li>
+            <li class="nav-item"><a href="/admin/corpus" class="nav-link hero-tagline">corpus</a></li>
+            <li class="nav-item"><a href="/admin/logout" class="nav-link hero-tagline">log out</a></li>
+          </ul>
+        </div>
       </div>
     </nav>
   </header>
@@ -54,6 +64,36 @@
             <div class="stat-value">{{stats.search_requests}}</div>
           </div>
         </div>
+      </div>
+    </div>
+
+    <div class="row g-3 mb-4">
+      <div class="col-4">
+        <a href="/admin/crawler" class="text-decoration-none">
+          <div class="card h-100">
+            <div class="card-body text-center py-3">
+              <h6 class="card-subtitle mb-0">Crawler →</h6>
+            </div>
+          </div>
+        </a>
+      </div>
+      <div class="col-4">
+        <a href="/admin/search" class="text-decoration-none">
+          <div class="card h-100">
+            <div class="card-body text-center py-3">
+              <h6 class="card-subtitle mb-0">Search →</h6>
+            </div>
+          </div>
+        </a>
+      </div>
+      <div class="col-4">
+        <a href="/admin/corpus" class="text-decoration-none">
+          <div class="card h-100">
+            <div class="card-body text-center py-3">
+              <h6 class="card-subtitle mb-0">Corpus →</h6>
+            </div>
+          </div>
+        </a>
       </div>
     </div>
 
