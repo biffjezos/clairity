@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clairity — Admin Corpus</title>
+  <link href="/static/bootstrap.min.css?v={{git_commit}}" rel="stylesheet">
+  <link href="/static/style.css?v={{git_commit}}" rel="stylesheet">
+</head>
+<body class="d-flex flex-column min-vh-100">
+
+  <header>
+    <nav class="navbar navbar-expand">
+      <div class="container">
+        <a class="navbar-brand" href="/">CLAIRITY</a>
+        <a href="/admin" class="navbar-text hero-tagline d-none d-md-inline">← back to admin</a>
+        <a href="/admin/settings" class="navbar-text hero-tagline d-none d-md-inline ms-3">settings</a>
+        <a href="/admin/logout" class="navbar-text hero-tagline d-none d-md-inline ms-auto">log out</a>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container py-4 flex-grow-1">
+
+    <h5 class="mb-4">Corpus</h5>
+
+    {{#unless db_configured}}
+      <div class="card"><div class="card-body">
+        <p class="hero-tagline mb-0">Database not configured.</p>
+      </div></div>
+    {{else}}
+
+      <div class="row g-3 mb-4">
+        <div class="col-6 col-md-3">
+          <div class="card stat-card">
+            <div class="card-body">
+              <div class="stat-label">Total pages</div>
+              <div class="stat-value">{{total}}</div>
+            </div>
+          </div>
+        </div>
+        <div class="col-6 col-md-3">
+          <div class="card stat-card">
+            <div class="card-body">
+              <div class="stat-label">Indexed (searchable)</div>
+              <div class="stat-value">{{indexed}}</div>
+            </div>
+          </div>
+        </div>
+        <div class="col-6 col-md-3">
+          <div class="card stat-card">
+            <div class="card-body">
+              <div class="stat-label">Link-only</div>
+              <div class="stat-value">{{link_only}}</div>
+            </div>
+          </div>
+        </div>
+        <div class="col-6 col-md-3">
+          <div class="card stat-card">
+            <div class="card-body">
+              <div class="stat-label">Stale (&gt;{{stale_days}}d)</div>
+              <div class="stat-value">{{stale_count}}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="row g-3 mb-4">
+        <div class="col-md-6">
+          <div class="card h-100">
+            <div class="card-body">
+              <h6 class="card-subtitle mb-3">Quality distribution (indexed pages)</h6>
+              {{#if quality_buckets}}
+                <ul class="list-unstyled admin-kv">
+                  {{#each quality_buckets}}
+                    <li><span>{{this.range}}</span><span>{{this.count}}</span></li>
+                  {{/each}}
+                </ul>
+              {{else}}
+                <p class="hero-tagline small mb-0">No indexed pages yet.</p>
+              {{/if}}
+              <p class="hero-tagline small mb-0 mt-2">
+                Buckets over <code>Quality::total()</code>'s -2..3 range. Use this alongside the
+                "delete low-quality pages" action below to gauge where a threshold would land.
+              </p>
+            </div>
+          </div>
+        </div>
+        <div class="col-md-6">
+          <div class="card h-100">
+            <div class="card-body">
+              <h6 class="card-subtitle mb-3">Languages</h6>
+              {{#if by_language}}
+                <ul class="list-unstyled admin-kv">
+                  {{#each by_language}}
+                    <li><span>{{this.language}}</span><span>{{this.count}}</span></li>
+                  {{/each}}
+                </ul>
+              {{else}}
+                <p class="hero-tagline small mb-0">No language data yet.</p>
+              {{/if}}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h6 class="card-subtitle mb-3">Top domains</h6>
+          {{#if by_domain}}
+            <div class="table-responsive">
+              <table class="table table-sm table-borderless align-middle mb-0">
+                <thead>
+                  <tr class="hero-tagline small">
+                    <th>Domain</th>
+                    <th class="text-end">Indexed</th>
+                    <th class="text-end">Link-only</th>
+                    <th class="text-end">Total</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {{#each by_domain}}
+                    <tr>
+                      <td>{{this.domain}}</td>
+                      <td class="text-end">{{this.indexed}}</td>
+                      <td class="text-end">{{this.link_only}}</td>
+                      <td class="text-end">{{this.total}}</td>
+                      <td class="text-end">
+                        <form method="post" action="/api/admin/corpus/delete-domain"
+                              onsubmit="return confirm('Delete all {{this.total}} pages from {{this.domain}}? This cannot be undone.');">
+                          <input type="hidden" name="domain" value="{{this.domain}}">
+                          <button class="btn btn-outline-danger btn-sm" type="submit">Delete</button>
+                        </form>
+                      </td>
+                    </tr>
+                  {{/each}}
+                </tbody>
+              </table>
+            </div>
+          {{else}}
+            <p class="hero-tagline small mb-0">No pages yet.</p>
+          {{/if}}
+          <p class="hero-tagline small mb-0 mt-2">
+            "Link-only" pages were crawled only to follow their links, never shown as search
+            results. A domain that's mostly link-only stubs is a candidate for pruning below.
+          </p>
+        </div>
+      </div>
+
+      <div class="card mb-4 border-warning">
+        <div class="card-body">
+          <h6 class="card-subtitle mb-3">Bulk cleanup</h6>
+          <p class="hero-tagline small">
+            Each action deletes matching pages and scrubs them from other pages' link lists, so
+            they don't get rediscovered on the next crawl. There is no undo.
+          </p>
+          <div class="row g-3">
+            <div class="col-md-4">
+              <form method="post" action="/api/admin/corpus/delete-domain"
+                    onsubmit="return confirm('Delete every page from this domain? This cannot be undone.');">
+                <label for="cleanup-domain" class="form-label hero-tagline small mb-1">Delete by domain</label>
+                <input type="text" id="cleanup-domain" name="domain" class="form-control form-control-sm mb-2"
+                       placeholder="example.com">
+                <button class="btn btn-outline-danger btn-sm" type="submit">Delete domain</button>
+              </form>
+            </div>
+            <div class="col-md-4">
+              <form method="post" action="/api/admin/corpus/delete-low-quality"
+                    onsubmit="return confirm('Delete every indexed page below this quality score? This cannot be undone.');">
+                <label for="cleanup-threshold" class="form-label hero-tagline small mb-1">
+                  Delete indexed pages below quality
+                </label>
+                <input type="number" step="0.1" id="cleanup-threshold" name="threshold"
+                       class="form-control form-control-sm mb-2" placeholder="e.g. -1.0">
+                <button class="btn btn-outline-danger btn-sm" type="submit">Delete low-quality</button>
+              </form>
+            </div>
+            <div class="col-md-4">
+              <form method="post" action="/api/admin/corpus/delete-stale"
+                    onsubmit="return confirm('Delete every page not re-fetched within this many days? This cannot be undone.');">
+                <label for="cleanup-days" class="form-label hero-tagline small mb-1">
+                  Delete pages not fetched in N days
+                </label>
+                <input type="number" min="1" step="1" id="cleanup-days" name="days"
+                       class="form-control form-control-sm mb-2" placeholder="e.g. 90">
+                <button class="btn btn-outline-danger btn-sm" type="submit">Delete stale</button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    {{/unless}}
+
+  </main>
+
+  <footer class="container py-4 text-center small">
+    <p class="mb-0">Clairity — admin <span class="text-muted">· {{git_commit}}</span></p>
+  </footer>
+
+  <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
+</body>
+</html>

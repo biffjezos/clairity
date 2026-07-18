@@ -61,6 +61,31 @@ pub const STATUS_INDEXED: &str = "indexed";
 /// its links feeding the crawl queue - never shown as a search result.
 pub const STATUS_LINK_ONLY: &str = "link_only";
 
+/// Page counts for a single URL host, as reported by `Store::corpus_stats`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DomainStat {
+    pub domain: String,
+    pub total: u64,
+    pub indexed: u64,
+    pub link_only: u64,
+}
+
+/// Corpus-wide composition snapshot, for the `/admin/corpus` insight page.
+/// See `Store::corpus_stats` for how each field is computed.
+#[derive(Debug, Clone, Serialize)]
+pub struct CorpusStats {
+    pub total: u64,
+    pub indexed: u64,
+    pub link_only: u64,
+    pub by_domain: Vec<DomainStat>,
+    pub by_language: Vec<(String, u64)>,
+    /// `(range label, count)` pairs across the five buckets `Store::corpus_stats`
+    /// splits `Quality::total`'s documented `-2.0..3.0` range into.
+    pub quality_buckets: Vec<(String, u64)>,
+    /// Indexed pages not re-fetched in over the requested staleness window.
+    pub stale_count: u64,
+}
+
 impl StoredPage {
     /// Build a stored page from a URL, its analysis result, and the links
     /// discovered on the page. Stored as `link_only` - cached, and still
@@ -251,6 +276,18 @@ pub struct Settings {
     /// stops the regular queue picking back up once the priority queue
     /// empties.
     pub priority_seed_mode: String,
+    /// If non-empty, `pipeline::hybrid_search` only returns pages whose
+    /// `type` is in this list (compared case-insensitively) - e.g. narrow
+    /// search results to just `"blog"` while the corpus keeps everything
+    /// else too. Empty (the default) means no filtering. Unlike
+    /// `allowed_languages`, this never affects what gets crawled/indexed -
+    /// it only narrows what a search query can surface, so it's meant to be
+    /// switched freely without losing anything from the corpus.
+    pub search_focus_types: Vec<String>,
+    /// Same idea as `search_focus_types`, but matched against `topic`.
+    /// `topic` is often a comma-separated list (e.g. "economics,
+    /// capitalism") - a page matches if any of its topics is in this list.
+    pub search_focus_topics: Vec<String>,
 }
 
 impl Default for Settings {
@@ -268,6 +305,8 @@ impl Default for Settings {
             quality_ranking_enabled: true,
             crawler_paused: false,
             priority_seed_mode: "off".to_string(),
+            search_focus_types: Vec::new(),
+            search_focus_topics: Vec::new(),
         }
     }
 }
@@ -360,6 +399,20 @@ impl Store {
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
+        let search_focus_types = doc
+            .get_str("search_focus_types")
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let search_focus_topics = doc
+            .get_str("search_focus_topics")
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
         Ok(Settings {
             max_concurrent_domains: doc
                 .get_i64("max_concurrent_domains")
@@ -394,6 +447,8 @@ impl Store {
                 .get_str("priority_seed_mode")
                 .map(|s| s.to_string())
                 .unwrap_or(defaults.priority_seed_mode),
+            search_focus_types,
+            search_focus_topics,
         })
     }
 
@@ -415,6 +470,8 @@ impl Store {
                     "quality_ranking_enabled": settings.quality_ranking_enabled,
                     "crawler_paused": settings.crawler_paused,
                     "priority_seed_mode": &settings.priority_seed_mode,
+                    "search_focus_types": settings.search_focus_types.join(", "),
+                    "search_focus_topics": settings.search_focus_topics.join(", "),
                 } },
             )
             .upsert(true)
@@ -898,6 +955,237 @@ impl Store {
             return Ok(results);
         }
         self.substring_search(query, limit).await
+    }
+
+    /// Corpus composition and health, for the `/admin/corpus` insight page:
+    /// domain distribution, language distribution, quality-score
+    /// distribution (indexed pages only - `link_only` pages are excluded
+    /// from search either way, so their quality isn't actionable), and how
+    /// many indexed pages haven't been re-fetched in `stale_days`. Computed
+    /// in a single pass over a narrow projection rather than one query per
+    /// stat, since Mongo has no field to group on directly for
+    /// domain/quality-bucket (both are derived client-side).
+    pub async fn corpus_stats(
+        &self,
+        top_domains: usize,
+        top_languages: usize,
+        stale_days: i64,
+    ) -> Result<CorpusStats, String> {
+        #[derive(Deserialize)]
+        struct Row {
+            url: String,
+            status: String,
+            fetched_at: DateTime<Utc>,
+            #[serde(default)]
+            analysis: Option<AnalysisFields>,
+        }
+        #[derive(Deserialize, Default)]
+        struct AnalysisFields {
+            #[serde(default)]
+            language: Option<String>,
+            #[serde(default)]
+            quality: crate::models::analysis::Quality,
+        }
+
+        let raw: Collection<mongodb::bson::Document> = self.pages.clone_with_type();
+        let mut cursor = raw
+            .find(doc! {})
+            .projection(doc! {
+                "url": 1,
+                "status": 1,
+                "fetched_at": 1,
+                "analysis.language": 1,
+                "analysis.quality": 1,
+                "_id": 0,
+            })
+            .await
+            .map_err(|e| format!("Failed to scan pages for corpus stats: {}", e))?;
+
+        let mut total = 0u64;
+        let mut indexed = 0u64;
+        let mut link_only = 0u64;
+        let mut stale_count = 0u64;
+        let mut domain_counts: std::collections::HashMap<String, (u64, u64, u64)> =
+            std::collections::HashMap::new();
+        let mut language_counts: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
+        let mut quality_buckets = [0u64; 5];
+        let stale_cutoff = Utc::now() - chrono::Duration::days(stale_days);
+
+        while let Some(doc) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read corpus stats: {}", e))?
+        {
+            let row: Row = match mongodb::bson::from_document(doc) {
+                Ok(row) => row,
+                Err(_) => continue,
+            };
+
+            total += 1;
+            let is_indexed = row.status == STATUS_INDEXED;
+            if is_indexed {
+                indexed += 1;
+            } else {
+                link_only += 1;
+            }
+
+            if let Some(host) = url::Url::parse(&row.url)
+                .ok()
+                .and_then(|u| u.host_str().map(|s| s.to_string()))
+            {
+                let entry = domain_counts.entry(host).or_insert((0, 0, 0));
+                entry.0 += 1;
+                if is_indexed {
+                    entry.1 += 1;
+                } else {
+                    entry.2 += 1;
+                }
+            }
+
+            if let Some(analysis) = &row.analysis {
+                if let Some(lang) = &analysis.language {
+                    *language_counts.entry(lang.to_lowercase()).or_insert(0) += 1;
+                }
+                if is_indexed {
+                    let bucket = match analysis.quality.total() {
+                        t if t < -1.0 => 0,
+                        t if t < 0.0 => 1,
+                        t if t < 1.0 => 2,
+                        t if t < 2.0 => 3,
+                        _ => 4,
+                    };
+                    quality_buckets[bucket] += 1;
+
+                    if row.fetched_at < stale_cutoff {
+                        stale_count += 1;
+                    }
+                }
+            }
+        }
+
+        let mut by_domain: Vec<DomainStat> = domain_counts
+            .into_iter()
+            .map(|(domain, (total, indexed, link_only))| DomainStat {
+                domain,
+                total,
+                indexed,
+                link_only,
+            })
+            .collect();
+        by_domain.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.domain.cmp(&b.domain)));
+        by_domain.truncate(top_domains);
+
+        let mut by_language: Vec<(String, u64)> = language_counts.into_iter().collect();
+        by_language.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        by_language.truncate(top_languages);
+
+        Ok(CorpusStats {
+            total,
+            indexed,
+            link_only,
+            by_domain,
+            by_language,
+            quality_buckets: vec![
+                ("below -1".to_string(), quality_buckets[0]),
+                ("-1 to 0".to_string(), quality_buckets[1]),
+                ("0 to 1".to_string(), quality_buckets[2]),
+                ("1 to 2".to_string(), quality_buckets[3]),
+                ("2 and above".to_string(), quality_buckets[4]),
+            ],
+            stale_count,
+        })
+    }
+
+    /// Delete every page whose URL host matches `domain` (case-insensitive,
+    /// with or without a `www.` prefix), scrubbing them from other pages'
+    /// link lists too so they don't get rediscovered. Returns how many were
+    /// removed. Used by the corpus-sanitize admin action to prune a domain
+    /// that turned out to be low-value (e.g. mostly link-only stub pages).
+    pub async fn delete_by_domain(&self, domain: &str) -> Result<u64, String> {
+        let pattern = format!(r"^https?://(www\.)?{}([/:]|$)", regex::escape(domain));
+        self.delete_matching(doc! { "url": { "$regex": &pattern, "$options": "i" } })
+            .await
+    }
+
+    /// Delete every indexed page whose quality score (see `Quality::total`)
+    /// is below `threshold`. Mirrors `Quality::total`'s formula server-side
+    /// (sum of the five dimensions, absent treated as 0.0) so the deletion
+    /// matches what the admin sees on the corpus quality histogram.
+    pub async fn delete_below_quality(&self, threshold: f64) -> Result<u64, String> {
+        let quality_sum = doc! {
+            "$add": [
+                { "$ifNull": ["$analysis.quality.answer_quality", 0.0] },
+                { "$ifNull": ["$analysis.quality.evidence_quality", 0.0] },
+                { "$ifNull": ["$analysis.quality.solving_quality", 0.0] },
+                { "$ifNull": ["$analysis.quality.unanswered_penalty", 0.0] },
+                { "$ifNull": ["$analysis.quality.unsupported_claims_penalty", 0.0] },
+            ],
+        };
+        self.delete_matching(doc! {
+            "status": STATUS_INDEXED,
+            "$expr": { "$lt": [quality_sum, threshold] },
+        })
+        .await
+    }
+
+    /// Delete every page not fetched in over `older_than_days` days.
+    pub async fn delete_stale(&self, older_than_days: i64) -> Result<u64, String> {
+        let cutoff = Utc::now() - chrono::Duration::days(older_than_days);
+        let cutoff = mongodb::bson::DateTime::from_system_time(cutoff.into());
+        self.delete_matching(doc! { "fetched_at": { "$lt": cutoff } })
+            .await
+    }
+
+    /// Find every URL matching `filter`, delete those documents, and scrub
+    /// them from other pages' link lists. Shared by the corpus-sanitize
+    /// bulk-delete actions above.
+    async fn delete_matching(&self, filter: mongodb::bson::Document) -> Result<u64, String> {
+        let raw: Collection<mongodb::bson::Document> = self.pages.clone_with_type();
+        let mut cursor = raw
+            .find(filter)
+            .projection(doc! { "url": 1, "_id": 0 })
+            .await
+            .map_err(|e| format!("Failed to find matching pages: {}", e))?;
+
+        let mut urls = Vec::new();
+        while let Some(doc) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read matching pages: {}", e))?
+        {
+            if let Ok(url) = doc.get_str("url") {
+                urls.push(url.to_string());
+            }
+        }
+        if urls.is_empty() {
+            return Ok(0);
+        }
+
+        let result = self
+            .pages
+            .delete_many(doc! { "url": { "$in": urls.clone() } })
+            .await
+            .map_err(|e| format!("Failed to delete matching pages: {}", e))?;
+        self.scrub_links_to_many(&urls).await?;
+        Ok(result.deleted_count)
+    }
+
+    /// Bulk version of `scrub_links_to`: removes every URL in `urls` from
+    /// other pages' `internal_links`/`external_links` arrays in one query.
+    pub async fn scrub_links_to_many(&self, urls: &[String]) -> Result<u64, String> {
+        if urls.is_empty() {
+            return Ok(0);
+        }
+        let result = self
+            .pages
+            .update_many(
+                doc! {},
+                doc! { "$pull": { "internal_links": { "$in": urls }, "external_links": { "$in": urls } } },
+            )
+            .await
+            .map_err(|e| format!("Failed to scrub links: {}", e))?;
+        Ok(result.modified_count)
     }
 
     async fn text_search(&self, query: &str, limit: i64) -> Result<Vec<StoredPage>, String> {

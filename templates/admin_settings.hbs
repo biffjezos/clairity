@@ -14,6 +14,7 @@
       <div class="container">
         <a class="navbar-brand" href="/">CLAIRITY</a>
         <a href="/admin" class="navbar-text hero-tagline d-none d-md-inline">← back to admin</a>
+        <a href="/admin/corpus" class="navbar-text hero-tagline d-none d-md-inline ms-3">corpus</a>
         <a href="/admin/logout" class="navbar-text hero-tagline d-none d-md-inline ms-auto">log out</a>
       </div>
     </nav>
@@ -203,6 +204,33 @@
               purely by relevance (keyword/semantic), ignoring quality entirely.
             </label>
           </div>
+
+          <div class="row g-3">
+            <div class="col-md-6">
+              <label for="search-focus-types" class="form-label hero-tagline small mb-1">
+                Focus search on types (comma-separated)
+              </label>
+              <input type="text" id="search-focus-types" name="search_focus_types"
+                     class="form-control form-control-sm" placeholder="e.g. blog, tutorial"
+                     value="{{search_focus_types}}">
+            </div>
+            <div class="col-md-6">
+              <label for="search-focus-topics" class="form-label hero-tagline small mb-1">
+                Focus search on topics (comma-separated)
+              </label>
+              <input type="text" id="search-focus-topics" name="search_focus_topics"
+                     class="form-control form-control-sm" placeholder="e.g. psychology, sociology"
+                     value="{{search_focus_topics}}">
+            </div>
+          </div>
+          <p class="hero-tagline small mb-0 mt-1">
+            Empty (default) = no filtering, search draws from the whole corpus. Otherwise, a page must
+            match at least one listed type (if any given) <em>and</em> at least one listed topic (if any
+            given) to appear in search results. Unlike the settings above, this never affects what gets
+            crawled or indexed - the rest of the corpus stays intact, so you can switch or clear this
+            freely to widen focus again later. Doesn't apply to topic/type browsing (those are already an
+            explicit filter by definition).
+          </p>
 
           <hr class="my-3">
 

@@ -478,20 +478,51 @@ pub async fn hybrid_search(
     let mut ranked: Vec<(f64, StoredPage)> = rrf_scores
         .into_iter()
         .filter_map(|(url, rrf_score)| {
-            pages_by_url.remove(&url).map(|page| {
-                let final_score = if settings.quality_ranking_enabled {
-                    let quality = quality_norm(page.analysis.quality.total());
-                    rrf_score * (1.0 + QUALITY_WEIGHT * quality)
-                } else {
-                    rrf_score
-                };
-                (final_score, page)
-            })
+            let page = pages_by_url.remove(&url)?;
+            if !matches_search_focus(&page, settings) {
+                return None;
+            }
+            let final_score = if settings.quality_ranking_enabled {
+                let quality = quality_norm(page.analysis.quality.total());
+                rrf_score * (1.0 + QUALITY_WEIGHT * quality)
+            } else {
+                rrf_score
+            };
+            Some((final_score, page))
         })
         .collect();
 
     ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     Ok(ranked.into_iter().take(limit).map(|(_, page)| page).collect())
+}
+
+/// Whether `page` passes `settings.search_focus_types`/`search_focus_topics`
+/// (see their doc comments on `Settings`). Empty lists mean "no filtering" -
+/// this is opt-in narrowing of search results, never a crawl/index-time
+/// exclusion. A page missing `type`/`topic` entirely fails a non-empty
+/// filter on that dimension, same as a confidently-known mismatch.
+fn matches_search_focus(page: &StoredPage, settings: &crate::db::Settings) -> bool {
+    if !settings.search_focus_types.is_empty() {
+        let matches = page
+            .r#type
+            .as_ref()
+            .is_some_and(|t| settings.search_focus_types.iter().any(|f| f.eq_ignore_ascii_case(t)));
+        if !matches {
+            return false;
+        }
+    }
+    if !settings.search_focus_topics.is_empty() {
+        let matches = page.topic.as_ref().is_some_and(|topic| {
+            topic
+                .split(',')
+                .map(|part| part.trim())
+                .any(|part| settings.search_focus_topics.iter().any(|f| f.eq_ignore_ascii_case(part)))
+        });
+        if !matches {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -535,6 +566,56 @@ mod hybrid_search_tests {
     fn quality_norm_clamps_outside_the_documented_range() {
         assert_eq!(quality_norm(-10.0), 0.0);
         assert_eq!(quality_norm(10.0), 1.0);
+    }
+
+    #[test]
+    fn matches_search_focus_passes_everything_when_both_filters_are_empty() {
+        let settings = crate::db::Settings::default();
+        assert!(matches_search_focus(&page("u", 0.0), &settings));
+    }
+
+    #[test]
+    fn matches_search_focus_rejects_a_type_not_in_the_focus_list() {
+        let settings = crate::db::Settings {
+            search_focus_types: vec!["blog".to_string()],
+            ..Default::default()
+        };
+        let mut p = page("u", 0.0);
+        p.r#type = Some("news".to_string());
+        assert!(!matches_search_focus(&p, &settings));
+    }
+
+    #[test]
+    fn matches_search_focus_rejects_a_page_with_no_type_when_type_focus_is_set() {
+        let settings = crate::db::Settings {
+            search_focus_types: vec!["blog".to_string()],
+            ..Default::default()
+        };
+        assert!(!matches_search_focus(&page("u", 0.0), &settings));
+    }
+
+    #[test]
+    fn matches_search_focus_matches_one_topic_in_a_comma_separated_list() {
+        let settings = crate::db::Settings {
+            search_focus_topics: vec!["psychology".to_string()],
+            ..Default::default()
+        };
+        let mut p = page("u", 0.0);
+        p.topic = Some("sociology, psychology".to_string());
+        assert!(matches_search_focus(&p, &settings));
+    }
+
+    #[test]
+    fn matches_search_focus_requires_both_type_and_topic_when_both_are_set() {
+        let settings = crate::db::Settings {
+            search_focus_types: vec!["blog".to_string()],
+            search_focus_topics: vec!["psychology".to_string()],
+            ..Default::default()
+        };
+        let mut p = page("u", 0.0);
+        p.r#type = Some("blog".to_string());
+        p.topic = Some("economics".to_string());
+        assert!(!matches_search_focus(&p, &settings));
     }
 
     #[test]
