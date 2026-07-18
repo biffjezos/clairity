@@ -20,7 +20,7 @@
         <div class="collapse navbar-collapse" id="adminNav">
           <ul class="navbar-nav ms-md-auto">
             <li class="nav-item"><a href="/admin" class="nav-link hero-tagline">overview</a></li>
-            <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawler</a></li>
+            <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawl + index</a></li>
             <li class="nav-item"><a href="/admin/search" class="nav-link hero-tagline">search</a></li>
             <li class="nav-item"><a href="/admin/corpus" class="nav-link hero-tagline">corpus</a></li>
             <li class="nav-item"><a href="/admin/settings/ui" class="nav-link hero-tagline">ui</a></li>
@@ -36,7 +36,7 @@
 
     <h5 class="mb-1">Handbook</h5>
     <p class="hero-tagline small mb-4">
-      Full explanations for every setting on <a href="/admin/crawler">Crawler</a> and
+      Full explanations for every setting on <a href="/admin/crawler">Crawl + Index</a> and
       <a href="/admin/search">Search</a> - those pages keep just labels and inputs; the reasoning lives
       here so they stay usable at a glance.
     </p>
@@ -71,7 +71,37 @@
         <p class="hero-tagline small">
           0 = unlimited. Otherwise, a document whose cleaned text exceeds this many words is either
           skipped (recommended - stored as <code>link_only</code>, keeps its links, spends no LLM call
-          on a document too big to judge reliably) or truncated to the limit and analyzed anyway.
+          on a document too big to judge reliably) or truncated to the limit and analyzed anyway. Only
+          the "over-limit action" applies in "Fixed" word cap mode below - "Adaptive" always defers
+          instead (see below), and "Off" never triggers this at all.
+        </p>
+
+        <h6 id="fetching-word-cap-mode" class="mt-3">Word cap mode</h6>
+        <ul class="hero-tagline small">
+          <li><strong>Fixed</strong> (default) - the max-words setting above is a hard per-page cap,
+            governed by the over-limit action.</li>
+          <li><strong>Off</strong> - no cap at all, the max-words value is ignored.</li>
+          <li><strong>Adaptive</strong> - a pooled budget: a shorter-than-average page's unused
+            allowance carries over to a later, longer one, so the corpus's long-run average per page
+            stays near the max-words target without rejecting every individually-long article outright.
+            Only takes effect once at least 100 pages are already indexed - before that it behaves
+            exactly like "Fixed", since there's too little data yet to safely hand out a bonus. A page
+            that doesn't fit even the pooled allowance is deferred (requeued so a future crawl tick can
+            retry it once the pool has recovered) rather than skipped or truncated. The current pool
+            size is shown next to the radio buttons whenever this mode is active.</li>
+        </ul>
+
+        <h6 id="crawler-batch-processing" class="mt-3">Batch processing</h6>
+        <p class="hero-tagline small">
+          When enabled, pages are buffered instead of analyzed one at a time, then submitted together
+          to the active LLM backend's async batch API (supported by Anthropic, OpenAI, and Mistral) once
+          the buffer reaches "batch size" pages - or, if it's been waiting longer than "timeout" without
+          filling up, submitted anyway at whatever size it's at. A batch job that fails, times out, or is
+          missing a page from its results has that page requeued for a normal crawl retry rather than
+          losing it. Off (default) analyzes each page synchronously as it's crawled, exactly like before
+          this setting existed. The cost estimate uses the max-words setting above as a per-page input
+          size assumption and a fixed 500-token assumption for the output, so it's only shown once both
+          a max-words cap and a price are set.
         </p>
 
         <h6 id="crawler-toggles" class="mt-3">Random order / require title / count usable only / robots.txt</h6>
