@@ -90,7 +90,12 @@
                     <div class="mb-2">
                       {{#if this.type}}<span class="badge badge-type me-1">{{this.type}}</span>{{/if}}
                       {{#if this.topic}}<span class="badge badge-topic me-1">{{this.topic}}</span>{{/if}}
-                      {{#if this.confidence_pct}}<span class="badge badge-confidence">{{this.confidence_pct}}% confidence</span>{{/if}}
+                      {{#if this.confidence_pct}}
+                        <span class="badge badge-confidence"
+                              title="The LLM's confidence in its own reading of this document - not a measure of how well it matches your search.">
+                          {{this.confidence_pct}}% analysis confidence
+                        </span>
+                      {{/if}}
                     </div>
                     {{#if this.admin_score}}
                       <div class="mb-2">
