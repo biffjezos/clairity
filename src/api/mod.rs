@@ -23,9 +23,10 @@ use admin::{
     admin_login_page_handler, admin_logout_handler, admin_overview_handler,
     admin_search_handler, admin_settings_handler, admin_settings_ui_handler,
     backfill_embeddings_handler, delete_all_pages_handler, delete_domain_handler,
-    delete_low_quality_handler, delete_stale_handler, pause_crawler_handler,
-    rebuild_queue_handler, remove_exclusion_handler, resume_crawler_handler, seed_handler,
-    update_crawler_settings_handler, update_search_settings_handler, update_ui_settings_handler,
+    delete_low_quality_handler, delete_stale_handler, delete_url_pattern_handler,
+    pause_crawler_handler, rebuild_queue_handler, remove_exclusion_handler,
+    resume_crawler_handler, seed_handler, update_crawler_settings_handler,
+    update_search_settings_handler, update_ui_settings_handler,
 };
 use handlers::{
     analyze_handler, crawler_status_handler, delete_page_handler, health_handler,
@@ -246,6 +247,10 @@ pub fn create_router(state: SharedState) -> Router {
         .route(
             "/api/admin/corpus/delete-domain",
             axum::routing::post(delete_domain_handler),
+        )
+        .route(
+            "/api/admin/corpus/delete-url-pattern",
+            axum::routing::post(delete_url_pattern_handler),
         )
         .route(
             "/api/admin/corpus/delete-low-quality",

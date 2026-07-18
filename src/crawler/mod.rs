@@ -313,6 +313,22 @@ impl CrawlQueue {
         before - todo.len()
     }
 
+    /// Remove any pending entries from the to-do queue whose URL contains
+    /// `pattern` as a case-insensitive substring - the same matching
+    /// `crawler::is_excluded` uses for crawl exclusions. Used by admin
+    /// bulk-delete-by-URL-pattern for the same reason as `remove_domain`:
+    /// a sibling not-yet-crawled URL matching the same pattern, still
+    /// sitting in the queue, shouldn't get crawled (and re-add matching
+    /// pages to the corpus) right after the delete. Returns how many were
+    /// removed.
+    pub fn remove_matching(&self, pattern: &str) -> usize {
+        let pattern_lower = pattern.to_lowercase();
+        let mut todo = self.todo.lock().unwrap();
+        let before = todo.len();
+        todo.retain(|url| !url.to_lowercase().contains(&pattern_lower));
+        before - todo.len()
+    }
+
     /// Remove specific pending URLs from the to-do queue. Used by admin
     /// bulk-delete (low-quality/stale) for the same reason as
     /// `remove_domain` - a just-deleted page's own URL might already be
@@ -849,6 +865,29 @@ mod tests {
 
         assert_eq!(queue.remove_domain("a.COM"), 1);
         assert_eq!(queue.remove_domain("c.com"), 0);
+    }
+
+    #[test]
+    fn remove_matching_purges_only_urls_containing_the_pattern() {
+        let queue = CrawlQueue::new();
+        queue.seed(&strings(&[
+            "https://shortform.com/best-books/genre/business",
+            "https://shortform.com/best-books/genre/career",
+            "https://shortform.com/blog/some-article",
+        ]));
+
+        assert_eq!(queue.remove_matching("best-books/genre"), 2);
+        assert_eq!(queue.queue_len(), 1);
+        assert_eq!(queue.dequeue().as_deref(), Some("https://shortform.com/blog/some-article"));
+    }
+
+    #[test]
+    fn remove_matching_is_case_insensitive_and_returns_zero_for_no_match() {
+        let queue = CrawlQueue::new();
+        queue.seed(&strings(&["https://example.com/Best-Books/Genre/x"]));
+
+        assert_eq!(queue.remove_matching("best-books/genre"), 1);
+        assert_eq!(queue.remove_matching("nope"), 0);
     }
 
     #[test]

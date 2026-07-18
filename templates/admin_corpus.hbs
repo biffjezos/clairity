@@ -217,6 +217,17 @@
               </form>
             </div>
             <div class="col-md-4">
+              <form method="post" action="/api/admin/corpus/delete-url-pattern"
+                    onsubmit="return confirm('Delete every page whose URL contains this text, and exclude it from future crawls? This cannot be undone.');">
+                <label for="cleanup-pattern" class="form-label hero-tagline small mb-1">
+                  Delete by URL pattern <span class="text-muted">(also excludes it going forward)</span>
+                </label>
+                <input type="text" id="cleanup-pattern" name="pattern" class="form-control form-control-sm mb-2"
+                       placeholder="example.com/some-listicle-path/">
+                <button class="btn btn-outline-danger btn-sm" type="submit">Delete pattern</button>
+              </form>
+            </div>
+            <div class="col-md-4">
               <form method="post" action="/api/admin/corpus/delete-low-quality"
                     onsubmit="return confirm('Delete every indexed page below this quality score? This cannot be undone.');">
                 <label for="cleanup-threshold" class="form-label hero-tagline small mb-1">

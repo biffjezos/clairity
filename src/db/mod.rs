@@ -1579,6 +1579,20 @@ impl Store {
             .await
     }
 
+    /// Delete every page whose URL contains `pattern` as a case-insensitive
+    /// substring - the same matching `crawler::is_excluded` uses for crawl
+    /// exclusions, so this deletes exactly what adding `pattern` as an
+    /// exclusion would have kept out in the first place. Narrower than
+    /// `delete_by_domain` - useful for pruning a specific path/section of a
+    /// domain (e.g. an aggregator/listicle path) without touching the rest
+    /// of that domain's otherwise-good pages. Returns the deleted URLs -
+    /// see `delete_by_domain` on why.
+    pub async fn delete_by_url_pattern(&self, pattern: &str) -> Result<Vec<String>, String> {
+        let escaped = regex::escape(pattern);
+        self.delete_matching(doc! { "url": { "$regex": &escaped, "$options": "i" } })
+            .await
+    }
+
     /// Delete every indexed page whose quality score (see `Quality::total`)
     /// is below `threshold`. Mirrors `Quality::total`'s formula server-side
     /// (sum of the five dimensions, absent treated as 0.0) so the deletion
