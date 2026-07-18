@@ -17,11 +17,12 @@ use crate::crawler::robots::RobotsCache;
 use crate::crawler::{CrawlQueue, PriorityQueue, VerifyQueue};
 use crate::db::Store;
 use admin::{
-    add_exclusion_handler, admin_events_stream_handler, admin_login_handler,
-    admin_login_page_handler, admin_logout_handler, admin_overview_handler,
-    admin_settings_handler, backfill_embeddings_handler, delete_all_pages_handler,
-    pause_crawler_handler, rebuild_queue_handler, remove_exclusion_handler,
-    resume_crawler_handler, seed_handler, update_settings_handler,
+    add_exclusion_handler, admin_corpus_handler, admin_events_stream_handler,
+    admin_login_handler, admin_login_page_handler, admin_logout_handler,
+    admin_overview_handler, admin_settings_handler, backfill_embeddings_handler,
+    delete_all_pages_handler, delete_domain_handler, delete_low_quality_handler,
+    delete_stale_handler, pause_crawler_handler, rebuild_queue_handler,
+    remove_exclusion_handler, resume_crawler_handler, seed_handler, update_settings_handler,
 };
 use handlers::{
     analyze_handler, crawler_status_handler, delete_page_handler, health_handler,
@@ -91,6 +92,12 @@ pub fn build_state(
             include_str!("../../templates/admin_login.hbs"),
         )
         .expect("Failed to register admin_login.hbs template");
+    templates
+        .register_template_string(
+            "admin_corpus",
+            include_str!("../../templates/admin_corpus.hbs"),
+        )
+        .expect("Failed to register admin_corpus.hbs template");
 
     Arc::new(AppState {
         config,
@@ -149,6 +156,7 @@ pub fn create_router(state: SharedState) -> Router {
     let admin_ui = Router::new()
         .route("/admin", axum::routing::get(admin_overview_handler))
         .route("/admin/settings", axum::routing::get(admin_settings_handler))
+        .route("/admin/corpus", axum::routing::get(admin_corpus_handler))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::require_admin_auth,
@@ -191,6 +199,18 @@ pub fn create_router(state: SharedState) -> Router {
         .route(
             "/api/admin/index/backfill-embeddings",
             axum::routing::post(backfill_embeddings_handler),
+        )
+        .route(
+            "/api/admin/corpus/delete-domain",
+            axum::routing::post(delete_domain_handler),
+        )
+        .route(
+            "/api/admin/corpus/delete-low-quality",
+            axum::routing::post(delete_low_quality_handler),
+        )
+        .route(
+            "/api/admin/corpus/delete-stale",
+            axum::routing::post(delete_stale_handler),
         )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),

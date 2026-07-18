@@ -380,6 +380,165 @@ pub async fn delete_all_pages_handler(State(state): State<SharedState>) -> impl 
     Redirect::to("/admin")
 }
 
+/// `GET /admin/corpus`: composition stats (domain, language, quality-score
+/// distribution, staleness) over the whole stored corpus, plus the
+/// bulk-cleanup actions below. Meant for steering what a slowly, expensively
+/// grown corpus actually contains, not just how big it is.
+pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let Some(db) = &state.db else {
+        let data = serde_json::json!({
+            "db_configured": false,
+            "git_commit": state.config.git_commit,
+        });
+        return match state.templates.render("admin_corpus", &data) {
+            Ok(html) => Html(html).into_response(),
+            Err(e) => {
+                eprintln!("Admin corpus template render failed: {}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+            }
+        };
+    };
+
+    const TOP_DOMAINS: usize = 25;
+    const TOP_LANGUAGES: usize = 15;
+    const STALE_DAYS: i64 = 30;
+
+    let stats = db
+        .corpus_stats(TOP_DOMAINS, TOP_LANGUAGES, STALE_DAYS)
+        .await
+        .unwrap_or(crate::db::CorpusStats {
+            total: 0,
+            indexed: 0,
+            link_only: 0,
+            by_domain: Vec::new(),
+            by_language: Vec::new(),
+            quality_buckets: Vec::new(),
+            stale_count: 0,
+        });
+
+    let data = serde_json::json!({
+        "db_configured": true,
+        "total": stats.total,
+        "indexed": stats.indexed,
+        "link_only": stats.link_only,
+        "by_domain": stats.by_domain,
+        "by_language": stats.by_language.iter().map(|(lang, count)| serde_json::json!({
+            "language": lang,
+            "count": count,
+        })).collect::<Vec<_>>(),
+        "quality_buckets": stats.quality_buckets.iter().map(|(range, count)| serde_json::json!({
+            "range": range,
+            "count": count,
+        })).collect::<Vec<_>>(),
+        "stale_days": STALE_DAYS,
+        "stale_count": stats.stale_count,
+        "git_commit": state.config.git_commit,
+    });
+
+    match state.templates.render("admin_corpus", &data) {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            eprintln!("Admin corpus template render failed: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+        }
+    }
+}
+
+/// Form body for `POST /api/admin/corpus/delete-domain`.
+#[derive(Debug, Deserialize)]
+pub struct DeleteDomainForm {
+    pub domain: String,
+}
+
+/// `POST /api/admin/corpus/delete-domain`: delete every page (indexed or
+/// link-only) whose URL host matches `domain`. Used to prune a domain that
+/// turned out to be low-value - e.g. mostly link-only stub pages pulled in
+/// while following links, never worth indexing themselves.
+pub async fn delete_domain_handler(
+    State(state): State<SharedState>,
+    Form(form): Form<DeleteDomainForm>,
+) -> impl IntoResponse {
+    let domain = form.domain.trim();
+    if let (Some(db), false) = (&state.db, domain.is_empty()) {
+        match db.delete_by_domain(domain).await {
+            Ok(count) => {
+                state.events.push(
+                    "(admin)",
+                    "corpus: domain deleted",
+                    Some(format!("{} — {} pages", domain, count)),
+                );
+            }
+            Err(e) => {
+                eprintln!("Failed to delete domain {}: {}", domain, e);
+                state.events.push("(admin)", "corpus: domain delete failed", Some(e));
+            }
+        }
+    }
+    Redirect::to("/admin/corpus")
+}
+
+/// Form body for `POST /api/admin/corpus/delete-low-quality`.
+#[derive(Debug, Deserialize)]
+pub struct DeleteLowQualityForm {
+    pub threshold: f64,
+}
+
+/// `POST /api/admin/corpus/delete-low-quality`: delete every indexed page
+/// whose quality score (see `Quality::total`) is below `threshold`.
+pub async fn delete_low_quality_handler(
+    State(state): State<SharedState>,
+    Form(form): Form<DeleteLowQualityForm>,
+) -> impl IntoResponse {
+    if let Some(db) = &state.db {
+        match db.delete_below_quality(form.threshold).await {
+            Ok(count) => {
+                state.events.push(
+                    "(admin)",
+                    "corpus: low-quality pages deleted",
+                    Some(format!("below {} — {} pages", form.threshold, count)),
+                );
+            }
+            Err(e) => {
+                eprintln!("Failed to delete low-quality pages: {}", e);
+                state
+                    .events
+                    .push("(admin)", "corpus: low-quality delete failed", Some(e));
+            }
+        }
+    }
+    Redirect::to("/admin/corpus")
+}
+
+/// Form body for `POST /api/admin/corpus/delete-stale`.
+#[derive(Debug, Deserialize)]
+pub struct DeleteStaleForm {
+    pub days: i64,
+}
+
+/// `POST /api/admin/corpus/delete-stale`: delete every page not re-fetched
+/// in over `days` days.
+pub async fn delete_stale_handler(
+    State(state): State<SharedState>,
+    Form(form): Form<DeleteStaleForm>,
+) -> impl IntoResponse {
+    if let Some(db) = &state.db {
+        match db.delete_stale(form.days).await {
+            Ok(count) => {
+                state.events.push(
+                    "(admin)",
+                    "corpus: stale pages deleted",
+                    Some(format!("older than {}d — {} pages", form.days, count)),
+                );
+            }
+            Err(e) => {
+                eprintln!("Failed to delete stale pages: {}", e);
+                state.events.push("(admin)", "corpus: stale delete failed", Some(e));
+            }
+        }
+    }
+    Redirect::to("/admin/corpus")
+}
+
 /// `POST /api/admin/index/backfill-embeddings`: one-time catch-up for pages
 /// that were indexed before semantic search existed (or before it was
 /// configured) - they have no Qdrant vector yet, and the crawler never
@@ -514,6 +673,8 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
         "search_mode_is_keyword_only": settings.search_mode == "keyword_only",
         "search_mode_is_semantic_only": settings.search_mode == "semantic_only",
         "quality_ranking_enabled": settings.quality_ranking_enabled,
+        "search_focus_types": settings.search_focus_types.join(", "),
+        "search_focus_topics": settings.search_focus_topics.join(", "),
         "priority_seed_mode_is_off": settings.priority_seed_mode == "off",
         "priority_seed_mode_is_seed_only": settings.priority_seed_mode == "seed_only",
         "priority_seed_mode_is_seed_and_internal": settings.priority_seed_mode == "seed_and_internal",
@@ -572,6 +733,10 @@ pub struct SettingsForm {
     pub quality_ranking_enabled: bool,
     #[serde(default)]
     pub priority_seed_mode: String,
+    #[serde(default)]
+    pub search_focus_types: String,
+    #[serde(default)]
+    pub search_focus_topics: String,
 }
 
 /// `POST /api/admin/settings`: persist updated runtime settings.
@@ -610,6 +775,18 @@ pub async fn update_settings_handler(
             _ => "off",
         }
         .to_string();
+        let search_focus_types = form
+            .search_focus_types
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let search_focus_topics = form
+            .search_focus_topics
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
         let settings = crate::db::Settings {
             max_concurrent_domains: form.max_concurrent_domains.max(1),
             random_order: form.random_order,
@@ -623,6 +800,8 @@ pub async fn update_settings_handler(
             quality_ranking_enabled: form.quality_ranking_enabled,
             crawler_paused,
             priority_seed_mode,
+            search_focus_types,
+            search_focus_topics,
         };
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save settings: {}", e);
@@ -631,7 +810,7 @@ pub async fn update_settings_handler(
                 "(admin)",
                 "settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, search_mode={}, quality_ranking_enabled={}, priority_seed_mode={}",
+                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, search_mode={}, quality_ranking_enabled={}, priority_seed_mode={}, search_focus_types={:?}, search_focus_topics={:?}",
                     settings.max_concurrent_domains,
                     settings.random_order,
                     settings.require_title,
@@ -643,6 +822,8 @@ pub async fn update_settings_handler(
                     settings.search_mode,
                     settings.quality_ranking_enabled,
                     settings.priority_seed_mode,
+                    settings.search_focus_types,
+                    settings.search_focus_topics,
                 )),
             );
         }
