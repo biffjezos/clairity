@@ -384,6 +384,11 @@ pub async fn embed_and_index(semantic: &SemanticServices, page: &StoredPage) -> 
 /// is already `STATUS_INDEXED` - a page headed for `link_only` for some
 /// other reason doesn't need this.
 ///
+/// Title match (see `Store::find_url_with_title`): always checked, not
+/// gated by `Settings.near_duplicate_detection` at all - it's a single
+/// indexed-field lookup, cheap enough to run unconditionally, unlike the
+/// two mode-gated checks below.
+///
 /// `"llm"`/`"both"`: trusts `page.analysis.is_aggregator`, populated by the
 /// LLM only when that field was actually asked for at analysis time (see
 /// `AnalysisConfig::detect_aggregator_pages`) - free to check here, no
@@ -399,6 +404,7 @@ pub async fn embed_and_index(semantic: &SemanticServices, page: &StoredPage) -> 
 /// embedding fully independent rather than threading a precomputed vector
 /// through both call sites.
 pub async fn near_duplicate_reason(
+    db: Option<&crate::db::Store>,
     semantic: Option<&SemanticServices>,
     page: &StoredPage,
     settings: &crate::db::Settings,
@@ -406,6 +412,18 @@ pub async fn near_duplicate_reason(
     if page.status != crate::db::STATUS_INDEXED {
         return None;
     }
+
+    // Title match: a single indexed-field lookup, no embedding/LLM call, so
+    // it runs unconditionally regardless of `near_duplicate_detection`'s
+    // mode - see `Store::find_url_with_title`. `db` is `Option` purely so
+    // this stays unit-testable without a live MongoDB connection; every
+    // real caller always has one.
+    if let (Some(db), Some(title)) = (db, page.title.as_deref()) {
+        if let Ok(Some(dup_url)) = db.find_url_with_title(title, &page.url).await {
+            return Some(format!("same title as {} (exact match)", dup_url));
+        }
+    }
+
     let mode = settings.near_duplicate_detection.as_str();
 
     if matches!(mode, "llm" | "both") && page.analysis.is_aggregator == Some(true) {
@@ -539,9 +557,41 @@ pub(crate) fn warnings_penalty(analysis: &DocumentAnalysis) -> f64 {
     (count as f64 * -0.1).max(-1.0)
 }
 
+/// Flat `-1.0` when `DocumentAnalysis.is_paywalled` is `true`, `0.0`
+/// otherwise (including `None`, for pages analyzed before this field
+/// existed). A structured, always-cheap-to-check counterpart to the LLM's
+/// freeform `meta.warnings` - see `is_paywalled`'s own doc comment for why
+/// this stays a derived signal rather than something the LLM reports via
+/// prose. Excluded from ranking by default (`Settings::ranking_weight_paywall`
+/// is `0.0`) - same opt-in reasoning as `limitations_penalty`/
+/// `warnings_penalty`.
+pub(crate) fn paywall_penalty(analysis: &DocumentAnalysis) -> f64 {
+    if analysis.is_paywalled == Some(true) {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+/// Flat `-0.3` when `DocumentAnalysis.citation_count` is exactly `Some(0)`,
+/// `0.0` otherwise (including `None`) - deliberately narrow (zero citations
+/// only, not "fewer than some number"): plenty of legitimate content
+/// (opinion, personal essays, humor) cites nothing and isn't worse for it,
+/// so this only fires on the one case that's unambiguous either way.
+/// Excluded from ranking by default (`Settings::ranking_weight_low_citations`
+/// is `0.0`).
+pub(crate) fn low_citation_penalty(analysis: &DocumentAnalysis) -> f64 {
+    if analysis.citation_count == Some(0) {
+        -0.3
+    } else {
+        0.0
+    }
+}
+
 /// The ranking-relevant quality signal for one document: a weighted sum of
-/// `Quality`'s five dimensions plus `limitations_penalty`/`warnings_penalty`,
-/// using the per-dimension weights in `settings` (see their doc comments on
+/// `Quality`'s five dimensions plus `limitations_penalty`/`warnings_penalty`/
+/// `paywall_penalty`/`low_citation_penalty`, using the per-dimension weights
+/// in `settings` (see their doc comments on
 /// `Settings`) - a weight of `0.0` excludes that dimension from ranking
 /// entirely without hiding it from the UI (it's still shown as a detail
 /// section/badge either way).
@@ -561,6 +611,8 @@ pub(crate) fn weighted_quality_score(analysis: &DocumentAnalysis, settings: &cra
         + settings.ranking_weight_unsupported_claims_penalty * q.unsupported_claims_penalty.unwrap_or(0.0)
         + settings.ranking_weight_limitations * limitations_penalty(analysis)
         + settings.ranking_weight_warnings * warnings_penalty(analysis)
+        + settings.ranking_weight_paywall * paywall_penalty(analysis)
+        + settings.ranking_weight_low_citations * low_citation_penalty(analysis)
 }
 
 /// Map a `weighted_quality_score` to `0.0..1.0`, using the min/max that
@@ -579,11 +631,13 @@ pub(crate) fn weighted_quality_score(analysis: &DocumentAnalysis, settings: &cra
 /// best case" - it's `weight * dimension_value` at *both* ends of that
 /// dimension's own natural range, whichever end ends up larger/smaller once
 /// the weight's sign is applied. The three positive dimensions
-/// (answer/evidence/solving) each range `0.0..1.0` natively; the four
-/// penalty dimensions (unanswered/unsupported/limitations/warnings) each
-/// range `-1.0..0.0` natively. Summing each dimension's min/max
-/// contribution across all seven gives the true achievable range regardless
-/// of sign. Returns a neutral `0.5` if that range collapses to a point
+/// (answer/evidence/solving) each range `0.0..1.0` natively; the penalty
+/// dimensions (unanswered/unsupported/limitations/warnings/paywall) each
+/// range `-1.0..0.0` natively, and `low_citations` ranges `-0.3..0.0`
+/// (matching `low_citation_penalty`'s flat magnitude). Summing each
+/// dimension's min/max contribution across all of them gives the true
+/// achievable range regardless of sign. Returns a neutral `0.5` if that
+/// range collapses to a point
 /// (typically: every weight is `0.0`), since quality can't move the score
 /// either way then - equivalent in effect to `quality_ranking_enabled:
 /// false`.
@@ -597,6 +651,8 @@ pub(crate) fn weighted_quality_norm(weighted_score: f64, settings: &crate::db::S
         (settings.ranking_weight_unsupported_claims_penalty, -1.0, 0.0),
         (settings.ranking_weight_limitations, -1.0, 0.0),
         (settings.ranking_weight_warnings, -1.0, 0.0),
+        (settings.ranking_weight_paywall, -1.0, 0.0),
+        (settings.ranking_weight_low_citations, -0.3, 0.0),
     ];
 
     let mut min_possible = 0.0;
@@ -1037,6 +1093,38 @@ mod hybrid_search_tests {
     }
 
     #[test]
+    fn paywall_penalty_is_flat_minus_one_when_paywalled() {
+        use crate::models::DocumentAnalysis;
+        assert_eq!(paywall_penalty(&DocumentAnalysis::default()), 0.0);
+        let not_paywalled = DocumentAnalysis {
+            is_paywalled: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(paywall_penalty(&not_paywalled), 0.0);
+        let paywalled = DocumentAnalysis {
+            is_paywalled: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(paywall_penalty(&paywalled), -1.0);
+    }
+
+    #[test]
+    fn low_citation_penalty_only_fires_on_exactly_zero_citations() {
+        use crate::models::DocumentAnalysis;
+        assert_eq!(low_citation_penalty(&DocumentAnalysis::default()), 0.0);
+        let some_citations = DocumentAnalysis {
+            citation_count: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(low_citation_penalty(&some_citations), 0.0);
+        let zero_citations = DocumentAnalysis {
+            citation_count: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(low_citation_penalty(&zero_citations), -0.3);
+    }
+
+    #[test]
     fn matches_search_focus_passes_everything_when_both_filters_are_empty() {
         let settings = crate::db::Settings::default();
         assert!(matches_search_focus(&page("u", 0.0), &settings));
@@ -1198,7 +1286,7 @@ mod hybrid_search_tests {
             near_duplicate_detection: "off".to_string(),
             ..Default::default()
         };
-        assert_eq!(near_duplicate_reason(None, &p, &settings).await, None);
+        assert_eq!(near_duplicate_reason(None, None, &p, &settings).await, None);
     }
 
     #[tokio::test]
@@ -1209,7 +1297,7 @@ mod hybrid_search_tests {
             near_duplicate_detection: "llm".to_string(),
             ..Default::default()
         };
-        assert!(near_duplicate_reason(None, &p, &settings).await.is_some());
+        assert!(near_duplicate_reason(None, None, &p, &settings).await.is_some());
     }
 
     #[tokio::test]
@@ -1220,14 +1308,14 @@ mod hybrid_search_tests {
             near_duplicate_detection: "llm".to_string(),
             ..Default::default()
         };
-        assert_eq!(near_duplicate_reason(None, &p, &settings).await, None);
+        assert_eq!(near_duplicate_reason(None, None, &p, &settings).await, None);
 
         // Also None when the field was never populated at all (analyzed
         // before this feature existed, or detection wasn't "llm"/"both" at
         // analysis time) - `Some(true)` is required, not just non-`Some(false)`.
         let mut p2 = page("https://b.com", 1.0);
         p2.analysis.is_aggregator = None;
-        assert_eq!(near_duplicate_reason(None, &p2, &settings).await, None);
+        assert_eq!(near_duplicate_reason(None, None, &p2, &settings).await, None);
     }
 
     #[tokio::test]
@@ -1239,7 +1327,7 @@ mod hybrid_search_tests {
             near_duplicate_detection: "both".to_string(),
             ..Default::default()
         };
-        assert_eq!(near_duplicate_reason(None, &p, &settings).await, None);
+        assert_eq!(near_duplicate_reason(None, None, &p, &settings).await, None);
     }
 
     #[tokio::test]
@@ -1249,7 +1337,7 @@ mod hybrid_search_tests {
             near_duplicate_detection: "embeddings".to_string(),
             ..Default::default()
         };
-        assert_eq!(near_duplicate_reason(None, &p, &settings).await, None);
+        assert_eq!(near_duplicate_reason(None, None, &p, &settings).await, None);
     }
 }
 

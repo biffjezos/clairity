@@ -615,7 +615,8 @@ pub async fn analyze_handler(
             );
             page.word_count = Some(word_count);
             page.reasoning_model = Some(state.config.llm.model.clone());
-            if let Some(reason) = pipeline::near_duplicate_reason(state.semantic.as_ref(), &page, &settings).await
+            if let Some(reason) =
+                pipeline::near_duplicate_reason(Some(db), state.semantic.as_ref(), &page, &settings).await
             {
                 state.events.push(event_subject.as_str(), "downgraded: near-duplicate", Some(reason));
                 page.status = crate::db::STATUS_LINK_ONLY.to_string();

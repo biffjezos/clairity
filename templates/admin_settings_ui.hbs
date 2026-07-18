@@ -76,15 +76,25 @@
                    name="show_badge_limitations" value="true" {{#if show_badge_limitations}}checked{{/if}}>
             <label class="form-check-label hero-tagline small" for="show-badge-limitations">Limitations</label>
           </div>
-          <div class="form-check mb-3">
+          <div class="form-check">
             <input type="checkbox" class="form-check-input" id="show-badge-warnings"
                    name="show_badge_warnings" value="true" {{#if show_badge_warnings}}checked{{/if}}>
             <label class="form-check-label hero-tagline small" for="show-badge-warnings">Warnings</label>
           </div>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="show-badge-paywall"
+                   name="show_badge_paywall" value="true" {{#if show_badge_paywall}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="show-badge-paywall">Paywall flag (only shown when actually paywalled)</label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="checkbox" class="form-check-input" id="show-badge-citations"
+                   name="show_badge_citations" value="true" {{#if show_badge_citations}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="show-badge-citations">Citation count</label>
+          </div>
           <p class="hero-tagline small mb-3">
-            Qualities/penalties/limitations/warnings, when any is on, are tucked behind a small
-            expand/collapse arrow next to the analysis-confidence badge rather than always shown -
-            keeps a result card scannable while still making the detail one click away.
+            Qualities/penalties/limitations/warnings/paywall/citations, when any is on, are tucked
+            behind a small expand/collapse arrow next to the analysis-confidence badge rather than
+            always shown - keeps a result card scannable while still making the detail one click away.
           </p>
 
           <hr class="my-3">

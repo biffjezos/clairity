@@ -140,8 +140,15 @@
           at index time, distinct from the duplicate-scan action on <code>/admin/corpus</code>, which finds
           and cleans up duplicates already sitting in the corpus.
         </p>
+        <p class="hero-tagline small">
+          A title match (exact, case-insensitive) against an already-indexed page always runs first,
+          regardless of which mode is selected below, including "Off" - it's a single indexed-field
+          database lookup, not an embedding or LLM call, so there's no cost to leaving it on. Catches
+          identical syndicated/reposted titles; deliberately exact-match rather than fuzzy, to keep false
+          positives low.
+        </p>
         <ul class="hero-tagline small">
-          <li><strong>Off</strong> (default) - no check.</li>
+          <li><strong>Off</strong> (default) - no embeddings/LLM check (title matching above still runs).</li>
           <li><strong>Embeddings</strong> - embeds the new page and compares it against the nearest
             already-indexed page in Qdrant; flags it if that similarity clears the threshold below.
             Requires semantic search to be configured - a no-op otherwise. Catches pages whose *content*
@@ -342,10 +349,16 @@
           how much it matters that they're unanswered, given what the document itself is trying to do.
         </p>
         <p class="hero-tagline small mb-0">
-          <strong>Derived, not LLM-judged</strong> (limitations/warnings penalty): the LLM never scores
-          these - they're computed from how many items are in the document's
-          <code>limitations</code>/<code>meta.warnings</code> lists (-0.1 per item, capped at -1.0). A
-          cruder signal than the five above, which is why both default to <code>0.0</code> (excluded).
+          <strong>Derived, not LLM-judged</strong> (limitations/warnings/paywall/low-citations penalty):
+          the LLM never scores these directly - they're computed from other fields. Limitations/warnings
+          scale with how many items are in the document's <code>limitations</code>/<code>meta.warnings</code>
+          lists (-0.1 per item, capped at -1.0). Paywall is a flat -1.0 whenever
+          <code>is_paywalled</code> is true, 0.0 otherwise. Low-citations is a flat -0.3 only when
+          <code>citation_count</code> is exactly 0 - deliberately narrow, since plenty of legitimate
+          content (opinion, personal essays) cites nothing and isn't worse for it. All four default to
+          <code>0.0</code> (excluded) - cruder signals than the five LLM-judged dimensions above, and
+          for the latter two, ones that skew heavily by document type/genre, so turning them on is a
+          deliberate choice made after watching real corpus behavior.
         </p>
 
         <h6 id="search-focus" class="mt-3">Focus search on types / topics</h6>
