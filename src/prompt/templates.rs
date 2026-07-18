@@ -1,7 +1,13 @@
 //! Prompt templates for the Clairity service.
 
-/// The schema definition for the prompt.
-pub const SCHEMA: &str = r#"
+/// The schema definition for the prompt, deliberately missing its final
+/// top-level closing `}` - `schema_json` below appends that (and,
+/// conditionally, `AGGREGATOR_FIELD` just before it) rather than baking a
+/// fixed shape into this constant, so an optional field can be spliced in
+/// without fragile string surgery on a large blob. Every existing caller
+/// went through `schema_json`, not this constant directly, before this
+/// split - see it for the one place that closes the object.
+const SCHEMA_BODY: &str = r#"
 Return a JSON object with this structure:
 {
   "title": "Main title or headline (null if none)",
@@ -48,9 +54,22 @@ Return a JSON object with this structure:
     "solving_quality": "0.0 to 1.0: how effectively the document solves or makes progress on the problems it addresses. 0.0 if it isn't attempting to solve anything",
     "unanswered_penalty": "-1.0 to 0.0: penalty for leaving questions unanswered when the document's own purpose implies it should answer them. 0.0 if there are no such gaps, or the document isn't the kind that owes an answer",
     "unsupported_claims_penalty": "-1.0 to 0.0: penalty for asserting claims as fact without support, proportional to how central and unfounded they are. 0.0 if claims are appropriately hedged, clearly opinion, well-supported, or absent"
-  }
+  }"#;
+
+/// Spliced in just before the schema's closing brace when
+/// `AnalysisConfig::detect_aggregator_pages` is true - see
+/// `DocumentAnalysis::is_aggregator`'s own doc comment for why this is
+/// opt-in rather than always part of `SCHEMA_BODY`.
+const AGGREGATOR_FIELD: &str = r#",
+  "is_aggregator": "true if this page reads as one entry pulled from a larger listicle/roundup/directory of many similar items (a book/product summary, or an excerpt that's abrupt, incomplete, or framed as one item of a ranked collection) - even if the surrounding list itself wasn't captured in what you're reading. Different from is_overview_page: an aggregator entry can have substantial text of its own, it's just fundamentally one item from a larger collection rather than a standalone piece. false otherwise""#;
+
+/// Build the full schema JSON text sent to the LLM - `SCHEMA_BODY` plus,
+/// only when `include_aggregator_field` is true, `AGGREGATOR_FIELD`, plus
+/// the top-level closing brace neither constant includes on its own.
+pub fn schema_json(include_aggregator_field: bool) -> String {
+    let extra = if include_aggregator_field { AGGREGATOR_FIELD } else { "" };
+    format!("{}{}\n}}\n", SCHEMA_BODY, extra)
 }
-"#;
 
 /// The instructions for the prompt.
 pub const INSTRUCTIONS: &str = r#"[INSTRUCTIONS]
@@ -96,3 +115,40 @@ pub const INSTRUCTIONS: &str = r#"[INSTRUCTIONS]
    research paper with a dozen carefully-evidenced claims and openly-stated limitations.
 9. Return ONLY valid JSON matching the schema above. Do not include any text before or after the JSON.
 // NOTE: Future improvement - Consider prioritizing Q&A and problem-solving fields if token limits are a concern."#;
+
+/// Extra instruction for 'is_aggregator', appended after `INSTRUCTIONS`
+/// (not spliced into the middle of its own numbered list) only when
+/// `AnalysisConfig::detect_aggregator_pages` is true - see
+/// `DocumentAnalysis::is_aggregator`'s doc comment for why this stays
+/// conditional rather than always part of `INSTRUCTIONS`.
+pub const AGGREGATOR_INSTRUCTION: &str = r#"10. For 'is_aggregator': see the schema description above. This is a corpus-hygiene signal, not a quality judgment - a page can be well-written and still be one entry in a larger roundup. When genuinely unsure, prefer false."#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `schema_json`'s job is entirely string splicing - this is the cheap
+    /// way to catch a brace/comma mistake there without eyeballing a large
+    /// blob: everything from the first `{` onward (skipping the leading
+    /// "Return a JSON object..." prose line) happens to be plain valid
+    /// JSON on its own, since every value is just a placeholder description
+    /// string - so a real parser either accepts it or doesn't.
+    fn parse_object(schema: &str) -> serde_json::Value {
+        let object_start = schema.find('{').expect("schema should contain an opening brace");
+        serde_json::from_str(&schema[object_start..]).expect("schema object should be valid JSON")
+    }
+
+    #[test]
+    fn schema_json_without_aggregator_field_is_valid_json_and_excludes_the_field() {
+        let schema = schema_json(false);
+        assert!(!schema.contains("is_aggregator"));
+        parse_object(&schema);
+    }
+
+    #[test]
+    fn schema_json_with_aggregator_field_is_valid_json_and_includes_the_field() {
+        let schema = schema_json(true);
+        let parsed = parse_object(&schema);
+        assert_eq!(parsed["is_aggregator"].as_str().map(|s| !s.is_empty()), Some(true));
+    }
+}

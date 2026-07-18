@@ -529,8 +529,11 @@ pub async fn analyze_handler(
     }
 
     state.events.push(event_subject.as_str(), "analyzing", None);
-    let outcome = match pipeline::run_analysis(&state.config.llm, &cleaned_document, &request.analysis)
-        .await
+    let analysis_config = crate::models::AnalysisConfig {
+        detect_aggregator_pages: matches!(settings.near_duplicate_detection.as_str(), "llm" | "both"),
+        ..request.analysis.clone()
+    };
+    let outcome = match pipeline::run_analysis(&state.config.llm, &cleaned_document, &analysis_config).await
     {
         Ok(outcome) => outcome,
         Err(e) => {
@@ -572,14 +575,18 @@ pub async fn analyze_handler(
     // the cache and found via search.
     if outcome.parse_error.is_none() {
         if let (Some(url), Some(db)) = (&request.document.url, &state.db) {
-            let settings = db.load_settings().await.unwrap_or_default();
-            let page = StoredPage::from_analysis(
+            let mut page = StoredPage::from_analysis(
                 url.clone(),
                 outcome.parsed.clone(),
                 internal_links.clone(),
                 external_links.clone(),
                 &settings,
             );
+            if let Some(reason) = pipeline::near_duplicate_reason(state.semantic.as_ref(), &page, &settings).await
+            {
+                state.events.push(event_subject.as_str(), "downgraded: near-duplicate", Some(reason));
+                page.status = crate::db::STATUS_LINK_ONLY.to_string();
+            }
             match db.upsert(&page).await {
                 Ok(()) => {
                     state.stats.pages_indexed.fetch_add(1, Ordering::Relaxed);

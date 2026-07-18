@@ -20,6 +20,7 @@ use serde::Deserialize;
 use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
 
 use crate::api::SharedState;
+use crate::pipeline;
 
 /// `GET /admin/login`: render the login form. 404s if the admin area isn't
 /// configured, same as every other admin route.
@@ -454,6 +455,58 @@ pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl Into
     }
 }
 
+/// `GET /admin/corpus/duplicates`: scan the already-indexed corpus for
+/// near-duplicate pairs (see `pipeline::find_near_duplicate_clusters`) -
+/// runs synchronously on each visit (not cached), so this can be slow on a
+/// large corpus; it's a manually-triggered maintenance page, not something
+/// linked from elsewhere expecting a fast response.
+pub async fn admin_corpus_duplicates_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let Some(db) = &state.db else {
+        let data = serde_json::json!({
+            "db_configured": false,
+            "git_commit": state.config.git_commit,
+        });
+        return match state.templates.render("admin_corpus_duplicates", &data) {
+            Ok(html) => Html(html).into_response(),
+            Err(e) => {
+                eprintln!("Admin corpus duplicates template render failed: {}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+            }
+        };
+    };
+
+    let settings = db.load_settings().await.unwrap_or_default();
+    let (pairs, scan_error) =
+        match pipeline::find_near_duplicate_clusters(db, state.semantic.as_ref(), settings.near_duplicate_similarity_threshold)
+            .await
+        {
+            Ok(pairs) => (pairs, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+
+    let data = serde_json::json!({
+        "db_configured": true,
+        "semantic_configured": state.semantic.is_some(),
+        "threshold": settings.near_duplicate_similarity_threshold,
+        "pair_count": pairs.len(),
+        "pairs": pairs.iter().map(|p| serde_json::json!({
+            "url_a": p.url_a,
+            "url_b": p.url_b,
+            "similarity": format!("{:.4}", p.similarity),
+        })).collect::<Vec<_>>(),
+        "scan_error": scan_error,
+        "git_commit": state.config.git_commit,
+    });
+
+    match state.templates.render("admin_corpus_duplicates", &data) {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            eprintln!("Admin corpus duplicates template render failed: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+        }
+    }
+}
+
 /// Remove `urls` from Qdrant too, if semantic search is configured - the
 /// same cleanup `delete_page_handler`/`delete_all_pages_handler` already do
 /// for a single page or the whole index, applied to a bulk deletion.
@@ -831,6 +884,12 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "crawl_link_mode_is_sitemap_only": settings.crawl_link_mode == "sitemap_only",
         "crawl_link_mode_is_sitemap_and_internal": settings.crawl_link_mode == "sitemap_and_internal",
         "crawl_link_mode_is_sitemap_and_all_links": settings.crawl_link_mode == "sitemap_and_all_links",
+        "near_duplicate_detection_is_off": settings.near_duplicate_detection == "off",
+        "near_duplicate_detection_is_embeddings": settings.near_duplicate_detection == "embeddings",
+        "near_duplicate_detection_is_llm": settings.near_duplicate_detection == "llm",
+        "near_duplicate_detection_is_both": settings.near_duplicate_detection == "both",
+        "near_duplicate_similarity_threshold": settings.near_duplicate_similarity_threshold,
+        "env_semantic_search_enabled": state.semantic.is_some(),
         "exclusion_count": exclusions.len(),
         "exclusions": exclusions,
         "interval_secs": state.config.crawler.interval_secs,
@@ -948,6 +1007,9 @@ pub struct CrawlerSettingsForm {
     pub priority_seed_mode: String,
     #[serde(default)]
     pub crawl_link_mode: String,
+    #[serde(default)]
+    pub near_duplicate_detection: String,
+    pub near_duplicate_similarity_threshold: f64,
 }
 
 /// `POST /api/admin/crawler-settings`: persist the crawler-related subset
@@ -994,6 +1056,15 @@ pub async fn update_crawler_settings_handler(
             _ => "off",
         }
         .to_string();
+        settings.near_duplicate_detection = match form.near_duplicate_detection.as_str() {
+            "embeddings" => "embeddings",
+            "llm" => "llm",
+            "both" => "both",
+            _ => "off",
+        }
+        .to_string();
+        settings.near_duplicate_similarity_threshold =
+            form.near_duplicate_similarity_threshold.clamp(-1.0, 1.0);
 
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save crawler settings: {}", e);
@@ -1002,7 +1073,7 @@ pub async fn update_crawler_settings_handler(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, priority_seed_mode={}, crawl_link_mode={}",
+                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}",
                     settings.max_concurrent_domains,
                     settings.random_order,
                     settings.require_title,
@@ -1013,6 +1084,8 @@ pub async fn update_crawler_settings_handler(
                     settings.oversized_document_action,
                     settings.priority_seed_mode,
                     settings.crawl_link_mode,
+                    settings.near_duplicate_detection,
+                    settings.near_duplicate_similarity_threshold,
                 )),
             );
         }

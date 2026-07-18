@@ -332,6 +332,133 @@ pub async fn embed_and_index(semantic: &SemanticServices, page: &StoredPage) -> 
     semantic.qdrant.upsert_point(&page.url, vector).await
 }
 
+/// Whether `page` (already analyzed and built, not yet stored) is an
+/// unwanted repeat of something already in the corpus - checked per
+/// `Settings.near_duplicate_detection`. Returns a short, human-readable
+/// reason if so, for the caller to log and use to downgrade `page.status`
+/// to `link_only` before upserting (the page is still stored - kept for
+/// its links, just never surfaced as a search result, same treatment as
+/// thin/oversized content). A no-op (returns `None`) unless `page.status`
+/// is already `STATUS_INDEXED` - a page headed for `link_only` for some
+/// other reason doesn't need this.
+///
+/// `"llm"`/`"both"`: trusts `page.analysis.is_aggregator`, populated by the
+/// LLM only when that field was actually asked for at analysis time (see
+/// `AnalysisConfig::detect_aggregator_pages`) - free to check here, no
+/// extra cost.
+///
+/// `"embeddings"`/`"both"`: embeds `page` and checks Qdrant's single
+/// nearest neighbor against `Settings.near_duplicate_similarity_threshold`.
+/// Requires semantic search to be configured - a no-op otherwise. Costs one
+/// Voyage call regardless of the outcome, and - if `page` isn't a
+/// duplicate after all - `embed_and_index` will embed it again later (a
+/// second Voyage call). Accepted as a simplicity/cost tradeoff: Voyage
+/// calls are cheap, and this keeps the duplicate check and the indexing
+/// embedding fully independent rather than threading a precomputed vector
+/// through both call sites.
+pub async fn near_duplicate_reason(
+    semantic: Option<&SemanticServices>,
+    page: &StoredPage,
+    settings: &crate::db::Settings,
+) -> Option<String> {
+    if page.status != crate::db::STATUS_INDEXED {
+        return None;
+    }
+    let mode = settings.near_duplicate_detection.as_str();
+
+    if matches!(mode, "llm" | "both") && page.analysis.is_aggregator == Some(true) {
+        return Some("flagged by the LLM as a listicle/aggregator entry".to_string());
+    }
+    if !matches!(mode, "embeddings" | "both") {
+        return None;
+    }
+    let semantic = semantic?;
+    let text = embedding_text(page);
+    if text.trim().is_empty() {
+        return None;
+    }
+    let vector = semantic.voyage.embed(&text, InputType::Document).await.ok()?;
+    let neighbors = semantic.qdrant.search(vector, 1).await.ok()?;
+    let (dup_url, similarity) = neighbors.into_iter().next()?;
+    if similarity as f64 >= settings.near_duplicate_similarity_threshold {
+        Some(format!("near-duplicate of {} (similarity {:.3})", dup_url, similarity))
+    } else {
+        None
+    }
+}
+
+/// One near-duplicate pair found by `find_near_duplicate_clusters`, most
+/// similar first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DuplicatePair {
+    pub url_a: String,
+    pub url_b: String,
+    pub similarity: f32,
+}
+
+/// Scan the *already-indexed* corpus for near-duplicate pairs, using each
+/// page's existing Qdrant embedding - a post-index maintenance action
+/// (`GET /admin/corpus/duplicates`), distinct from `near_duplicate_reason`'s
+/// at-crawl-time prevention gate: this is what catches duplicates that
+/// slipped through before that gate was turned on, or after a threshold
+/// change, or from a corpus that predates the feature entirely.
+///
+/// For each indexed page with a stored vector, asks Qdrant for its two
+/// nearest neighbors (itself, always rank 1 at similarity 1.0, plus the
+/// next-closest other point) and keeps the pair if that second point's
+/// similarity clears `threshold`. One Qdrant query per indexed page - fine
+/// for a manually-triggered admin action, but scales linearly with corpus
+/// size, so this can take a while on a large one.
+///
+/// Symmetric pairs (A's nearest neighbor is B, and B's is A) are only
+/// reported once. Returns `Vec::new()` if semantic search isn't configured
+/// - there's nothing to scan without embeddings.
+pub async fn find_near_duplicate_clusters(
+    db: &crate::db::Store,
+    semantic: Option<&SemanticServices>,
+    threshold: f64,
+) -> Result<Vec<DuplicatePair>, String> {
+    let Some(semantic) = semantic else {
+        return Ok(Vec::new());
+    };
+    let urls = db.indexed_urls().await?;
+    let vectors = semantic.qdrant.get_vectors(&urls).await?;
+
+    let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut pairs = Vec::new();
+    for (url, vector) in &vectors {
+        let neighbors = match semantic.qdrant.search(vector.clone(), 2).await {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!("Duplicate scan: Qdrant search failed for {}: {}", url, e);
+                continue;
+            }
+        };
+        let Some((other_url, similarity)) = neighbors.into_iter().find(|(u, _)| u != url) else {
+            continue;
+        };
+        if (similarity as f64) < threshold {
+            continue;
+        }
+        let pair_key = if *url < other_url {
+            (url.clone(), other_url.clone())
+        } else {
+            (other_url.clone(), url.clone())
+        };
+        if !seen_pairs.insert(pair_key.clone()) {
+            continue;
+        }
+        pairs.push(DuplicatePair {
+            url_a: pair_key.0,
+            url_b: pair_key.1,
+            similarity,
+        });
+    }
+
+    pairs.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(pairs)
+}
+
 /// A dual-list match (a page found by *both* keyword and semantic search)
 /// gets this much extra credit on top of the plain max of its two
 /// normalized scores - two independent signals agreeing is worth
@@ -1017,6 +1144,68 @@ mod hybrid_search_tests {
         assert!(text.contains("Summary"));
         assert!(text.contains("claim one"));
         assert!(text.contains("question one"));
+    }
+
+    #[tokio::test]
+    async fn near_duplicate_reason_is_none_when_detection_is_off() {
+        let mut p = page("https://a.com", 1.0);
+        p.analysis.is_aggregator = Some(true);
+        let settings = crate::db::Settings {
+            near_duplicate_detection: "off".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(near_duplicate_reason(None, &p, &settings).await, None);
+    }
+
+    #[tokio::test]
+    async fn near_duplicate_reason_flags_an_llm_judged_aggregator_page() {
+        let mut p = page("https://a.com", 1.0);
+        p.analysis.is_aggregator = Some(true);
+        let settings = crate::db::Settings {
+            near_duplicate_detection: "llm".to_string(),
+            ..Default::default()
+        };
+        assert!(near_duplicate_reason(None, &p, &settings).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn near_duplicate_reason_is_none_when_llm_did_not_flag_it() {
+        let mut p = page("https://a.com", 1.0);
+        p.analysis.is_aggregator = Some(false);
+        let settings = crate::db::Settings {
+            near_duplicate_detection: "llm".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(near_duplicate_reason(None, &p, &settings).await, None);
+
+        // Also None when the field was never populated at all (analyzed
+        // before this feature existed, or detection wasn't "llm"/"both" at
+        // analysis time) - `Some(true)` is required, not just non-`Some(false)`.
+        let mut p2 = page("https://b.com", 1.0);
+        p2.analysis.is_aggregator = None;
+        assert_eq!(near_duplicate_reason(None, &p2, &settings).await, None);
+    }
+
+    #[tokio::test]
+    async fn near_duplicate_reason_ignores_a_page_not_headed_for_indexed() {
+        let mut p = page("https://a.com", 1.0);
+        p.status = crate::db::STATUS_LINK_ONLY.to_string();
+        p.analysis.is_aggregator = Some(true);
+        let settings = crate::db::Settings {
+            near_duplicate_detection: "both".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(near_duplicate_reason(None, &p, &settings).await, None);
+    }
+
+    #[tokio::test]
+    async fn near_duplicate_reason_embeddings_mode_is_a_noop_without_semantic_search() {
+        let p = page("https://a.com", 1.0);
+        let settings = crate::db::Settings {
+            near_duplicate_detection: "embeddings".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(near_duplicate_reason(None, &p, &settings).await, None);
     }
 }
 

@@ -6,8 +6,6 @@ use crate::models::{AnalysisConfig, Document, FieldType};
 
 mod templates;
 
-use templates::SCHEMA;
-
 /// Prompt builder for LLM analysis.
 #[derive(Debug, Clone)]
 pub struct PromptBuilder;
@@ -55,7 +53,7 @@ impl PromptBuilder {
         format!(
             "{}\n{}\n{}",
             self.build_schema_section(config),
-            self.build_instructions_section(),
+            self.build_instructions_section(config),
             cleaned_text
         )
     }
@@ -74,7 +72,7 @@ impl PromptBuilder {
             "{}\n{}\n{}\n{}",
             self.build_filter_step(&filter.types, &filter.topics),
             self.build_schema_section(config),
-            self.build_instructions_section(),
+            self.build_instructions_section(config),
             preview
         )
     }
@@ -114,13 +112,14 @@ impl PromptBuilder {
 
     /// Build the schema section of the prompt.
     fn build_schema_section(&self, config: &AnalysisConfig) -> String {
+        let schema = templates::schema_json(config.detect_aggregator_pages);
         // If specific fields are requested, filter the schema
         if let Some(ref _fields) = config.fields {
             // TODO: Implement field filtering
             // let filtered_schema = self.filter_schema_by_fields(fields);
-            format!("Analyze the following document according to this schema:\n\n---\n[SCHEMA]\n{}", SCHEMA)
+            format!("Analyze the following document according to this schema:\n\n---\n[SCHEMA]\n{}", schema)
         } else {
-            format!("Analyze the following document according to this schema:\n\n---\n[SCHEMA]\n{}", SCHEMA)
+            format!("Analyze the following document according to this schema:\n\n---\n[SCHEMA]\n{}", schema)
         }
     }
 
@@ -128,11 +127,18 @@ impl PromptBuilder {
     #[allow(unused)]
     fn filter_schema_by_fields(&self, fields: &[FieldType]) -> String {
         // TODO: Implement field filtering
-        SCHEMA.to_string()
+        templates::schema_json(false)
     }
 
-    /// Build the instructions section of the prompt.
-    fn build_instructions_section(&self) -> String {
-        templates::INSTRUCTIONS.to_string()
+    /// Build the instructions section of the prompt - `INSTRUCTIONS` plus,
+    /// only when `config.detect_aggregator_pages` is true,
+    /// `AGGREGATOR_INSTRUCTION` (see its own doc comment for why this
+    /// stays conditional rather than always included).
+    fn build_instructions_section(&self, config: &AnalysisConfig) -> String {
+        if config.detect_aggregator_pages {
+            format!("{}\n{}", templates::INSTRUCTIONS, templates::AGGREGATOR_INSTRUCTION)
+        } else {
+            templates::INSTRUCTIONS.to_string()
+        }
     }
 }
