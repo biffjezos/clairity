@@ -195,7 +195,6 @@
 
           <label class="form-label hero-tagline small mb-1 d-block">
             Near-duplicate detection <a href="/admin/handbook#crawler-near-duplicates" class="text-muted">(?)</a>
-            {{#unless env_semantic_search_enabled}}<span class="text-muted">(embeddings modes need semantic search configured)</span>{{/unless}}
           </label>
           <div class="form-check">
             <input type="radio" class="form-check-input" id="near-dup-off"
@@ -239,13 +238,8 @@
             <span class="text-muted">(comma-separated; sent to the LLM as the allowed values for the "type" field)</span>
           </label>
           <input type="text" id="document-types" name="document_types"
-                 class="form-control form-control-sm mb-1" placeholder="e.g. news, blog, tutorial"
+                 class="form-control form-control-sm mb-3" placeholder="e.g. news, blog, tutorial"
                  value="{{document_types}}">
-          <p class="hero-tagline small mb-3">
-            Only affects future analyses - pages already indexed keep whatever type they were
-            assigned under the list in effect at the time. Leaving this blank on save keeps the
-            current list (it never saves as empty).
-          </p>
 
           <button class="btn btn-search btn-sm" type="submit">Save crawler settings</button>
         </form>
@@ -256,36 +250,26 @@
       <div class="card-body">
         <h6 class="card-subtitle mb-3">
           LLM providers <a href="/admin/handbook#crawler-llm-providers" class="text-muted">(?)</a>
-          <span class="text-muted">(read-only - set via environment variables, changing these requires a redeploy)</span>
+          <span class="text-muted">(read-only)</span>
         </h6>
-        <p class="hero-tagline small">
-          Supported: <strong>OpenAI</strong> (<code>LLM_BACKEND=openai</code>), <strong>Anthropic</strong>
-          (<code>LLM_BACKEND=anthropic</code>), <strong>Mistral</strong> (<code>LLM_BACKEND=mistral</code> -
-          uses Mistral's OpenAI-compatible chat completions API, so it shares the OpenAI backend's code
-          with a different base URL rather than needing its own implementation). There's no
-          <code>LLM_URL</code> variable - each backend's API base URL is fixed in code, only the backend
-          choice, model, and key are configurable.
-        </p>
 
-        <p class="hero-tagline small mb-1"><strong>Interactive analysis</strong> (<code>/api/analyze</code>, always on)</p>
+        <p class="hero-tagline small mb-1"><strong>Interactive analysis</strong></p>
         <ul class="list-unstyled admin-kv mb-3">
-          <li><span>LLM_BACKEND</span><span>{{llm_backend}} {{#unless env_llm_backend_set}}<span class="text-muted">(default - not set)</span>{{/unless}}</span></li>
+          <li><span>LLM_BACKEND</span><span>{{llm_backend}}</span></li>
           <li><span>LLM_API_KEY</span><span>{{#if env_llm_api_key_set}}found{{else}}<strong class="text-danger">empty</strong>{{/if}}</span></li>
-          <li><span>LLM_MODEL</span><span>{{llm_model}} {{#unless env_llm_model_set}}<span class="text-muted">(default - not set)</span>{{/unless}}</span></li>
-          <li><span>LLM_TIMEOUT</span><span>{{llm_timeout_secs}}s {{#unless env_llm_timeout_set}}<span class="text-muted">(default - not set)</span>{{/unless}}</span></li>
+          <li><span>LLM_MODEL</span><span>{{llm_model}}</span></li>
+          <li><span>LLM_TIMEOUT</span><span>{{llm_timeout_secs}}s</span></li>
         </ul>
 
-        <p class="hero-tagline small mb-1">
-          <strong>Bulk indexing</strong> (background crawler only - optional, cheaper backend)
-        </p>
+        <p class="hero-tagline small mb-1"><strong>Bulk indexing (crawler)</strong></p>
         <ul class="list-unstyled admin-kv mb-0">
           {{#if llm_index_configured}}
-            <li><span>LLM_INDEX_BACKEND</span><span>{{llm_index_backend}} {{#unless env_llm_index_backend_set}}<span class="text-muted">(default - not set)</span>{{/unless}}</span></li>
+            <li><span>LLM_INDEX_BACKEND</span><span>{{llm_index_backend}}</span></li>
             <li><span>LLM_INDEX_API_KEY</span><span>{{#if env_llm_index_api_key_set}}found{{else}}<strong class="text-danger">empty</strong>{{/if}}</span></li>
-            <li><span>LLM_INDEX_MODEL</span><span>{{llm_index_model}} {{#unless env_llm_index_model_set}}<span class="text-muted">(default - not set)</span>{{/unless}}</span></li>
-            <li><span>LLM_INDEX_TIMEOUT</span><span>{{llm_index_timeout_secs}}s {{#unless env_llm_index_timeout_set}}<span class="text-muted">(default - not set)</span>{{/unless}}</span></li>
+            <li><span>LLM_INDEX_MODEL</span><span>{{llm_index_model}}</span></li>
+            <li><span>LLM_INDEX_TIMEOUT</span><span>{{llm_index_timeout_secs}}s</span></li>
           {{else}}
-            <li><span>LLM_INDEX_API_KEY</span><span class="text-muted">not set - crawler reuses the interactive backend above</span></li>
+            <li><span>LLM_INDEX_*</span><span class="text-muted">not set</span></li>
           {{/if}}
         </ul>
       </div>

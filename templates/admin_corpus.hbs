@@ -155,50 +155,6 @@
         this page is for seeing what's actually indexed, not what a currently-focused search returns.
       </p>
 
-      <div class="card mb-4">
-        <div class="card-body">
-          <h6 class="card-subtitle mb-3">Top domains</h6>
-          {{#if by_domain}}
-            <div class="table-responsive">
-              <table class="table table-sm table-borderless align-middle mb-0">
-                <thead>
-                  <tr class="hero-tagline small">
-                    <th>Domain</th>
-                    <th class="text-end">Indexed</th>
-                    <th class="text-end">Link-only</th>
-                    <th class="text-end">Total</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {{#each by_domain}}
-                    <tr>
-                      <td>{{this.domain}}</td>
-                      <td class="text-end">{{this.indexed}}</td>
-                      <td class="text-end">{{this.link_only}}</td>
-                      <td class="text-end">{{this.total}}</td>
-                      <td class="text-end">
-                        <form method="post" action="/api/admin/corpus/delete-domain"
-                              onsubmit="return confirm('Delete all {{this.total}} pages from {{this.domain}}? This cannot be undone.');">
-                          <input type="hidden" name="domain" value="{{this.domain}}">
-                          <button class="btn btn-outline-danger btn-sm" type="submit">Delete</button>
-                        </form>
-                      </td>
-                    </tr>
-                  {{/each}}
-                </tbody>
-              </table>
-            </div>
-          {{else}}
-            <p class="hero-tagline small mb-0">No pages yet.</p>
-          {{/if}}
-          <p class="hero-tagline small mb-0 mt-2">
-            "Link-only" pages were crawled only to follow their links, never shown as search
-            results. A domain that's mostly link-only stubs is a candidate for pruning below.
-          </p>
-        </div>
-      </div>
-
       <div class="card mb-4 border-warning">
         <div class="card-body">
           <div class="d-flex justify-content-between align-items-center mb-3">

@@ -44,7 +44,7 @@
         <form method="post" action="/api/admin/ui-settings">
 
           <label class="form-label hero-tagline small mb-1 d-block">
-            Result card badges <span class="text-muted">(shown to every visitor, not just admins)</span>
+            Result card badges <a href="/admin/handbook#ui-result-badges" class="text-muted">(?)</a>
           </label>
           <div class="form-check">
             <input type="checkbox" class="form-check-input" id="show-badge-type"
@@ -91,16 +91,11 @@
                    name="show_badge_citations" value="true" {{#if show_badge_citations}}checked{{/if}}>
             <label class="form-check-label hero-tagline small" for="show-badge-citations">Citation count</label>
           </div>
-          <p class="hero-tagline small mb-3">
-            Qualities/penalties/limitations/warnings/paywall/citations, when any is on, are tucked
-            behind a small expand/collapse arrow next to the analysis-confidence badge rather than
-            always shown - keeps a result card scannable while still making the detail one click away.
-          </p>
 
           <hr class="my-3">
 
           <label class="form-label hero-tagline small mb-1 d-block">
-            Landing page badges <span class="text-muted">(most-common first; the full corpus is still fully searchable regardless of these numbers)</span>
+            Landing page badges <a href="/admin/handbook#ui-landing-badges" class="text-muted">(?)</a>
           </label>
           <div class="row g-2 mb-3">
             <div class="col-6 col-md-3">
@@ -116,17 +111,11 @@
                      value="{{max_displayed_topics}}">
             </div>
           </div>
-          <p class="hero-tagline small mb-3">
-            Applied after search focus, not before - if a topic isn't in
-            <a href="/admin/search">search focus</a>'s allow-list, it's dropped before counting starts, so
-            it can never occupy one of these slots and silently push out the topic that actually should
-            have shown.
-          </p>
 
           <hr class="my-3">
 
           <label class="form-label hero-tagline small mb-1 d-block">
-            Debug score display <span class="text-muted">(admin only - only ever shown when you're logged into /admin in the same browser; a regular visitor never sees this)</span>
+            Debug score display <a href="/admin/handbook#search-score-display" class="text-muted">(?)</a>
           </label>
           <div class="form-check">
             <input type="radio" class="form-check-input" id="admin-score-display-off"
