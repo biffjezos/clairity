@@ -444,6 +444,27 @@ pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl Into
     }
 }
 
+/// Remove `urls` from Qdrant too, if semantic search is configured - the
+/// same cleanup `delete_page_handler`/`delete_all_pages_handler` already do
+/// for a single page or the whole index, applied to a bulk deletion.
+/// `Store::delete_by_domain`/`delete_below_quality`/`delete_stale` only
+/// touch MongoDB - they don't know about Qdrant - so every caller of them
+/// needs this. Best-effort: logged, not fatal, if it fails (Mongo is still
+/// the source of truth for what search actually returns - see
+/// `pipeline::hybrid_search`'s handling of a candidate URL that Mongo no
+/// longer has).
+async fn scrub_qdrant(state: &SharedState, urls: &[String]) {
+    let Some(semantic) = &state.semantic else { return };
+    if let Err(e) = semantic.qdrant.delete_points(urls).await {
+        eprintln!("Failed to remove {} Qdrant point(s): {}", urls.len(), e);
+        state.events.push(
+            "(admin)",
+            "corpus: Qdrant cleanup failed",
+            Some(format!("{} point(s) — {}", urls.len(), e)),
+        );
+    }
+}
+
 /// Form body for `POST /api/admin/corpus/delete-domain`.
 #[derive(Debug, Deserialize)]
 pub struct DeleteDomainForm {
@@ -461,12 +482,13 @@ pub async fn delete_domain_handler(
     let domain = form.domain.trim();
     if let (Some(db), false) = (&state.db, domain.is_empty()) {
         match db.delete_by_domain(domain).await {
-            Ok(count) => {
+            Ok(urls) => {
                 state.events.push(
                     "(admin)",
                     "corpus: domain deleted",
-                    Some(format!("{} — {} pages", domain, count)),
+                    Some(format!("{} — {} pages", domain, urls.len())),
                 );
+                scrub_qdrant(&state, &urls).await;
             }
             Err(e) => {
                 eprintln!("Failed to delete domain {}: {}", domain, e);
@@ -491,12 +513,13 @@ pub async fn delete_low_quality_handler(
 ) -> impl IntoResponse {
     if let Some(db) = &state.db {
         match db.delete_below_quality(form.threshold).await {
-            Ok(count) => {
+            Ok(urls) => {
                 state.events.push(
                     "(admin)",
                     "corpus: low-quality pages deleted",
-                    Some(format!("below {} — {} pages", form.threshold, count)),
+                    Some(format!("below {} — {} pages", form.threshold, urls.len())),
                 );
+                scrub_qdrant(&state, &urls).await;
             }
             Err(e) => {
                 eprintln!("Failed to delete low-quality pages: {}", e);
@@ -523,12 +546,13 @@ pub async fn delete_stale_handler(
 ) -> impl IntoResponse {
     if let Some(db) = &state.db {
         match db.delete_stale(form.days).await {
-            Ok(count) => {
+            Ok(urls) => {
                 state.events.push(
                     "(admin)",
                     "corpus: stale pages deleted",
-                    Some(format!("older than {}d — {} pages", form.days, count)),
+                    Some(format!("older than {}d — {} pages", form.days, urls.len())),
                 );
+                scrub_qdrant(&state, &urls).await;
             }
             Err(e) => {
                 eprintln!("Failed to delete stale pages: {}", e);
@@ -675,6 +699,9 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
         "quality_ranking_enabled": settings.quality_ranking_enabled,
         "search_focus_types": settings.search_focus_types.join(", "),
         "search_focus_topics": settings.search_focus_topics.join(", "),
+        "admin_score_display_is_off": settings.admin_score_display != "combined" && settings.admin_score_display != "per_dimension",
+        "admin_score_display_is_combined": settings.admin_score_display == "combined",
+        "admin_score_display_is_per_dimension": settings.admin_score_display == "per_dimension",
         "priority_seed_mode_is_off": settings.priority_seed_mode == "off",
         "priority_seed_mode_is_seed_only": settings.priority_seed_mode == "seed_only",
         "priority_seed_mode_is_seed_and_internal": settings.priority_seed_mode == "seed_and_internal",
@@ -737,6 +764,8 @@ pub struct SettingsForm {
     pub search_focus_types: String,
     #[serde(default)]
     pub search_focus_topics: String,
+    #[serde(default)]
+    pub admin_score_display: String,
 }
 
 /// `POST /api/admin/settings`: persist updated runtime settings.
@@ -787,6 +816,12 @@ pub async fn update_settings_handler(
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
+        let admin_score_display = match form.admin_score_display.as_str() {
+            "combined" => "combined",
+            "per_dimension" => "per_dimension",
+            _ => "off",
+        }
+        .to_string();
         let settings = crate::db::Settings {
             max_concurrent_domains: form.max_concurrent_domains.max(1),
             random_order: form.random_order,
@@ -802,6 +837,7 @@ pub async fn update_settings_handler(
             priority_seed_mode,
             search_focus_types,
             search_focus_topics,
+            admin_score_display,
         };
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save settings: {}", e);
@@ -810,7 +846,7 @@ pub async fn update_settings_handler(
                 "(admin)",
                 "settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, search_mode={}, quality_ranking_enabled={}, priority_seed_mode={}, search_focus_types={:?}, search_focus_topics={:?}",
+                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, search_mode={}, quality_ranking_enabled={}, priority_seed_mode={}, search_focus_types={:?}, search_focus_topics={:?}, admin_score_display={}",
                     settings.max_concurrent_domains,
                     settings.random_order,
                     settings.require_title,
@@ -824,6 +860,7 @@ pub async fn update_settings_handler(
                     settings.priority_seed_mode,
                     settings.search_focus_types,
                     settings.search_focus_topics,
+                    settings.admin_score_display,
                 )),
             );
         }

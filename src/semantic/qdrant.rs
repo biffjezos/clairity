@@ -214,6 +214,34 @@ impl QdrantStore {
         Err(format!("Qdrant delete HTTP {}: {}", status, body))
     }
 
+    /// Remove several pages' vectors by URL in one request. Used by the
+    /// corpus-sanitize bulk-delete actions to keep Qdrant in sync with
+    /// MongoDB without one round trip per deleted page. A no-op if `urls`
+    /// is empty or none of them were ever indexed.
+    pub async fn delete_points(&self, urls: &[String]) -> Result<(), String> {
+        if urls.is_empty() {
+            return Ok(());
+        }
+        let request = DeletePointsRequest {
+            points: urls.iter().map(|url| point_id(url)).collect(),
+        };
+        let response = self
+            .client
+            .post(format!("{}/points/delete?wait=true", self.collection_url()))
+            .header("api-key", &self.api_key)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|e| format!("Qdrant batch delete request failed: {}", e))?;
+
+        if response.status().is_success() {
+            return Ok(());
+        }
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        Err(format!("Qdrant batch delete HTTP {}: {}", status, body))
+    }
+
     /// Delete and recreate the collection, wiping every vector - used by
     /// the admin "wipe index" action to keep Qdrant in sync with MongoDB.
     pub async fn delete_all(&self) -> Result<(), String> {

@@ -174,10 +174,11 @@ pub async fn search_handler(
     let settings = db.load_settings().await.unwrap_or_default();
 
     match pipeline::hybrid_search(db, state.semantic.as_ref(), &settings, query, limit as usize).await {
-        Ok(pages) => {
-            let results: Vec<SearchResult> = pages
+        Ok(scored_pages) => {
+            let results: Vec<SearchResult> = scored_pages
                 .into_iter()
                 .take(limit as usize)
+                .map(|scored| scored.page)
                 .map(|page| SearchResult {
                     caveats: caveats_from_analysis(&page.analysis),
                     authors: page.analysis.entities.authors.clone(),

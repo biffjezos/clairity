@@ -92,6 +92,21 @@
                       {{#if this.topic}}<span class="badge badge-topic me-1">{{this.topic}}</span>{{/if}}
                       {{#if this.confidence_pct}}<span class="badge badge-confidence">{{this.confidence_pct}}% confidence</span>{{/if}}
                     </div>
+                    {{#if this.admin_score}}
+                      <div class="mb-2">
+                        <span class="badge badge-confidence me-1">relevance {{this.admin_score.relevance_score}}</span>
+                        {{#if this.admin_score.quality_combined}}
+                          <span class="badge badge-confidence me-1">quality {{this.admin_score.quality_combined}}</span>
+                        {{/if}}
+                        {{#if this.admin_score.quality_dimensions}}
+                          <span class="badge badge-confidence me-1">answer {{this.admin_score.quality_dimensions.answer_quality}}</span>
+                          <span class="badge badge-confidence me-1">evidence {{this.admin_score.quality_dimensions.evidence_quality}}</span>
+                          <span class="badge badge-confidence me-1">solving {{this.admin_score.quality_dimensions.solving_quality}}</span>
+                          <span class="badge badge-confidence me-1">unanswered {{this.admin_score.quality_dimensions.unanswered_penalty}}</span>
+                          <span class="badge badge-confidence me-1">unsupported {{this.admin_score.quality_dimensions.unsupported_claims_penalty}}</span>
+                        {{/if}}
+                      </div>
+                    {{/if}}
                     <p class="card-text">{{this.summary}}</p>
 
                     <div class="detail-badges mb-2">

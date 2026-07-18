@@ -5,7 +5,7 @@
 
 use axum::{
     extract::{Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse},
 };
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,68 @@ fn detail_sections(analysis: &DocumentAnalysis) -> Vec<DetailSection> {
     ]
 }
 
+/// Score detail on a result card, only ever populated for an admin-session
+/// request (see `is_admin_request`) with `Settings.admin_score_display` set
+/// to something other than `"off"` - `None` otherwise, which the template
+/// treats as "render nothing".
+#[derive(Debug, Clone, Serialize)]
+struct AdminScoreDisplay {
+    relevance_score: String,
+    quality_combined: Option<String>,
+    quality_dimensions: Option<QualityDimensionsView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct QualityDimensionsView {
+    answer_quality: String,
+    evidence_quality: String,
+    solving_quality: String,
+    unanswered_penalty: String,
+    unsupported_claims_penalty: String,
+}
+
+/// Builds the admin score badges for one result, per
+/// `Settings.admin_score_display`. Returns `None` for `"off"` (or any other
+/// unrecognized value).
+fn build_admin_score(scored: &crate::pipeline::ScoredPage, mode: &str) -> Option<AdminScoreDisplay> {
+    let relevance_score = format!("{:.4}", scored.relevance_score);
+    match mode {
+        "combined" => Some(AdminScoreDisplay {
+            relevance_score,
+            quality_combined: Some(format!("{:.2}", scored.page.analysis.quality.total())),
+            quality_dimensions: None,
+        }),
+        "per_dimension" => {
+            let q = &scored.page.analysis.quality;
+            Some(AdminScoreDisplay {
+                relevance_score,
+                quality_combined: None,
+                quality_dimensions: Some(QualityDimensionsView {
+                    answer_quality: format!("{:.2}", q.answer_quality.unwrap_or(0.0)),
+                    evidence_quality: format!("{:.2}", q.evidence_quality.unwrap_or(0.0)),
+                    solving_quality: format!("{:.2}", q.solving_quality.unwrap_or(0.0)),
+                    unanswered_penalty: format!("{:.2}", q.unanswered_penalty.unwrap_or(0.0)),
+                    unsupported_claims_penalty: format!(
+                        "{:.2}",
+                        q.unsupported_claims_penalty.unwrap_or(0.0)
+                    ),
+                }),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether this request carries a valid admin session cookie - the same
+/// check `middleware::require_admin_auth` makes, but non-blocking: the
+/// public search page renders either way, this only gates whether
+/// admin-only score badges are attached to the results.
+fn is_admin_request(state: &SharedState, headers: &HeaderMap) -> bool {
+    crate::admin::session_token_from_cookie(headers)
+        .map(|token| state.admin_sessions.is_valid(&token))
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct UiResult {
     url: String,
@@ -86,6 +148,8 @@ struct UiResult {
     confidence_pct: Option<i64>,
     authors: Option<String>,
     detail_sections: Vec<DetailSection>,
+    #[serde(default)]
+    admin_score: Option<AdminScoreDisplay>,
 }
 
 impl From<StoredPage> for UiResult {
@@ -105,6 +169,7 @@ impl From<StoredPage> for UiResult {
                 Some(page.analysis.entities.authors.join(", "))
             },
             detail_sections: detail_sections(&page.analysis),
+            admin_score: None,
         }
     }
 }
@@ -178,6 +243,7 @@ pub async fn bootstrap_js_handler() -> impl IntoResponse {
 pub async fn ui_handler(
     State(state): State<SharedState>,
     Query(params): Query<UiQuery>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     let query = params.q.unwrap_or_default();
     let trimmed = query.trim().to_string();
@@ -209,6 +275,7 @@ pub async fn ui_handler(
             }
         } else if !trimmed.is_empty() {
             let settings = db.load_settings().await.unwrap_or_default();
+            let is_admin = is_admin_request(&state, &headers);
             match crate::pipeline::hybrid_search(
                 db,
                 state.semantic.as_ref(),
@@ -218,8 +285,18 @@ pub async fn ui_handler(
             )
             .await
             {
-                Ok(pages) => {
-                    results = pages.into_iter().map(UiResult::from).collect();
+                Ok(scored_pages) => {
+                    results = scored_pages
+                        .into_iter()
+                        .map(|scored| {
+                            let admin_score = is_admin
+                                .then(|| build_admin_score(&scored, &settings.admin_score_display))
+                                .flatten();
+                            let mut result = UiResult::from(scored.page);
+                            result.admin_score = admin_score;
+                            result
+                        })
+                        .collect();
                 }
                 Err(e) => eprintln!("UI search failed: {}", e),
             }
@@ -285,6 +362,67 @@ mod tests {
             .register_template_string("index", include_str!("../../templates/index.hbs"))
             .expect("template should register");
         templates
+    }
+
+    fn scored_page(quality: crate::models::Quality) -> crate::pipeline::ScoredPage {
+        use crate::models::DocumentAnalysis;
+        crate::pipeline::ScoredPage {
+            page: StoredPage {
+                url: "https://example.com".to_string(),
+                title: None,
+                summary: None,
+                r#type: None,
+                topic: None,
+                questions: vec![],
+                answers: vec![],
+                claims: vec![],
+                analysis: DocumentAnalysis {
+                    quality,
+                    ..Default::default()
+                },
+                internal_links: vec![],
+                external_links: vec![],
+                fetched_at: chrono::Utc::now(),
+                status: crate::db::STATUS_INDEXED.to_string(),
+                score: None,
+            },
+            relevance_score: 0.0164,
+            final_score: 0.0201,
+        }
+    }
+
+    #[test]
+    fn build_admin_score_is_none_when_display_is_off() {
+        assert!(build_admin_score(&scored_page(Default::default()), "off").is_none());
+        assert!(build_admin_score(&scored_page(Default::default()), "unrecognized").is_none());
+    }
+
+    #[test]
+    fn build_admin_score_combined_shows_relevance_and_quality_total_only() {
+        let quality = crate::models::Quality {
+            answer_quality: Some(0.5),
+            evidence_quality: Some(0.5),
+            ..Default::default()
+        };
+        let score = build_admin_score(&scored_page(quality), "combined").unwrap();
+        assert_eq!(score.relevance_score, "0.0164");
+        assert_eq!(score.quality_combined, Some("1.00".to_string()));
+        assert!(score.quality_dimensions.is_none());
+    }
+
+    #[test]
+    fn build_admin_score_per_dimension_shows_each_dimension_not_the_total() {
+        let quality = crate::models::Quality {
+            answer_quality: Some(0.5),
+            unsupported_claims_penalty: Some(-0.25),
+            ..Default::default()
+        };
+        let score = build_admin_score(&scored_page(quality), "per_dimension").unwrap();
+        assert!(score.quality_combined.is_none());
+        let dims = score.quality_dimensions.unwrap();
+        assert_eq!(dims.answer_quality, "0.50");
+        assert_eq!(dims.unsupported_claims_penalty, "-0.25");
+        assert_eq!(dims.evidence_quality, "0.00");
     }
 
     #[test]
@@ -367,6 +505,7 @@ mod tests {
                         count: 0,
                     },
                 ],
+                admin_score: None,
             }],
             topic_badges: vec![],
             type_badges: vec![],
