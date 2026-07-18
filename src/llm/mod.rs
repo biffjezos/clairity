@@ -76,18 +76,51 @@ impl BackendType {
     }
 }
 
+/// One document's prompt, submitted as part of a batch (see
+/// `LlmBackend::submit_batch`). `custom_id` is chosen by the caller (the
+/// crawler uses the page's canonical URL) and echoed back on the matching
+/// `BatchResult`, since a batch job's results aren't guaranteed to come
+/// back in submission order.
+pub struct BatchRequest {
+    pub custom_id: String,
+    pub prompt: String,
+}
+
+/// Where a submitted batch job currently stands - see
+/// `LlmBackend::poll_batch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchStatus {
+    /// Still processing - not ready to fetch results yet.
+    Pending,
+    /// Finished - `LlmBackend::fetch_batch_results` can be called now.
+    Completed,
+    /// The job itself failed (not to be confused with an individual
+    /// request within it failing - that's represented per-`BatchResult`
+    /// instead, so one bad document doesn't take down the whole batch).
+    Failed(String),
+}
+
+/// One request's outcome from a completed batch job - see
+/// `LlmBackend::fetch_batch_results`. `response` is `Err` for a request
+/// that itself failed (bad content, provider-side error on that one item)
+/// without the whole batch job failing.
+pub struct BatchResult {
+    pub custom_id: String,
+    pub response: Result<String, String>,
+}
+
 /// Trait for LLM backends.
-/// 
+///
 /// Implementations must be thread-safe (Send + Sync) for use in Axum handlers.
 #[async_trait::async_trait]
 pub trait LlmBackend: Send + Sync {
     /// Analyze a document and return the result.
-    /// 
+    ///
     /// # Arguments
     /// * `prompt` - The full prompt to send to the LLM.
     /// * `document` - The document to analyze.
     /// * `config` - Analysis configuration (fields, output format, etc.).
-    /// 
+    ///
     /// # Returns
     /// The raw LLM response (JSON or TOML string).
     async fn analyze(
@@ -102,6 +135,41 @@ pub trait LlmBackend: Send + Sync {
 
     /// Get the model name.
     fn model(&self) -> &str;
+
+    /// Submit a batch of prompts for asynchronous processing (see
+    /// `Settings.batch_processing_enabled`). Returns a provider-assigned
+    /// batch job ID to pass to `poll_batch`/`fetch_batch_results`. Default:
+    /// unsupported - only backends that override this actually support
+    /// batching (currently Anthropic and the OpenAI-compatible backend,
+    /// which covers Mistral).
+    async fn submit_batch(&self, requests: &[BatchRequest]) -> Result<String, LlmError> {
+        let _ = requests;
+        Err(LlmError::UnsupportedBackend(format!(
+            "{:?} does not support batch processing",
+            self.backend_type()
+        )))
+    }
+
+    /// Check a submitted batch job's status.
+    async fn poll_batch(&self, batch_id: &str) -> Result<BatchStatus, LlmError> {
+        let _ = batch_id;
+        Err(LlmError::UnsupportedBackend(format!(
+            "{:?} does not support batch processing",
+            self.backend_type()
+        )))
+    }
+
+    /// Fetch results for a batch job `poll_batch` already reported
+    /// `Completed` for. One `BatchResult` per request originally submitted
+    /// via `submit_batch`, matched back by `custom_id` - not necessarily in
+    /// submission order.
+    async fn fetch_batch_results(&self, batch_id: &str) -> Result<Vec<BatchResult>, LlmError> {
+        let _ = batch_id;
+        Err(LlmError::UnsupportedBackend(format!(
+            "{:?} does not support batch processing",
+            self.backend_type()
+        )))
+    }
 }
 
 /// Factory function to create an LLM backend from config.
