@@ -63,34 +63,33 @@ pub async fn run(state: SharedState) {
     loop {
         interval.tick().await;
 
-        if state.crawl_queue.is_paused() {
-            continue;
-        }
+        let paused = state.crawl_queue.is_paused();
 
-        // Link-liveness checks (queued via POST /api/link-check) run every
-        // tick, ahead of the MAX_INDEXED_PAGES gate below - they only ever
-        // remove pages, never add to the count that gate is protecting, so
-        // there's no reason to hold them back when the index is full.
-        // Fire-and-forget: each is just one cheap HEAD request, not worth
-        // blocking the rest of this tick's crawl work on.
-        for url in state.verify_queue.dequeue_batch(VERIFY_BATCH_SIZE) {
-            let state = state.clone();
-            let db = db.clone();
-            tokio::spawn(async move {
-                match pipeline::verify_and_prune_if_dead(&db, state.semantic.as_ref(), &url).await {
-                    Ok(true) => {
-                        state.crawl_queue.mark_seen(&url);
-                        state.events.push(url.as_str(), "removed: dead link (confirmed via HEAD)", None);
+        // Link-liveness checks (queued via POST /api/link-check) - still
+        // gated by pause, same as always. Only the priority queue below
+        // gets an exemption from it.
+        if !paused {
+            // Fire-and-forget: each is just one cheap HEAD request, not
+            // worth blocking the rest of this tick's crawl work on.
+            for url in state.verify_queue.dequeue_batch(VERIFY_BATCH_SIZE) {
+                let state = state.clone();
+                let db = db.clone();
+                tokio::spawn(async move {
+                    match pipeline::verify_and_prune_if_dead(&db, state.semantic.as_ref(), &url).await {
+                        Ok(true) => {
+                            state.crawl_queue.mark_seen(&url);
+                            state.events.push(url.as_str(), "removed: dead link (confirmed via HEAD)", None);
+                        }
+                        Ok(false) => {
+                            state.events.push(url.as_str(), "link check: still reachable", None);
+                        }
+                        Err(e) => {
+                            tracing::warn!("Link verify failed for {}: {}", url, e);
+                            state.events.push(url.as_str(), "link check failed", Some(e));
+                        }
                     }
-                    Ok(false) => {
-                        state.events.push(url.as_str(), "link check: still reachable", None);
-                    }
-                    Err(e) => {
-                        tracing::warn!("Link verify failed for {}: {}", url, e);
-                        state.events.push(url.as_str(), "link check failed", Some(e));
-                    }
-                }
-            });
+                });
+            }
         }
 
         let settings = db.load_settings().await.unwrap_or_default();
@@ -124,6 +123,15 @@ pub async fn run(state: SharedState) {
         // the regular queue": the regular queue is never dequeued from at
         // all while this has anything pending, so its contents and order
         // stay completely untouched in the meantime.
+        //
+        // Deliberately NOT gated by `paused`: pausing means "don't advance
+        // the regular queue," not "don't crawl anything at all" - a seed
+        // added while paused should still get crawled without the admin
+        // having to remember to resume and re-pause around it. Once this
+        // queue is empty, the `paused` check below stops things going any
+        // further, so an admin-triggered priority crawl on a paused
+        // crawler starts and finishes entirely on its own, never spilling
+        // into the regular queue.
         let priority_batch = state
             .priority_queue
             .dequeue_batch(settings.max_concurrent_domains, settings.random_order);
@@ -143,6 +151,10 @@ pub async fn run(state: SharedState) {
             for handle in handles {
                 let _ = handle.await;
             }
+            continue;
+        }
+
+        if paused {
             continue;
         }
 

@@ -106,10 +106,13 @@
               </form>
             </div>
             <p class="hero-tagline small mb-0 mt-2">
-              Pausing freezes the queue in place - nothing is lost, the bot just stops dequeuing until
-              resumed. Rebuilding re-seeds the queue from links already found on indexed pages - use
-              after a restart instead of manually re-running /analyze. Seeding new URLs and other
-              settings live on the <a href="/admin/settings">settings page</a>.
+              Pausing freezes the <em>regular</em> queue in place - nothing is lost, the bot just stops
+              dequeuing from it until resumed. The priority queue is unaffected either way: an
+              admin-prioritized seed still gets crawled even while paused, and once it's done the bot goes
+              back to doing nothing - it never spills into the regular queue on its own. Rebuilding
+              re-seeds the queue from links already found on indexed pages - use after a restart instead
+              of manually re-running /analyze. Seeding new URLs, priority mode, and other settings live on
+              the <a href="/admin/settings">settings page</a>.
             </p>
           </div>
         </div>
