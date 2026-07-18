@@ -4,6 +4,7 @@
 //! on every restart (seeded by whatever URLs get analyzed or discovered
 //! next), keeping the crawler simple and bounded in memory.
 
+pub mod batch;
 pub mod bot;
 pub mod robots;
 pub mod sitemap;

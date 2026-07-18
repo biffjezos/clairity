@@ -330,6 +330,28 @@ pub struct Settings {
     /// settings document independently) - an accepted imprecision, same as
     /// every other admin-configurable setting here.
     pub adaptive_word_pool: f64,
+    /// Whether the crawler submits pages to the active LLM backend's async
+    /// Batch API (see `llm::LlmBackend::submit_batch`) instead of analyzing
+    /// each one with an individual, synchronous call. `false` (the
+    /// default) preserves today's behavior exactly. Only takes effect for
+    /// backends that actually support batching (Anthropic, and the
+    /// OpenAI-compatible backend used by both OpenAI and Mistral) - on any
+    /// other backend this is silently a no-op, same as this setting being
+    /// off.
+    pub batch_processing_enabled: bool,
+    /// How many pages accumulate in the batch buffer before they're
+    /// submitted as one batch job. Not a hard cap - `batch_timeout_hours`
+    /// below can force a submission of a smaller, not-yet-full batch too.
+    pub batch_size: usize,
+    /// How long a page may sit in the batch buffer, or a submitted batch
+    /// job may run, before it's given up on: a not-yet-full buffer whose
+    /// oldest page has waited this long is submitted anyway (even if under
+    /// `batch_size`), and a submitted job still unfinished after this long
+    /// has its pages requeued for a normal crawl retry rather than waiting
+    /// indefinitely. Anthropic/Mistral/OpenAI all document their batch
+    /// jobs as usually finishing well within a day but reserve up to 24h,
+    /// so that's the default - lower it if you'd rather fail faster.
+    pub batch_timeout_hours: u64,
     /// Which relevance signal(s) `pipeline::hybrid_search` uses to rank
     /// search results. `"hybrid"` (the default) combines keyword (MongoDB
     /// `$text`) and semantic (Qdrant) search via Reciprocal Rank Fusion.
@@ -720,6 +742,9 @@ impl Default for Settings {
             oversized_document_action: "skip".to_string(),
             max_content_words_mode: "fixed".to_string(),
             adaptive_word_pool: 0.0,
+            batch_processing_enabled: false,
+            batch_size: 20,
+            batch_timeout_hours: 24,
             search_mode: "hybrid".to_string(),
             semantic_min_similarity: 0.4,
             keyword_min_score: 5.0,
@@ -924,6 +949,17 @@ impl Store {
                 .get_f64("adaptive_word_pool")
                 .unwrap_or(defaults.adaptive_word_pool)
                 .max(0.0),
+            batch_processing_enabled: doc
+                .get_bool("batch_processing_enabled")
+                .unwrap_or(defaults.batch_processing_enabled),
+            batch_size: doc
+                .get_i64("batch_size")
+                .unwrap_or(defaults.batch_size as i64)
+                .max(1) as usize,
+            batch_timeout_hours: doc
+                .get_i64("batch_timeout_hours")
+                .unwrap_or(defaults.batch_timeout_hours as i64)
+                .max(1) as u64,
             search_mode: doc
                 .get_str("search_mode")
                 .map(|s| s.to_string())
@@ -1044,6 +1080,9 @@ impl Store {
                     "oversized_document_action": &settings.oversized_document_action,
                     "max_content_words_mode": &settings.max_content_words_mode,
                     "adaptive_word_pool": settings.adaptive_word_pool,
+                    "batch_processing_enabled": settings.batch_processing_enabled,
+                    "batch_size": settings.batch_size as i64,
+                    "batch_timeout_hours": settings.batch_timeout_hours as i64,
                     "search_mode": &settings.search_mode,
                     "semantic_min_similarity": settings.semantic_min_similarity,
                     "keyword_min_score": settings.keyword_min_score,

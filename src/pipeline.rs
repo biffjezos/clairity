@@ -327,6 +327,34 @@ pub struct AnalysisOutcome {
     pub parse_error: Option<String>,
 }
 
+/// Parse a raw LLM response into a `DocumentAnalysis`, tolerating a failure
+/// by falling back to a default analysis plus a `parse_error` describing
+/// what went wrong - shared by `run_analysis` (the synchronous path) and
+/// the crawler's batch-result path (see `crawler::bot`), so a raw response
+/// string is turned into a page the same way regardless of which path
+/// produced it.
+pub fn parse_analysis_response(response: &str) -> (DocumentAnalysis, Option<String>) {
+    let cleaned_response = clean_json_response(response);
+    match serde_json::from_str::<DocumentAnalysis>(&cleaned_response) {
+        Ok(parsed) => (parsed, None),
+        Err(e) => {
+            eprintln!("Failed to parse LLM response as JSON: {}", e);
+            eprintln!(
+                "Raw response (first 500 chars): {}",
+                &response[..response.len().min(500)]
+            );
+            eprintln!(
+                "Cleaned response (first 500 chars): {}",
+                &cleaned_response[..cleaned_response.len().min(500)]
+            );
+            (
+                DocumentAnalysis::default(),
+                Some(format!("JSON parse error: {}", e)),
+            )
+        }
+    }
+}
+
 /// Prompt, call the LLM, and parse the response for an already-preprocessed
 /// document (see `preprocess_document`).
 pub async fn run_analysis(
@@ -346,25 +374,7 @@ pub async fn run_analysis(
         .await
         .map_err(|e| format!("LLM error: {}", e))?;
 
-    let cleaned_response = clean_json_response(&response);
-    let (parsed, parse_error) = match serde_json::from_str::<DocumentAnalysis>(&cleaned_response) {
-        Ok(parsed) => (parsed, None),
-        Err(e) => {
-            eprintln!("Failed to parse LLM response as JSON: {}", e);
-            eprintln!(
-                "Raw response (first 500 chars): {}",
-                &response[..response.len().min(500)]
-            );
-            eprintln!(
-                "Cleaned response (first 500 chars): {}",
-                &cleaned_response[..cleaned_response.len().min(500)]
-            );
-            (
-                DocumentAnalysis::default(),
-                Some(format!("JSON parse error: {}", e)),
-            )
-        }
-    };
+    let (parsed, parse_error) = parse_analysis_response(&response);
 
     Ok(AnalysisOutcome {
         parsed,

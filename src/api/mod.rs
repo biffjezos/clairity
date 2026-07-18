@@ -15,6 +15,7 @@ use crate::auth::AuthStore;
 use crate::config::AppConfig;
 use crate::crawler::robots::RobotsCache;
 use crate::crawler::sitemap::SitemapCache;
+use crate::crawler::batch::BatchQueue;
 use crate::crawler::{CrawlQueue, PriorityQueue, VerifyQueue};
 use crate::db::Store;
 use admin::{
@@ -54,6 +55,9 @@ pub struct AppState {
     /// `Settings::priority_seed_mode`), always drained by the crawler bot
     /// before the regular queue, whenever it's non-empty.
     pub priority_queue: PriorityQueue,
+    /// Buffer of pages awaiting LLM batch submission, plus in-flight batch
+    /// jobs awaiting results - see `Settings.batch_processing_enabled`.
+    pub batch_queue: BatchQueue,
     /// Per-domain robots.txt cache, consulted by the crawler bot when
     /// `Settings::respect_robots_txt` is enabled.
     pub robots: RobotsCache,
@@ -143,6 +147,7 @@ pub fn build_state(
         crawl_queue: CrawlQueue::new(),
         verify_queue: VerifyQueue::new(),
         priority_queue: PriorityQueue::new(),
+        batch_queue: BatchQueue::new(),
         robots: RobotsCache::new(crate::pipeline::USER_AGENT),
         sitemap: SitemapCache::new(crate::pipeline::USER_AGENT),
         templates,
