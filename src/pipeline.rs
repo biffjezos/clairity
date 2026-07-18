@@ -415,23 +415,24 @@ async fn semantic_candidates(
 /// adding an unbounded Mongo textScore to quality, so keyword-only
 /// deployments benefit from this fix too.
 ///
-/// `mode` is `Settings::search_mode`: `"keyword_only"` skips the semantic
-/// side entirely (regardless of whether it's configured); `"semantic_only"`
+/// `settings.search_mode`: `"keyword_only"` skips the semantic side
+/// entirely (regardless of whether it's configured); `"semantic_only"`
 /// skips the keyword side - *unless* semantic search isn't actually
 /// configured, in which case it falls back to keyword-only rather than
 /// silently returning nothing. Anything else (including the default,
-/// `"hybrid"`) uses both.
+/// `"hybrid"`) uses both. `settings.quality_ranking_enabled` controls
+/// whether the quality multiplier below is applied at all.
 pub async fn hybrid_search(
     db: &crate::db::Store,
     semantic: Option<&SemanticServices>,
-    mode: &str,
+    settings: &crate::db::Settings,
     query: &str,
     limit: usize,
 ) -> Result<Vec<StoredPage>, String> {
     let candidate_limit = (limit * 3).min(100);
 
-    let use_keyword = mode != "semantic_only" || semantic.is_none();
-    let use_semantic = mode != "keyword_only";
+    let use_keyword = settings.search_mode != "semantic_only" || semantic.is_none();
+    let use_semantic = settings.search_mode != "keyword_only";
 
     let keyword_future = async {
         if use_keyword {
@@ -478,8 +479,12 @@ pub async fn hybrid_search(
         .into_iter()
         .filter_map(|(url, rrf_score)| {
             pages_by_url.remove(&url).map(|page| {
-                let quality = quality_norm(page.analysis.quality.total());
-                let final_score = rrf_score * (1.0 + QUALITY_WEIGHT * quality);
+                let final_score = if settings.quality_ranking_enabled {
+                    let quality = quality_norm(page.analysis.quality.total());
+                    rrf_score * (1.0 + QUALITY_WEIGHT * quality)
+                } else {
+                    rrf_score
+                };
                 (final_score, page)
             })
         })
