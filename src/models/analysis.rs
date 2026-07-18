@@ -66,14 +66,38 @@ pub struct DocumentAnalysis {
     /// Primary topic (e.g., "technology", "finance").
     #[serde(default)]
     pub topic: Option<String>,
+    /// Other topics the document meaningfully touches on, beyond the single
+    /// primary `topic` above - not every passing mention, only topics
+    /// substantive enough that the whole document could confidently be
+    /// tagged with them. Intended as raw material for a future topic
+    /// knowledge graph; not otherwise consumed by ranking or badges yet.
+    #[serde(default)]
+    pub related_topics: Vec<String>,
     /// The document's primary language, as a lowercase ISO 639-1 code
     /// (e.g. "en", "de") where possible, or null if it can't be determined.
     #[serde(default)]
     pub language: Option<String>,
-    /// Whether the document's primary purpose is promoting a product,
-    /// service, book, or business rather than informing objectively.
+    /// The education level a reader needs to fully follow this document -
+    /// one of "elementary", "middle_school", "high_school", "undergraduate",
+    /// "graduate", "postdoctoral_or_expert" (see the prompt schema), or null
+    /// if it can't be determined. Free string rather than a Rust enum, same
+    /// convention as `r#type`/`stance` - the allowed-value list lives in the
+    /// prompt, not enforced by this type.
     #[serde(default)]
-    pub promotional: Option<bool>,
+    pub education_level: Option<String>,
+    /// 0.0 (no promotional content) to 1.0 (the document's entire purpose
+    /// is to sell/advertise) - how promotional the document is, not just
+    /// whether it is. Was a plain bool before this field existed; pages
+    /// analyzed under the old schema have `Some(0.0)` or `Some(1.0)` here,
+    /// never a value in between.
+    #[serde(default)]
+    pub promotional: Option<f64>,
+    /// 0.0 (a conventional article/document) to 1.0 (clearly social-media-
+    /// style content: a post, thread, short-form caption-style writing,
+    /// engagement-bait) - judged by form, not by which platform it came
+    /// from.
+    #[serde(default)]
+    pub is_social_media: Option<f64>,
     /// True if this is primarily a list/index/category/tag-archive/homepage/
     /// navigation page - little substantive content of its own, mainly
     /// links to other pages - rather than a standalone article. Such pages
@@ -82,6 +106,15 @@ pub struct DocumentAnalysis {
     /// queue), but are excluded from search results and topic browsing.
     #[serde(default)]
     pub is_overview_page: Option<bool>,
+    /// True if the document's content appears cut off by a paywall or
+    /// login/subscription wall rather than ending naturally. Distinct from
+    /// a short-but-complete document (see the prompt instruction) - a brief
+    /// FAQ answer isn't paywalled just for being short. Not itself a
+    /// visitor-facing field; `pipeline` derives a "Paywall" badge from it
+    /// post-analysis rather than leaving detection to the LLM's freeform
+    /// `meta.warnings` text.
+    #[serde(default)]
+    pub is_paywalled: Option<bool>,
     /// True if this page reads as one entry pulled from a larger listicle/
     /// roundup/directory of many similar items, rather than a genuinely
     /// standalone piece - see `Settings.near_duplicate_detection`. Only
@@ -107,6 +140,15 @@ pub struct DocumentAnalysis {
     /// Assertions, arguments, or debatable statements.
     #[serde(default)]
     pub claims: Vec<String>,
+    /// Number of distinct external sources, studies, or citations the
+    /// document explicitly references as evidence for its claims (a source
+    /// cited twice counts once). `None` for pages analyzed before this
+    /// field existed. A cheap, LLM-counted complement to `quality.
+    /// evidence_quality`'s holistic judgment; `pipeline` derives a
+    /// "low citations" warning badge from it post-analysis, same treatment
+    /// as `is_paywalled`.
+    #[serde(default)]
+    pub citation_count: Option<usize>,
 
     // Problems
     #[serde(default)]

@@ -417,7 +417,9 @@ pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl Into
             by_topic: Vec::new(),
             quality_buckets: Vec::new(),
             stale_count: 0,
+            word_count_stats: None,
         });
+    let settings = db.load_settings().await.unwrap_or_default();
 
     let data = serde_json::json!({
         "db_configured": true,
@@ -443,6 +445,16 @@ pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl Into
         })).collect::<Vec<_>>(),
         "stale_days": STALE_DAYS,
         "stale_count": stats.stale_count,
+        "word_count_stats": stats.word_count_stats.as_ref().map(|w| serde_json::json!({
+            "sample_size": w.sample_size,
+            "average": format!("{:.0}", w.average),
+            "median": format!("{:.0}", w.median),
+            "min": w.min,
+            "max": w.max,
+        })),
+        "current_max_content_words": settings.max_content_words,
+        "current_max_content_words_mode": &settings.max_content_words_mode,
+        "current_adaptive_word_pool": format!("{:.0}", settings.adaptive_word_pool),
         "git_commit": state.config.git_commit,
     });
 
