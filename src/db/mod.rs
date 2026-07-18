@@ -856,6 +856,9 @@ impl Store {
             pages_indexed: doc.get_i64("pages_indexed").unwrap_or(0) as u64,
             pages_skipped: doc.get_i64("pages_skipped").unwrap_or(0) as u64,
             pages_failed: doc.get_i64("pages_failed").unwrap_or(0) as u64,
+            llm_prompt_tokens: doc.get_i64("llm_prompt_tokens").unwrap_or(0) as u64,
+            llm_completion_tokens: doc.get_i64("llm_completion_tokens").unwrap_or(0) as u64,
+            llm_cached_tokens: doc.get_i64("llm_cached_tokens").unwrap_or(0) as u64,
         })
     }
 
@@ -872,6 +875,9 @@ impl Store {
                     "pages_indexed": stats.pages_indexed as i64,
                     "pages_skipped": stats.pages_skipped as i64,
                     "pages_failed": stats.pages_failed as i64,
+                    "llm_prompt_tokens": stats.llm_prompt_tokens as i64,
+                    "llm_completion_tokens": stats.llm_completion_tokens as i64,
+                    "llm_cached_tokens": stats.llm_cached_tokens as i64,
                 } },
             )
             .upsert(true)

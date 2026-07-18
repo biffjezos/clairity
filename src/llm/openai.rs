@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::models::{AnalysisConfig, Document};
 
-use super::{BackendType, BatchRequest, BatchResult, BatchStatus, LlmBackend, LlmError};
+use super::{AnalyzeResult, BackendType, BatchRequest, BatchResult, BatchStatus, LlmBackend, LlmError};
 
 /// OpenAI API request body.
 #[derive(Debug, Serialize)]
@@ -65,6 +65,37 @@ struct OpenAiMessage {
 struct OpenAiResponse {
     /// List of choices.
     choices: Vec<OpenAiChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiUsage>,
+}
+
+/// Shared by OpenAI's and Mistral's chat completions response shape.
+/// `prompt_tokens_details.cached_tokens` is only ever nonzero when
+/// `Settings.llm_prompt_caching_enabled` was on for this call and it hit
+/// the cache (Mistral: an explicit `prompt_cache_key` match; OpenAI: its
+/// own automatic prefix match).
+#[derive(Debug, Deserialize)]
+struct OpenAiUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    #[serde(default)]
+    prompt_tokens_details: Option<OpenAiPromptTokensDetails>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct OpenAiPromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: u64,
+}
+
+impl From<OpenAiUsage> for super::TokenUsage {
+    fn from(u: OpenAiUsage) -> Self {
+        super::TokenUsage {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            cached_tokens: u.prompt_tokens_details.unwrap_or_default().cached_tokens,
+        }
+    }
 }
 
 /// A single choice in the OpenAI API response.
@@ -207,7 +238,7 @@ impl LlmBackend for OpenAiBackend {
         // explicit `cache_control`. Mistral, however, has its own explicit
         // `prompt_cache_key` field - see `MISTRAL_PROMPT_CACHE_KEY`.
         cache_boundary: Option<usize>,
-    ) -> Result<String, LlmError> {
+    ) -> Result<AnalyzeResult, LlmError> {
         let request = OpenAiRequest {
             model: self.model.clone(),
             messages: vec![OpenAiMessage {
@@ -255,7 +286,10 @@ impl LlmBackend for OpenAiBackend {
             .map(|choice| choice.message.content.clone())
             .ok_or_else(|| LlmError::backend(format!("No content in {:?} response", self.backend_type)))?;
 
-        Ok(content)
+        Ok(AnalyzeResult {
+            text: content,
+            usage: response_body.usage.map(Into::into),
+        })
     }
 
     fn backend_type(&self) -> BackendType {
@@ -452,13 +486,11 @@ impl LlmBackend for OpenAiBackend {
                 continue;
             };
             let custom_id = custom_id.to_string();
+            let body = parsed_line.get("response").and_then(|r| r.get("body"));
             let response = if let Some(error) = parsed_line.get("error").filter(|e| !e.is_null()) {
                 Err(error.to_string())
             } else {
-                parsed_line
-                    .get("response")
-                    .and_then(|r| r.get("body"))
-                    .and_then(|b| b.get("choices"))
+                body.and_then(|b| b.get("choices"))
                     .and_then(|c| c.get(0))
                     .and_then(|c| c.get("message"))
                     .and_then(|m| m.get("content"))
@@ -466,7 +498,11 @@ impl LlmBackend for OpenAiBackend {
                     .map(|s| s.to_string())
                     .ok_or_else(|| format!("No content found in batch result: {}", line))
             };
-            results.push(BatchResult { custom_id, response });
+            let usage = body
+                .and_then(|b| b.get("usage"))
+                .and_then(|u| serde_json::from_value::<OpenAiUsage>(u.clone()).ok())
+                .map(Into::into);
+            results.push(BatchResult { custom_id, response, usage });
         }
         Ok(results)
     }
@@ -475,6 +511,30 @@ impl LlmBackend for OpenAiBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openai_usage_converts_into_token_usage_with_cached_tokens() {
+        let usage = OpenAiUsage {
+            prompt_tokens: 1013,
+            completion_tokens: 30,
+            prompt_tokens_details: Some(OpenAiPromptTokensDetails { cached_tokens: 1008 }),
+        };
+        let converted: super::super::TokenUsage = usage.into();
+        assert_eq!(converted.prompt_tokens, 1013);
+        assert_eq!(converted.completion_tokens, 30);
+        assert_eq!(converted.cached_tokens, 1008);
+    }
+
+    #[test]
+    fn openai_usage_defaults_cached_tokens_to_zero_when_details_are_absent() {
+        let usage = OpenAiUsage {
+            prompt_tokens: 500,
+            completion_tokens: 40,
+            prompt_tokens_details: None,
+        };
+        let converted: super::super::TokenUsage = usage.into();
+        assert_eq!(converted.cached_tokens, 0);
+    }
 
     #[test]
     fn mistral_prompt_cache_key_is_set_only_for_mistral_with_caching_requested() {

@@ -325,6 +325,7 @@ pub struct AnalysisOutcome {
     pub parsed: DocumentAnalysis,
     pub raw_response: String,
     pub parse_error: Option<String>,
+    pub usage: Option<crate::llm::TokenUsage>,
 }
 
 /// Parse a raw LLM response into a `DocumentAnalysis`, tolerating a failure
@@ -373,16 +374,17 @@ pub async fn run_analysis(
     let prompt = prompt_builder.build_prompt(cleaned_document, analysis_config);
     let cache_boundary = enable_prompt_caching.then(|| prompt_builder.cache_boundary(analysis_config));
 
-    let response = backend
+    let result = backend
         .analyze(&prompt, cleaned_document, analysis_config, cache_boundary)
         .await
         .map_err(|e| format!("LLM error: {}", e))?;
 
-    let (parsed, parse_error) = parse_analysis_response(&response);
+    let (parsed, parse_error) = parse_analysis_response(&result.text);
 
     Ok(AnalysisOutcome {
         parsed,
-        raw_response: response,
+        raw_response: result.text,
+        usage: result.usage,
         parse_error,
     })
 }

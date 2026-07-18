@@ -908,10 +908,9 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         None
     };
 
-    let schema_preview = crate::prompt::preview_schema(
-        &settings.document_types,
-        matches!(settings.near_duplicate_detection.as_str(), "llm" | "both"),
-    );
+    let detect_aggregator_pages = matches!(settings.near_duplicate_detection.as_str(), "llm" | "both");
+    let schema_preview = crate::prompt::preview_schema(&settings.document_types, detect_aggregator_pages);
+    let instructions_preview = crate::prompt::preview_instructions(detect_aggregator_pages);
 
     let data = serde_json::json!({
         "db_configured": state.db.is_some(),
@@ -950,6 +949,7 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "llm_price_per_million_output_tokens": settings.llm_price_per_million_output_tokens,
         "estimated_cost_per_batch": estimated_cost_per_batch,
         "schema_preview": schema_preview,
+        "instructions_preview": instructions_preview,
         "llm_backend": format!("{:?}", state.config.llm.backend_type),
         "llm_model": &state.config.llm.model,
         "llm_timeout_secs": state.config.llm.timeout,

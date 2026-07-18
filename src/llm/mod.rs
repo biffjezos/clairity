@@ -110,6 +110,31 @@ pub enum BatchStatus {
 pub struct BatchResult {
     pub custom_id: String,
     pub response: Result<String, String>,
+    /// `None` when `response` is `Err`, or when the provider's batch result
+    /// line didn't include usage (shouldn't normally happen, but parsed
+    /// defensively - see each backend's `fetch_batch_results`).
+    pub usage: Option<TokenUsage>,
+}
+
+/// Token counts a backend reported for one `analyze` call (or one
+/// `BatchResult`) - accumulated into `admin::RequestStats` so actual LLM
+/// spend (and prompt-caching's effect on it) is visible on `/admin`, not
+/// just inferred. Every backend reports `prompt_tokens`/`completion_tokens`
+/// in some form; `cached_tokens` is 0 unless `Settings.
+/// llm_prompt_caching_enabled` is on and this particular call was a cache
+/// hit.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct TokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+}
+
+/// What `LlmBackend::analyze` returns on success - the raw response text
+/// plus whatever token-usage numbers the provider reported alongside it.
+pub struct AnalyzeResult {
+    pub text: String,
+    pub usage: Option<TokenUsage>,
 }
 
 /// Trait for LLM backends.
@@ -134,14 +159,15 @@ pub trait LlmBackend: Send + Sync {
     ///   caching is fully automatic, no opt-in at all).
     ///
     /// # Returns
-    /// The raw LLM response (JSON or TOML string).
+    /// The raw LLM response (JSON or TOML string) plus token usage, if the
+    /// provider reported it.
     async fn analyze(
         &self,
         prompt: &str,
         document: &Document,
         config: &AnalysisConfig,
         cache_boundary: Option<usize>,
-    ) -> Result<String, LlmError>;
+    ) -> Result<AnalyzeResult, LlmError>;
 
     /// Get the backend type.
     fn backend_type(&self) -> BackendType;

@@ -158,10 +158,13 @@
             <ul class="list-unstyled admin-kv">
               <li><span>Analyze requests</span><span>{{stats.analyze_requests}}</span></li>
               <li><span>Search requests</span><span>{{stats.search_requests}}</span></li>
-              <li><span>Tokens issued</span><span>{{stats.tokens_issued}}</span></li>
+              <li><span>Auth tokens issued</span><span>{{stats.tokens_issued}}</span></li>
               <li><span>Pages indexed</span><span>{{stats.pages_indexed}}</span></li>
               <li><span>Pages skipped (thin content)</span><span>{{stats.pages_skipped}}</span></li>
               <li><span>Pages failed</span><span>{{stats.pages_failed}}</span></li>
+              <li><span>LLM prompt tokens</span><span>{{stats.llm_prompt_tokens}}</span></li>
+              <li><span>LLM completion tokens</span><span>{{stats.llm_completion_tokens}}</span></li>
+              <li><span>LLM cached tokens</span><span>{{stats.llm_cached_tokens}}</span></li>
             </ul>
             <div class="text-end mt-2">
               <form method="post" action="/api/admin/stats/reset"
