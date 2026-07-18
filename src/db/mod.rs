@@ -487,6 +487,20 @@ pub struct Settings {
     /// document's quality - penalizing on it conflates "hard to analyze"
     /// with "bad."
     pub ranking_weight_warnings: f64,
+    /// Weight on a flat penalty applied when `DocumentAnalysis.is_paywalled`
+    /// is `true` (see `pipeline::paywall_penalty`) - `0.0` (excluded) by
+    /// default like the other derived penalties above, so turning this on
+    /// is a deliberate admin choice made after watching how often
+    /// `is_paywalled` actually fires on real pages.
+    pub ranking_weight_paywall: f64,
+    /// Weight on a flat penalty applied when
+    /// `DocumentAnalysis.citation_count` is exactly `Some(0)` (see
+    /// `pipeline::low_citation_penalty`) - `0.0` by default. Deliberately
+    /// narrow (zero citations only, not "fewer than some number"): plenty
+    /// of legitimate content (opinion, personal essays, humor) cites
+    /// nothing and isn't worse for it, so this only fires on the one case
+    /// that's unambiguous either way.
+    pub ranking_weight_low_citations: f64,
     /// Whether the crawler bot's *regular* queue is paused. Mirrors
     /// `CrawlQueue::is_paused`, which is otherwise in-memory only and would
     /// silently reset to "running" on every restart/redeploy regardless of
@@ -626,6 +640,14 @@ pub struct Settings {
     /// Same idea as `show_badge_limitations`, for the derived
     /// warnings-penalty badge (see `pipeline::warnings_penalty`).
     pub show_badge_warnings: bool,
+    /// Whether a result card shows a "Paywall" badge when
+    /// `DocumentAnalysis.is_paywalled` is true. Unlike the other
+    /// `show_badge_*` toggles this doesn't render a number - just a flag,
+    /// and only when actually paywalled (no badge otherwise).
+    pub show_badge_paywall: bool,
+    /// Whether a result card shows a citation-count badge (see
+    /// `DocumentAnalysis.citation_count`) when that field is present.
+    pub show_badge_citations: bool,
     /// How many "Browse by type"/"Browse by topic" badges the landing page
     /// shows, most-common first - a display cap, not a corpus-wide limit
     /// (the full corpus is still fully searchable regardless of this
@@ -711,6 +733,8 @@ impl Default for Settings {
             ranking_weight_unsupported_claims_penalty: 1.5,
             ranking_weight_limitations: 0.0,
             ranking_weight_warnings: 0.0,
+            ranking_weight_paywall: 0.0,
+            ranking_weight_low_citations: 0.0,
             crawler_paused: false,
             priority_seed_mode: "off".to_string(),
             crawl_link_mode: "off".to_string(),
@@ -726,6 +750,8 @@ impl Default for Settings {
             show_badge_penalties: false,
             show_badge_limitations: false,
             show_badge_warnings: false,
+            show_badge_paywall: false,
+            show_badge_citations: false,
             max_displayed_types: 12,
             max_displayed_topics: 12,
             document_types: crate::models::default_document_types(),
@@ -939,6 +965,12 @@ impl Store {
             ranking_weight_warnings: doc
                 .get_f64("ranking_weight_warnings")
                 .unwrap_or(defaults.ranking_weight_warnings),
+            ranking_weight_paywall: doc
+                .get_f64("ranking_weight_paywall")
+                .unwrap_or(defaults.ranking_weight_paywall),
+            ranking_weight_low_citations: doc
+                .get_f64("ranking_weight_low_citations")
+                .unwrap_or(defaults.ranking_weight_low_citations),
             crawler_paused: doc.get_bool("crawler_paused").unwrap_or(defaults.crawler_paused),
             priority_seed_mode: doc
                 .get_str("priority_seed_mode")
@@ -978,6 +1010,12 @@ impl Store {
             show_badge_warnings: doc
                 .get_bool("show_badge_warnings")
                 .unwrap_or(defaults.show_badge_warnings),
+            show_badge_paywall: doc
+                .get_bool("show_badge_paywall")
+                .unwrap_or(defaults.show_badge_paywall),
+            show_badge_citations: doc
+                .get_bool("show_badge_citations")
+                .unwrap_or(defaults.show_badge_citations),
             max_displayed_types: doc
                 .get_i64("max_displayed_types")
                 .unwrap_or(defaults.max_displayed_types as i64)
@@ -1019,6 +1057,8 @@ impl Store {
                     "ranking_weight_unsupported_claims_penalty": settings.ranking_weight_unsupported_claims_penalty,
                     "ranking_weight_limitations": settings.ranking_weight_limitations,
                     "ranking_weight_warnings": settings.ranking_weight_warnings,
+                    "ranking_weight_paywall": settings.ranking_weight_paywall,
+                    "ranking_weight_low_citations": settings.ranking_weight_low_citations,
                     "crawler_paused": settings.crawler_paused,
                     "priority_seed_mode": &settings.priority_seed_mode,
                     "crawl_link_mode": &settings.crawl_link_mode,
@@ -1034,6 +1074,8 @@ impl Store {
                     "show_badge_penalties": settings.show_badge_penalties,
                     "show_badge_limitations": settings.show_badge_limitations,
                     "show_badge_warnings": settings.show_badge_warnings,
+                    "show_badge_paywall": settings.show_badge_paywall,
+                    "show_badge_citations": settings.show_badge_citations,
                     "max_displayed_types": settings.max_displayed_types as i64,
                     "max_displayed_topics": settings.max_displayed_topics as i64,
                     "document_types": settings.document_types.join(", "),
@@ -1219,6 +1261,34 @@ impl Store {
             .find_one(doc! { "url": url })
             .await
             .map_err(|e| format!("Failed to query page: {}", e))
+    }
+
+    /// Find an already-`indexed` page with the exact same title (case-
+    /// insensitive, whitespace-trimmed), excluding `exclude_url` itself -
+    /// used by `pipeline::near_duplicate_reason`'s title-based check.
+    /// Cheap - a single indexed field lookup, no embedding call - so unlike
+    /// the embeddings/LLM near-duplicate modes this runs unconditionally,
+    /// regardless of `Settings::near_duplicate_detection`. Deliberately
+    /// exact-match, not fuzzy: this catches identical syndicated titles
+    /// (the common case for reposted/scraped content), not near-misses,
+    /// keeping the false-positive rate low without needing a real text-
+    /// similarity dependency.
+    pub async fn find_url_with_title(&self, title: &str, exclude_url: &str) -> Result<Option<String>, String> {
+        let normalized = title.trim();
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+        let pattern = format!("^{}$", regex::escape(normalized));
+        let page = self
+            .pages
+            .find_one(doc! {
+                "title": { "$regex": &pattern, "$options": "i" },
+                "url": { "$ne": exclude_url },
+                "status": STATUS_INDEXED,
+            })
+            .await
+            .map_err(|e| format!("Failed to query page by title: {}", e))?;
+        Ok(page.map(|p| p.url))
     }
 
     /// Fetch every indexed page, no limit. Used for one-off admin operations

@@ -107,6 +107,8 @@ struct QualityDimensionsView {
     unsupported_claims_penalty: String,
     limitations_penalty: String,
     warnings_penalty: String,
+    paywall_penalty: String,
+    low_citation_penalty: String,
 }
 
 /// Builds the admin score badges for one result, per
@@ -158,6 +160,8 @@ fn build_admin_score(
                     ),
                     limitations_penalty: format!("{:.2}", crate::pipeline::limitations_penalty(analysis)),
                     warnings_penalty: format!("{:.2}", crate::pipeline::warnings_penalty(analysis)),
+                    paywall_penalty: format!("{:.2}", crate::pipeline::paywall_penalty(analysis)),
+                    low_citation_penalty: format!("{:.2}", crate::pipeline::low_citation_penalty(analysis)),
                 }),
             })
         }
@@ -193,6 +197,14 @@ struct QualityBadges {
     unsupported_claims_penalty: String,
     limitations_penalty: String,
     warnings_penalty: String,
+    /// Whether to show a "Paywall" flag badge - unlike the penalty badges
+    /// above this isn't a number, so it's a plain bool the template checks
+    /// alongside `show_badge_paywall` rather than always rendering.
+    is_paywalled: bool,
+    /// Formatted `DocumentAnalysis.citation_count`, or `None` when it isn't
+    /// set (pages analyzed before this field existed) - no badge to render
+    /// either way.
+    citation_count: Option<String>,
 }
 
 impl QualityBadges {
@@ -206,6 +218,8 @@ impl QualityBadges {
             unsupported_claims_penalty: format!("{:.2}", q.unsupported_claims_penalty.unwrap_or(0.0)),
             limitations_penalty: format!("{:.2}", crate::pipeline::limitations_penalty(analysis)),
             warnings_penalty: format!("{:.2}", crate::pipeline::warnings_penalty(analysis)),
+            is_paywalled: analysis.is_paywalled == Some(true),
+            citation_count: analysis.citation_count.map(|c| c.to_string()),
         }
     }
 }
@@ -294,10 +308,12 @@ struct UiTemplateData {
     show_badge_penalties: bool,
     show_badge_limitations: bool,
     show_badge_warnings: bool,
+    show_badge_paywall: bool,
+    show_badge_citations: bool,
     /// Whether the analysis-confidence badge should carry an expand/
     /// collapse arrow at all - true when at least one of
-    /// qualities/penalties/limitations/warnings is enabled, so there's
-    /// actually something for it to reveal.
+    /// qualities/penalties/limitations/warnings/paywall/citations is
+    /// enabled, so there's actually something for it to reveal.
     has_expandable_badges: bool,
     git_commit: String,
 }
@@ -434,7 +450,9 @@ pub async fn ui_handler(
     let has_expandable_badges = settings.show_badge_qualities
         || settings.show_badge_penalties
         || settings.show_badge_limitations
-        || settings.show_badge_warnings;
+        || settings.show_badge_warnings
+        || settings.show_badge_paywall
+        || settings.show_badge_citations;
 
     let data = UiTemplateData {
         query: trimmed,
@@ -454,6 +472,8 @@ pub async fn ui_handler(
         show_badge_penalties: settings.show_badge_penalties,
         show_badge_limitations: settings.show_badge_limitations,
         show_badge_warnings: settings.show_badge_warnings,
+        show_badge_paywall: settings.show_badge_paywall,
+        show_badge_citations: settings.show_badge_citations,
         has_expandable_badges,
         git_commit: state.config.git_commit.clone(),
     };
@@ -501,6 +521,8 @@ mod tests {
             show_badge_penalties: false,
             show_badge_limitations: false,
             show_badge_warnings: false,
+            show_badge_paywall: false,
+            show_badge_citations: false,
             has_expandable_badges: false,
             git_commit: "test".to_string(),
         }
@@ -612,6 +634,8 @@ mod tests {
             show_badge_penalties: false,
             show_badge_limitations: false,
             show_badge_warnings: false,
+            show_badge_paywall: false,
+            show_badge_citations: false,
             has_expandable_badges: false,
             git_commit: "test".to_string(),
         };
@@ -644,6 +668,8 @@ mod tests {
             show_badge_penalties: false,
             show_badge_limitations: false,
             show_badge_warnings: false,
+            show_badge_paywall: false,
+            show_badge_citations: false,
             has_expandable_badges: false,
             git_commit: "test".to_string(),
         };
@@ -696,6 +722,8 @@ mod tests {
                     unsupported_claims_penalty: "0.00".to_string(),
                     limitations_penalty: "0.00".to_string(),
                     warnings_penalty: "0.00".to_string(),
+                    is_paywalled: false,
+                    citation_count: None,
                 },
                 admin_score: None,
             }],
@@ -708,6 +736,8 @@ mod tests {
             show_badge_penalties: false,
             show_badge_limitations: false,
             show_badge_warnings: false,
+            show_badge_paywall: false,
+            show_badge_citations: false,
             has_expandable_badges: true,
             git_commit: "test".to_string(),
         };
@@ -755,6 +785,8 @@ mod tests {
                 unsupported_claims_penalty: "0.00".to_string(),
                 limitations_penalty: "0.00".to_string(),
                 warnings_penalty: "0.00".to_string(),
+                is_paywalled: false,
+                citation_count: None,
             },
             admin_score: None,
         }];

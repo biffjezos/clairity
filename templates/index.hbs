@@ -124,6 +124,16 @@
                         {{#if ../show_badge_warnings}}
                           <span class="badge badge-confidence me-1" title="Derived from list length, not LLM-judged">warnings {{this.quality_badges.warnings_penalty}}</span>
                         {{/if}}
+                        {{#if ../show_badge_paywall}}
+                          {{#if this.quality_badges.is_paywalled}}
+                            <span class="badge badge-confidence me-1">Paywall</span>
+                          {{/if}}
+                        {{/if}}
+                        {{#if ../show_badge_citations}}
+                          {{#if this.quality_badges.citation_count}}
+                            <span class="badge badge-confidence me-1">citations {{this.quality_badges.citation_count}}</span>
+                          {{/if}}
+                        {{/if}}
                       </div>
                     {{/if}}
                     {{#if this.admin_score}}
@@ -146,6 +156,8 @@
                           <span class="badge badge-confidence me-1">unsupported {{this.admin_score.quality_dimensions.unsupported_claims_penalty}}</span>
                           <span class="badge badge-confidence me-1" title="Derived from list length, not LLM-judged">limitations (derived) {{this.admin_score.quality_dimensions.limitations_penalty}}</span>
                           <span class="badge badge-confidence me-1" title="Derived from list length, not LLM-judged">warnings (derived) {{this.admin_score.quality_dimensions.warnings_penalty}}</span>
+                          <span class="badge badge-confidence me-1" title="Derived from is_paywalled, not LLM-judged">paywall (derived) {{this.admin_score.quality_dimensions.paywall_penalty}}</span>
+                          <span class="badge badge-confidence me-1" title="Derived from citation_count, not LLM-judged">low citations (derived) {{this.admin_score.quality_dimensions.low_citation_penalty}}</span>
                         {{/if}}
                       </div>
                     {{/if}}

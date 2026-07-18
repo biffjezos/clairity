@@ -996,6 +996,8 @@ pub async fn admin_search_handler(State(state): State<SharedState>) -> impl Into
         "ranking_weight_unsupported_claims_penalty": settings.ranking_weight_unsupported_claims_penalty,
         "ranking_weight_limitations": settings.ranking_weight_limitations,
         "ranking_weight_warnings": settings.ranking_weight_warnings,
+        "ranking_weight_paywall": settings.ranking_weight_paywall,
+        "ranking_weight_low_citations": settings.ranking_weight_low_citations,
         "type_options": type_options,
         "topic_options": topic_options,
         "env_semantic_search_enabled": state.semantic.is_some(),
@@ -1155,6 +1157,10 @@ pub struct SearchSettingsForm {
     pub ranking_weight_unsupported_claims_penalty: f64,
     pub ranking_weight_limitations: f64,
     pub ranking_weight_warnings: f64,
+    #[serde(default)]
+    pub ranking_weight_paywall: f64,
+    #[serde(default)]
+    pub ranking_weight_low_citations: f64,
 }
 
 /// Every value submitted for `key` in a `application/x-www-form-urlencoded`
@@ -1233,6 +1239,8 @@ pub async fn update_search_settings_handler(
             form.ranking_weight_unsupported_claims_penalty;
         settings.ranking_weight_limitations = form.ranking_weight_limitations;
         settings.ranking_weight_warnings = form.ranking_weight_warnings;
+        settings.ranking_weight_paywall = form.ranking_weight_paywall;
+        settings.ranking_weight_low_citations = form.ranking_weight_low_citations;
         settings.search_focus_types = focus_types
             .into_iter()
             .map(|s| s.trim().to_lowercase())
@@ -1251,7 +1259,7 @@ pub async fn update_search_settings_handler(
                 "(admin)",
                 "search settings updated",
                 Some(format!(
-                    "search_mode={}, semantic_min_similarity={}, keyword_min_score={}, quality_ranking_enabled={}, ranking_strategy={}, ranking_quality_influence={}, ranking_weights=[answer={}, evidence={}, solving={}, unanswered={}, unsupported={}, limitations={}, warnings={}], search_focus_types={:?}, search_focus_topics={:?}",
+                    "search_mode={}, semantic_min_similarity={}, keyword_min_score={}, quality_ranking_enabled={}, ranking_strategy={}, ranking_quality_influence={}, ranking_weights=[answer={}, evidence={}, solving={}, unanswered={}, unsupported={}, limitations={}, warnings={}, paywall={}, low_citations={}], search_focus_types={:?}, search_focus_topics={:?}",
                     settings.search_mode,
                     settings.semantic_min_similarity,
                     settings.keyword_min_score,
@@ -1265,6 +1273,8 @@ pub async fn update_search_settings_handler(
                     settings.ranking_weight_unsupported_claims_penalty,
                     settings.ranking_weight_limitations,
                     settings.ranking_weight_warnings,
+                    settings.ranking_weight_paywall,
+                    settings.ranking_weight_low_citations,
                     settings.search_focus_types,
                     settings.search_focus_topics,
                 )),
@@ -1297,6 +1307,10 @@ pub struct UiSettingsForm {
     pub show_badge_limitations: bool,
     #[serde(default)]
     pub show_badge_warnings: bool,
+    #[serde(default)]
+    pub show_badge_paywall: bool,
+    #[serde(default)]
+    pub show_badge_citations: bool,
     pub max_displayed_types: usize,
     pub max_displayed_topics: usize,
     #[serde(default)]
@@ -1323,6 +1337,8 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
         "show_badge_penalties": settings.show_badge_penalties,
         "show_badge_limitations": settings.show_badge_limitations,
         "show_badge_warnings": settings.show_badge_warnings,
+        "show_badge_paywall": settings.show_badge_paywall,
+        "show_badge_citations": settings.show_badge_citations,
         "max_displayed_types": settings.max_displayed_types,
         "max_displayed_topics": settings.max_displayed_topics,
         "admin_score_display_is_off": settings.admin_score_display != "combined" && settings.admin_score_display != "per_dimension",
@@ -1357,6 +1373,8 @@ pub async fn update_ui_settings_handler(
         settings.show_badge_penalties = form.show_badge_penalties;
         settings.show_badge_limitations = form.show_badge_limitations;
         settings.show_badge_warnings = form.show_badge_warnings;
+        settings.show_badge_paywall = form.show_badge_paywall;
+        settings.show_badge_citations = form.show_badge_citations;
         settings.max_displayed_types = form.max_displayed_types;
         settings.max_displayed_topics = form.max_displayed_topics;
         settings.admin_score_display = match form.admin_score_display.as_str() {
@@ -1373,7 +1391,7 @@ pub async fn update_ui_settings_handler(
                 "(admin)",
                 "UI settings updated",
                 Some(format!(
-                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}], max_displayed_types={}, max_displayed_topics={}, admin_score_display={}",
+                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}, paywall={}, citations={}], max_displayed_types={}, max_displayed_topics={}, admin_score_display={}",
                     settings.show_badge_type,
                     settings.show_badge_topic,
                     settings.show_badge_confidence,
@@ -1381,6 +1399,8 @@ pub async fn update_ui_settings_handler(
                     settings.show_badge_penalties,
                     settings.show_badge_limitations,
                     settings.show_badge_warnings,
+                    settings.show_badge_paywall,
+                    settings.show_badge_citations,
                     settings.max_displayed_types,
                     settings.max_displayed_topics,
                     settings.admin_score_display,
