@@ -232,6 +232,21 @@
             </div>
           </div>
 
+          <hr class="my-3">
+
+          <label for="document-types" class="form-label hero-tagline small mb-1 d-block">
+            Document types <a href="/admin/handbook#crawler-document-types" class="text-muted">(?)</a>
+            <span class="text-muted">(comma-separated; sent to the LLM as the allowed values for the "type" field)</span>
+          </label>
+          <input type="text" id="document-types" name="document_types"
+                 class="form-control form-control-sm mb-1" placeholder="e.g. news, blog, tutorial"
+                 value="{{document_types}}">
+          <p class="hero-tagline small mb-3">
+            Only affects future analyses - pages already indexed keep whatever type they were
+            assigned under the list in effect at the time. Leaving this blank on save keeps the
+            current list (it never saves as empty).
+          </p>
+
           <button class="btn btn-search btn-sm" type="submit">Save crawler settings</button>
         </form>
       </div>

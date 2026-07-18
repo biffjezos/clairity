@@ -531,6 +531,7 @@ pub async fn analyze_handler(
     state.events.push(event_subject.as_str(), "analyzing", None);
     let analysis_config = crate::models::AnalysisConfig {
         detect_aggregator_pages: matches!(settings.near_duplicate_detection.as_str(), "llm" | "both"),
+        document_types: settings.document_types.clone(),
         ..request.analysis.clone()
     };
     let outcome = match pipeline::run_analysis(&state.config.llm, &cleaned_document, &analysis_config).await

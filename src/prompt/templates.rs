@@ -12,7 +12,7 @@ Return a JSON object with this structure:
 {
   "title": "Main title or headline (null if none)",
   "summary": "Concise 1-3 sentence summary",
-  "type": "One of: news, blog, tutorial, opinion, research, faq, other, or null",
+  "type": "One of: {document_types}, or null",
   "topic": "Primary topic in a couple words (e.g., technology, finance, health) or null",
   "language": "The document's primary language as a lowercase ISO 639-1 code (e.g. \"en\", \"de\", \"fr\") or null if it can't be determined",
   "promotional": "true if the document's primary purpose is promoting a product, service, book, business, or affiliate offer rather than informing objectively; false otherwise",
@@ -63,12 +63,15 @@ Return a JSON object with this structure:
 const AGGREGATOR_FIELD: &str = r#",
   "is_aggregator": "true if this page reads as one entry pulled from a larger listicle/roundup/directory of many similar items (a book/product summary, or an excerpt that's abrupt, incomplete, or framed as one item of a ranked collection) - even if the surrounding list itself wasn't captured in what you're reading. Different from is_overview_page: an aggregator entry can have substantial text of its own, it's just fundamentally one item from a larger collection rather than a standalone piece. false otherwise""#;
 
-/// Build the full schema JSON text sent to the LLM - `SCHEMA_BODY` plus,
-/// only when `include_aggregator_field` is true, `AGGREGATOR_FIELD`, plus
-/// the top-level closing brace neither constant includes on its own.
-pub fn schema_json(include_aggregator_field: bool) -> String {
+/// Build the full schema JSON text sent to the LLM - `SCHEMA_BODY` (with its
+/// `{document_types}` placeholder filled in from `document_types` - see
+/// `AnalysisConfig::document_types`/`Settings::document_types`) plus, only
+/// when `include_aggregator_field` is true, `AGGREGATOR_FIELD`, plus the
+/// top-level closing brace neither constant includes on its own.
+pub fn schema_json(include_aggregator_field: bool, document_types: &[String]) -> String {
     let extra = if include_aggregator_field { AGGREGATOR_FIELD } else { "" };
-    format!("{}{}\n}}\n", SCHEMA_BODY, extra)
+    let body = SCHEMA_BODY.replace("{document_types}", &document_types.join(", "));
+    format!("{}{}\n}}\n", body, extra)
 }
 
 /// The instructions for the prompt.
@@ -138,17 +141,30 @@ mod tests {
         serde_json::from_str(&schema[object_start..]).expect("schema object should be valid JSON")
     }
 
+    fn sample_document_types() -> Vec<String> {
+        vec!["news".to_string(), "blog".to_string(), "tutorial".to_string()]
+    }
+
     #[test]
     fn schema_json_without_aggregator_field_is_valid_json_and_excludes_the_field() {
-        let schema = schema_json(false);
+        let schema = schema_json(false, &sample_document_types());
         assert!(!schema.contains("is_aggregator"));
         parse_object(&schema);
     }
 
     #[test]
     fn schema_json_with_aggregator_field_is_valid_json_and_includes_the_field() {
-        let schema = schema_json(true);
+        let schema = schema_json(true, &sample_document_types());
         let parsed = parse_object(&schema);
         assert_eq!(parsed["is_aggregator"].as_str().map(|s| !s.is_empty()), Some(true));
+    }
+
+    #[test]
+    fn schema_json_substitutes_document_types_into_the_type_field() {
+        let schema = schema_json(false, &sample_document_types());
+        let parsed = parse_object(&schema);
+        let type_desc = parsed["type"].as_str().expect("type description should be a string");
+        assert!(type_desc.contains("news, blog, tutorial"));
+        assert!(!type_desc.contains("{document_types}"));
     }
 }

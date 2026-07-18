@@ -73,6 +73,7 @@ fn test_prompt_builder() {
         output_format: "json".to_string(),
         filter: None,
         detect_aggregator_pages: false,
+        document_types: clairity::models::default_document_types(),
     };
 
     let prompt = prompt_builder.build_prompt(&doc, &config);
