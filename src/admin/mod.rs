@@ -69,6 +69,12 @@ impl RequestStats {
         self.pages_skipped.store(snapshot.pages_skipped, Ordering::Relaxed);
         self.pages_failed.store(snapshot.pages_failed, Ordering::Relaxed);
     }
+
+    /// Zero every counter - an admin-triggered reset (see
+    /// `admin::reset_stats_handler`), not something that happens on its own.
+    pub fn reset(&self) {
+        self.restore(&RequestStatsSnapshot::default());
+    }
 }
 
 /// How often to flush the in-memory counters to the database.

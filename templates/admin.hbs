@@ -103,26 +103,23 @@
       <div class="col-md-6">
         <div class="card h-100">
           <div class="card-body">
-            <h6 class="card-subtitle mb-3">Database</h6>
+            <h6 class="card-subtitle mb-3">
+              Database <a href="/admin/handbook#admin-overview-database" class="text-muted">(?)</a>
+            </h6>
             <ul class="list-unstyled admin-kv">
               <li><span>Configured</span><span>{{#if db_configured}}yes{{else}}no{{/if}}</span></li>
               <li><span>Total documents</span><span>{{total_document_count}}</span></li>
               <li><span>Usable (indexed, searchable)</span><span>{{usable_document_count}}</span></li>
             </ul>
-            <p class="hero-tagline small mb-0 mt-2">
-              "Total documents" includes every stored page, including <code>link_only</code> ones (kept
-              only for their links - overview/list pages, titleless pages, or a filtered-out language).
-              "Usable" is what search actually draws from. MAX_INDEXED_PAGES currently counts
-              {{#if count_usable_only}}only usable documents{{else}}every stored document (change this
-              on the <a href="/admin/crawler">crawler page</a>){{/if}}.
-            </p>
           </div>
         </div>
       </div>
       <div class="col-md-6">
         <div class="card h-100">
           <div class="card-body">
-            <h6 class="card-subtitle mb-3">Crawler</h6>
+            <h6 class="card-subtitle mb-3">
+              Crawler <a href="/admin/handbook#admin-overview-crawler" class="text-muted">(?)</a>
+            </h6>
             <ul class="list-unstyled admin-kv">
               <li><span>Enabled</span><span>{{crawler_enabled}}</span></li>
               <li><span>Status</span><span>{{#if crawler_paused}}paused{{else}}running{{/if}}</span></li>
@@ -148,15 +145,6 @@
                 <button class="btn btn-search btn-sm" type="submit">Rebuild queue from index</button>
               </form>
             </div>
-            <p class="hero-tagline small mb-0 mt-2">
-              Pausing freezes the <em>regular</em> queue in place - nothing is lost, the bot just stops
-              dequeuing from it until resumed. The priority queue is unaffected either way: an
-              admin-prioritized seed still gets crawled even while paused, and once it's done the bot goes
-              back to doing nothing - it never spills into the regular queue on its own. Rebuilding
-              re-seeds the queue from links already found on indexed pages - use after a restart instead
-              of manually re-running /analyze. Seeding new URLs, priority mode, and other settings live on
-              the <a href="/admin/crawler">crawler page</a>.
-            </p>
           </div>
         </div>
       </div>
@@ -175,7 +163,12 @@
               <li><span>Pages skipped (thin content)</span><span>{{stats.pages_skipped}}</span></li>
               <li><span>Pages failed</span><span>{{stats.pages_failed}}</span></li>
             </ul>
-            <p class="hero-tagline small mb-0 mt-2">Persisted - survives a restart.</p>
+            <div class="text-end mt-2">
+              <form method="post" action="/api/admin/stats/reset"
+                    onsubmit="return confirm('Reset all request counters to zero? This cannot be undone.');">
+                <button class="btn btn-outline-danger btn-sm" type="submit">Reset counters</button>
+              </form>
+            </div>
           </div>
         </div>
       </div>
@@ -222,12 +215,9 @@
 
     <div class="card mb-4 border-danger">
       <div class="card-body">
-        <h6 class="card-subtitle mb-3 text-danger">Danger zone</h6>
-        <p class="hero-tagline small">
-          Permanently deletes every indexed page, resets the crawl queue, and (if semantic search is
-          configured) wipes its vector index too. There is no undo - the crawler will start
-          re-discovering pages from scratch on its next tick.
-        </p>
+        <h6 class="card-subtitle mb-3 text-danger">
+          Danger zone <a href="/admin/handbook#admin-overview-danger-zone" class="text-muted">(?)</a>
+        </h6>
         <form method="post" action="/api/admin/index/delete-all"
               onsubmit="return confirm('Delete the entire index? This cannot be undone.');">
           <button class="btn btn-outline-danger btn-sm" type="submit">Delete entire index</button>

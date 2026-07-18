@@ -136,31 +136,6 @@
                         {{/if}}
                       </div>
                     {{/if}}
-                    {{#if this.admin_score}}
-                      <div class="mb-2">
-                        <span class="badge badge-confidence me-1">relevance {{this.admin_score.relevance_score}}</span>
-                        {{#if this.admin_score.keyword_score}}
-                          <span class="badge badge-confidence me-1" title="Raw MongoDB textScore - compare against the keyword_min_score floor on /admin/search">keyword score {{this.admin_score.keyword_score}}</span>
-                        {{/if}}
-                        {{#if this.admin_score.semantic_similarity}}
-                          <span class="badge badge-confidence me-1" title="Raw Qdrant cosine similarity - compare against the semantic_min_similarity floor on /admin/search">semantic sim. {{this.admin_score.semantic_similarity}}</span>
-                        {{/if}}
-                        {{#if this.admin_score.quality_combined}}
-                          <span class="badge badge-confidence me-1">quality {{this.admin_score.quality_combined}}</span>
-                        {{/if}}
-                        {{#if this.admin_score.quality_dimensions}}
-                          <span class="badge badge-confidence me-1">answer {{this.admin_score.quality_dimensions.answer_quality}}</span>
-                          <span class="badge badge-confidence me-1">evidence {{this.admin_score.quality_dimensions.evidence_quality}}</span>
-                          <span class="badge badge-confidence me-1">solving {{this.admin_score.quality_dimensions.solving_quality}}</span>
-                          <span class="badge badge-confidence me-1">unanswered {{this.admin_score.quality_dimensions.unanswered_penalty}}</span>
-                          <span class="badge badge-confidence me-1">unsupported {{this.admin_score.quality_dimensions.unsupported_claims_penalty}}</span>
-                          <span class="badge badge-confidence me-1" title="Derived from list length, not LLM-judged">limitations (derived) {{this.admin_score.quality_dimensions.limitations_penalty}}</span>
-                          <span class="badge badge-confidence me-1" title="Derived from list length, not LLM-judged">warnings (derived) {{this.admin_score.quality_dimensions.warnings_penalty}}</span>
-                          <span class="badge badge-confidence me-1" title="Derived from is_paywalled, not LLM-judged">paywall (derived) {{this.admin_score.quality_dimensions.paywall_penalty}}</span>
-                          <span class="badge badge-confidence me-1" title="Derived from citation_count, not LLM-judged">low citations (derived) {{this.admin_score.quality_dimensions.low_citation_penalty}}</span>
-                        {{/if}}
-                      </div>
-                    {{/if}}
                     <p class="card-text">{{this.summary}}</p>
 
                     <div class="detail-badges mb-2">

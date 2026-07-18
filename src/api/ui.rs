@@ -5,7 +5,7 @@
 
 use axum::{
     extract::{Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, StatusCode},
     response::{Html, IntoResponse},
 };
 use serde::{Deserialize, Serialize};
@@ -74,120 +74,11 @@ fn detail_sections(analysis: &DocumentAnalysis) -> Vec<DetailSection> {
     ]
 }
 
-/// Score detail on a result card, only ever populated for an admin-session
-/// request (see `is_admin_request`) with `Settings.admin_score_display` set
-/// to something other than `"off"` - `None` otherwise, which the template
-/// treats as "render nothing".
-#[derive(Debug, Clone, Serialize)]
-struct AdminScoreDisplay {
-    relevance_score: String,
-    /// Raw MongoDB `textScore`, if this result came from keyword search
-    /// (`StoredPage::score`) - shown alongside `semantic_similarity` so an
-    /// admin can calibrate `Settings.keyword_min_score` the same way that
-    /// setting's own doc comment recommends. `None` for a semantic-only
-    /// match, or a keyword match that came from the substring fallback
-    /// (which has no comparable score - see `Store::substring_search`).
-    keyword_score: Option<String>,
-    /// Raw Qdrant cosine similarity, if this result came from semantic
-    /// search (see `pipeline::ScoredPage::semantic_similarity`) - shown
-    /// regardless of `"combined"` vs `"per_dimension"`, since it's a
-    /// relevance signal, not a quality one. `None` (nothing rendered) for a
-    /// keyword-only match, not to be confused with a real `0.0` score.
-    semantic_similarity: Option<String>,
-    quality_combined: Option<String>,
-    quality_dimensions: Option<QualityDimensionsView>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct QualityDimensionsView {
-    answer_quality: String,
-    evidence_quality: String,
-    solving_quality: String,
-    unanswered_penalty: String,
-    unsupported_claims_penalty: String,
-    limitations_penalty: String,
-    warnings_penalty: String,
-    paywall_penalty: String,
-    low_citation_penalty: String,
-}
-
-/// Builds the admin score badges for one result, per
-/// `Settings.admin_score_display`. Returns `None` for `"off"` (or any other
-/// unrecognized value). `"combined"` shows the actual *weighted* quality
-/// total that drove ranking (`pipeline::weighted_quality_score`, using
-/// `settings`'s current `ranking_weight_*` fields) - not `Quality::total()`,
-/// which is the fixed unweighted number used for corpus-wide insight
-/// instead of ranking. `"per_dimension"` shows each raw (unweighted)
-/// dimension value, including the two derived ones
-/// (`limitations_penalty`/`warnings_penalty`) - an admin reads those
-/// alongside the weights on the settings page, rather than this view
-/// pre-multiplying them.
-fn build_admin_score(
-    scored: &crate::pipeline::ScoredPage,
-    mode: &str,
-    settings: &crate::db::Settings,
-) -> Option<AdminScoreDisplay> {
-    let relevance_score = format!("{:.4}", scored.relevance_score);
-    let keyword_score = scored.page.score.map(|s| format!("{:.3}", s));
-    let semantic_similarity = scored.semantic_similarity.map(|s| format!("{:.3}", s));
-    match mode {
-        "combined" => {
-            let weighted = crate::pipeline::weighted_quality_score(&scored.page.analysis, settings);
-            Some(AdminScoreDisplay {
-                relevance_score,
-                keyword_score,
-                semantic_similarity,
-                quality_combined: Some(format!("{:.2}", weighted)),
-                quality_dimensions: None,
-            })
-        }
-        "per_dimension" => {
-            let analysis = &scored.page.analysis;
-            let q = &analysis.quality;
-            Some(AdminScoreDisplay {
-                relevance_score,
-                keyword_score,
-                semantic_similarity,
-                quality_combined: None,
-                quality_dimensions: Some(QualityDimensionsView {
-                    answer_quality: format!("{:.2}", q.answer_quality.unwrap_or(0.0)),
-                    evidence_quality: format!("{:.2}", q.evidence_quality.unwrap_or(0.0)),
-                    solving_quality: format!("{:.2}", q.solving_quality.unwrap_or(0.0)),
-                    unanswered_penalty: format!("{:.2}", q.unanswered_penalty.unwrap_or(0.0)),
-                    unsupported_claims_penalty: format!(
-                        "{:.2}",
-                        q.unsupported_claims_penalty.unwrap_or(0.0)
-                    ),
-                    limitations_penalty: format!("{:.2}", crate::pipeline::limitations_penalty(analysis)),
-                    warnings_penalty: format!("{:.2}", crate::pipeline::warnings_penalty(analysis)),
-                    paywall_penalty: format!("{:.2}", crate::pipeline::paywall_penalty(analysis)),
-                    low_citation_penalty: format!("{:.2}", crate::pipeline::low_citation_penalty(analysis)),
-                }),
-            })
-        }
-        _ => None,
-    }
-}
-
-/// Whether this request carries a valid admin session cookie - the same
-/// check `middleware::require_admin_auth` makes, but non-blocking: the
-/// public search page renders either way, this only gates whether
-/// admin-only score badges are attached to the results.
-fn is_admin_request(state: &SharedState, headers: &HeaderMap) -> bool {
-    crate::admin::session_token_from_cookie(headers)
-        .map(|token| state.admin_sessions.is_valid(&token))
-        .unwrap_or(false)
-}
-
 /// Quality-dimension values for a result card's visitor-facing badges (see
 /// `Settings.show_badge_qualities`/`show_badge_penalties`/
 /// `show_badge_limitations`/`show_badge_warnings`) - always built, since
 /// which of these actually render is a template-level decision driven by
-/// those settings, not something computed per-result. Distinct from
-/// `QualityDimensionsView` (the admin-only debug display): that one is
-/// gated by an admin session cookie and shows the same numbers under a
-/// "raw ranking data" framing; this one is content, shown to any visitor
-/// the admin has opted to show it to.
+/// those settings, not something computed per-result.
 #[derive(Debug, Clone, Serialize)]
 struct QualityBadges {
     answer_quality: String,
@@ -235,8 +126,6 @@ struct UiResult {
     authors: Option<String>,
     detail_sections: Vec<DetailSection>,
     quality_badges: QualityBadges,
-    #[serde(default)]
-    admin_score: Option<AdminScoreDisplay>,
 }
 
 impl From<StoredPage> for UiResult {
@@ -257,7 +146,6 @@ impl From<StoredPage> for UiResult {
             },
             detail_sections: detail_sections(&page.analysis),
             quality_badges: QualityBadges::from_analysis(&page.analysis),
-            admin_score: None,
         }
     }
 }
@@ -348,7 +236,6 @@ pub async fn bootstrap_js_handler() -> impl IntoResponse {
 pub async fn ui_handler(
     State(state): State<SharedState>,
     Query(params): Query<UiQuery>,
-    headers: HeaderMap,
 ) -> impl IntoResponse {
     let query = params.q.unwrap_or_default();
     let trimmed = query.trim().to_string();
@@ -393,7 +280,6 @@ pub async fn ui_handler(
                 Err(e) => eprintln!("UI type browse failed: {}", e),
             }
         } else if !trimmed.is_empty() {
-            let is_admin = is_admin_request(&state, &headers);
             match crate::pipeline::hybrid_search(
                 db,
                 state.semantic.as_ref(),
@@ -406,14 +292,7 @@ pub async fn ui_handler(
                 Ok(scored_pages) => {
                     results = scored_pages
                         .into_iter()
-                        .map(|scored| {
-                            let admin_score = is_admin
-                                .then(|| build_admin_score(&scored, &settings.admin_score_display, &settings))
-                                .flatten();
-                            let mut result = UiResult::from(scored.page);
-                            result.admin_score = admin_score;
-                            result
-                        })
+                        .map(|scored| UiResult::from(scored.page))
                         .collect();
                 }
                 Err(e) => eprintln!("UI search failed: {}", e),
@@ -528,92 +407,6 @@ mod tests {
         }
     }
 
-    fn scored_page(quality: crate::models::Quality) -> crate::pipeline::ScoredPage {
-        use crate::models::DocumentAnalysis;
-        crate::pipeline::ScoredPage {
-            page: StoredPage {
-                url: "https://example.com".to_string(),
-                title: None,
-                summary: None,
-                r#type: None,
-                topic: None,
-                questions: vec![],
-                answers: vec![],
-                claims: vec![],
-                word_count: None,
-                reasoning_model: None,
-                analysis: DocumentAnalysis {
-                    quality,
-                    ..Default::default()
-                },
-                internal_links: vec![],
-                external_links: vec![],
-                fetched_at: chrono::Utc::now(),
-                status: crate::db::STATUS_INDEXED.to_string(),
-                score: None,
-            },
-            relevance_score: 0.0164,
-            final_score: 0.0201,
-            semantic_similarity: Some(0.62),
-        }
-    }
-
-    #[test]
-    fn build_admin_score_is_none_when_display_is_off() {
-        let settings = crate::db::Settings::default();
-        assert!(build_admin_score(&scored_page(Default::default()), "off", &settings).is_none());
-        assert!(build_admin_score(&scored_page(Default::default()), "unrecognized", &settings).is_none());
-    }
-
-    #[test]
-    fn build_admin_score_combined_shows_relevance_and_weighted_quality_total() {
-        let quality = crate::models::Quality {
-            answer_quality: Some(0.5),
-            evidence_quality: Some(0.5),
-            ..Default::default()
-        };
-        let settings = crate::db::Settings::default();
-        let score = build_admin_score(&scored_page(quality), "combined", &settings).unwrap();
-        assert_eq!(score.relevance_score, "0.0164");
-        // 0.5 * answer weight (1.0) + 0.5 * evidence weight (1.5) = 1.25 -
-        // the default weights aren't flat, see Settings::ranking_weight_*.
-        assert_eq!(score.quality_combined, Some("1.25".to_string()));
-        assert!(score.quality_dimensions.is_none());
-    }
-
-    #[test]
-    fn build_admin_score_combined_reflects_ranking_weights_not_the_flat_total() {
-        let quality = crate::models::Quality {
-            answer_quality: Some(0.5),
-            evidence_quality: Some(0.5),
-            ..Default::default()
-        };
-        let settings = crate::db::Settings {
-            ranking_weight_evidence_quality: 0.0,
-            ..Default::default()
-        };
-        let score = build_admin_score(&scored_page(quality), "combined", &settings).unwrap();
-        assert_eq!(score.quality_combined, Some("0.50".to_string()));
-    }
-
-    #[test]
-    fn build_admin_score_per_dimension_shows_each_dimension_not_the_total() {
-        let quality = crate::models::Quality {
-            answer_quality: Some(0.5),
-            unsupported_claims_penalty: Some(-0.25),
-            ..Default::default()
-        };
-        let settings = crate::db::Settings::default();
-        let score = build_admin_score(&scored_page(quality), "per_dimension", &settings).unwrap();
-        assert!(score.quality_combined.is_none());
-        let dims = score.quality_dimensions.unwrap();
-        assert_eq!(dims.answer_quality, "0.50");
-        assert_eq!(dims.unsupported_claims_penalty, "-0.25");
-        assert_eq!(dims.evidence_quality, "0.00");
-        assert_eq!(dims.limitations_penalty, "0.00");
-        assert_eq!(dims.warnings_penalty, "0.00");
-    }
-
     #[test]
     fn renders_landing_state_without_db() {
         let data = UiTemplateData {
@@ -725,7 +518,6 @@ mod tests {
                     is_paywalled: false,
                     citation_count: None,
                 },
-                admin_score: None,
             }],
             topic_badges: vec![],
             type_badges: vec![],
@@ -788,7 +580,6 @@ mod tests {
                 is_paywalled: false,
                 citation_count: None,
             },
-            admin_score: None,
         }];
 
         let html = registry().render("index", &data).unwrap();
@@ -832,7 +623,6 @@ mod tests {
                 is_paywalled: false,
                 citation_count: None,
             },
-            admin_score: None,
         }];
 
         let html = registry().render("index", &data).unwrap();

@@ -382,11 +382,9 @@ pub struct Settings {
     /// "boundary" even though the topics have nothing to do with each
     /// other). Only applies to the semantic side; keyword matches are
     /// unaffected. `0.4` is a reasoned starting point, not something
-    /// empirically tuned against any specific corpus or embedding model -
-    /// watch the raw similarity Qdrant returns via
-    /// `Settings.admin_score_display` and adjust from there. `0.0` disables
-    /// filtering entirely (every candidate Qdrant returns is kept, the
-    /// pre-existing behavior).
+    /// empirically tuned against any specific corpus or embedding model.
+    /// `0.0` disables filtering entirely (every candidate Qdrant returns is
+    /// kept, the pre-existing behavior).
     pub semantic_min_similarity: f64,
     /// Minimum MongoDB `$text` relevance score (`textScore`, via
     /// `Store::text_search`) a keyword candidate must clear to be
@@ -635,19 +633,8 @@ pub struct Settings {
     /// `topic` is often a comma-separated list (e.g. "economics,
     /// capitalism") - a page matches if any of its topics is in this list.
     pub search_focus_topics: Vec<String>,
-    /// Whether (and how much) score detail is shown on search result cards
-    /// when the requester holds a valid admin session cookie - never shown
-    /// to an anonymous visitor regardless of this setting. `"off"` (the
-    /// default): no score info. `"combined"`: relevance (RRF) score plus
-    /// the single blended quality total. `"per_dimension"`: relevance score
-    /// plus each of the five `Quality` dimensions individually.
-    pub admin_score_display: String,
     /// The following `show_badge_*` fields control which badges appear on
-    /// search result cards for **every visitor**, not just an admin - this
-    /// is a content/display decision distinct from `admin_score_display`
-    /// above (which is a debug view of raw ranking numbers, gated by an
-    /// admin session cookie, and never shown to a regular visitor
-    /// regardless of these settings).
+    /// search result cards for **every visitor**, not just an admin.
     ///
     /// `show_badge_type`/`show_badge_topic`/`show_badge_confidence` (each
     /// `true` by default, preserving the original always-on behavior):
@@ -778,7 +765,6 @@ impl Default for Settings {
             near_duplicate_similarity_threshold: 0.95,
             search_focus_types: Vec::new(),
             search_focus_topics: Vec::new(),
-            admin_score_display: "off".to_string(),
             show_badge_type: true,
             show_badge_topic: true,
             show_badge_confidence: true,
@@ -1044,10 +1030,6 @@ impl Store {
                 .unwrap_or(defaults.near_duplicate_similarity_threshold),
             search_focus_types,
             search_focus_topics,
-            admin_score_display: doc
-                .get_str("admin_score_display")
-                .map(|s| s.to_string())
-                .unwrap_or(defaults.admin_score_display),
             show_badge_type: doc.get_bool("show_badge_type").unwrap_or(defaults.show_badge_type),
             show_badge_topic: doc.get_bool("show_badge_topic").unwrap_or(defaults.show_badge_topic),
             show_badge_confidence: doc
@@ -1126,7 +1108,6 @@ impl Store {
                     "near_duplicate_similarity_threshold": settings.near_duplicate_similarity_threshold,
                     "search_focus_types": settings.search_focus_types.join(", "),
                     "search_focus_topics": settings.search_focus_topics.join(", "),
-                    "admin_score_display": &settings.admin_score_display,
                     "show_badge_type": settings.show_badge_type,
                     "show_badge_topic": settings.show_badge_topic,
                     "show_badge_confidence": settings.show_badge_confidence,
