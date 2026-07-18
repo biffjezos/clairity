@@ -72,6 +72,31 @@
               search isn't configured, so this can't silently return zero results.
             </label>
           </div>
+
+          <div class="row g-2 mb-3">
+            <div class="col-6 col-md-3">
+              <label for="semantic-min-similarity" class="form-label hero-tagline small mb-1">
+                Minimum semantic similarity
+              </label>
+              <input type="number" min="-1" max="1" step="0.05" id="semantic-min-similarity"
+                     name="semantic_min_similarity" class="form-control form-control-sm"
+                     value="{{semantic_min_similarity}}">
+            </div>
+          </div>
+          <p class="hero-tagline small mb-3">
+            Qdrant's nearest-neighbor search has no concept of "no good match" on its own - it always
+            returns the closest results available, however distant, so without a floor a query with
+            nothing genuinely relevant in the corpus still gets confidently-ranked, unrelated results
+            (a search about a sports rule surfacing an article about interpersonal boundaries, because
+            both texts touch the abstract concept of a "boundary"). Any semantic candidate below this
+            cosine-similarity score (roughly <code>-1.0..1.0</code>, in practice almost always positive)
+            is dropped before it's even considered a match. <code>0.4</code> is a reasoned starting
+            point, not empirically tuned against your corpus - turn on the score display below, watch
+            the "semantic sim." badge on real results, and adjust. <code>0.0</code> disables filtering
+            entirely (every Qdrant candidate kept, the original behavior). Only affects the semantic
+            side - keyword matches are unaffected either way.
+          </p>
+
           <div class="form-check mb-3">
             <input type="checkbox" class="form-check-input" id="quality-ranking-enabled"
                    name="quality_ranking_enabled" value="true"

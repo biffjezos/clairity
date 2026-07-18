@@ -100,6 +100,9 @@
                     {{#if this.admin_score}}
                       <div class="mb-2">
                         <span class="badge badge-confidence me-1">relevance {{this.admin_score.relevance_score}}</span>
+                        {{#if this.admin_score.semantic_similarity}}
+                          <span class="badge badge-confidence me-1" title="Raw Qdrant cosine similarity - compare against the semantic_min_similarity floor on /admin/search">semantic sim. {{this.admin_score.semantic_similarity}}</span>
+                        {{/if}}
                         {{#if this.admin_score.quality_combined}}
                           <span class="badge badge-confidence me-1">quality {{this.admin_score.quality_combined}}</span>
                         {{/if}}
