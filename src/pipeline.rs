@@ -422,13 +422,30 @@ async fn semantic_candidates(
 /// silently returning nothing. Anything else (including the default,
 /// `"hybrid"`) uses both. `settings.quality_ranking_enabled` controls
 /// whether the quality multiplier below is applied at all.
+/// A search result alongside the score components that produced its rank -
+/// kept separate from `StoredPage` since these are query-time, not a
+/// property of the page itself. Callers that don't care about the
+/// breakdown (e.g. the JSON API) just use `.page`; the admin-only score
+/// display (see `Settings.admin_score_display`) uses the rest.
+#[derive(Debug, Clone)]
+pub struct ScoredPage {
+    pub page: StoredPage,
+    /// Reciprocal Rank Fusion relevance score (from keyword/semantic rank
+    /// position), before any quality multiplier.
+    pub relevance_score: f64,
+    /// `relevance_score` after `settings.quality_ranking_enabled`'s bounded
+    /// quality multiplier - equal to `relevance_score` when that's off.
+    /// This is what results are actually sorted by.
+    pub final_score: f64,
+}
+
 pub async fn hybrid_search(
     db: &crate::db::Store,
     semantic: Option<&SemanticServices>,
     settings: &crate::db::Settings,
     query: &str,
     limit: usize,
-) -> Result<Vec<StoredPage>, String> {
+) -> Result<Vec<ScoredPage>, String> {
     let candidate_limit = (limit * 3).min(100);
 
     let use_keyword = settings.search_mode != "semantic_only" || semantic.is_none();
@@ -475,7 +492,7 @@ pub async fn hybrid_search(
         }
     }
 
-    let mut ranked: Vec<(f64, StoredPage)> = rrf_scores
+    let mut ranked: Vec<ScoredPage> = rrf_scores
         .into_iter()
         .filter_map(|(url, rrf_score)| {
             let page = pages_by_url.remove(&url)?;
@@ -488,12 +505,17 @@ pub async fn hybrid_search(
             } else {
                 rrf_score
             };
-            Some((final_score, page))
+            Some(ScoredPage {
+                page,
+                relevance_score: rrf_score,
+                final_score,
+            })
         })
         .collect();
 
-    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(ranked.into_iter().take(limit).map(|(_, page)| page).collect())
+    ranked.sort_by(|a, b| b.final_score.partial_cmp(&a.final_score).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.truncate(limit);
+    Ok(ranked)
 }
 
 /// Whether `page` passes `settings.search_focus_types`/`search_focus_topics`

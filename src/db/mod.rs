@@ -288,6 +288,13 @@ pub struct Settings {
     /// `topic` is often a comma-separated list (e.g. "economics,
     /// capitalism") - a page matches if any of its topics is in this list.
     pub search_focus_topics: Vec<String>,
+    /// Whether (and how much) score detail is shown on search result cards
+    /// when the requester holds a valid admin session cookie - never shown
+    /// to an anonymous visitor regardless of this setting. `"off"` (the
+    /// default): no score info. `"combined"`: relevance (RRF) score plus
+    /// the single blended quality total. `"per_dimension"`: relevance score
+    /// plus each of the five `Quality` dimensions individually.
+    pub admin_score_display: String,
 }
 
 impl Default for Settings {
@@ -307,6 +314,7 @@ impl Default for Settings {
             priority_seed_mode: "off".to_string(),
             search_focus_types: Vec::new(),
             search_focus_topics: Vec::new(),
+            admin_score_display: "off".to_string(),
         }
     }
 }
@@ -449,6 +457,10 @@ impl Store {
                 .unwrap_or(defaults.priority_seed_mode),
             search_focus_types,
             search_focus_topics,
+            admin_score_display: doc
+                .get_str("admin_score_display")
+                .map(|s| s.to_string())
+                .unwrap_or(defaults.admin_score_display),
         })
     }
 
@@ -472,6 +484,7 @@ impl Store {
                     "priority_seed_mode": &settings.priority_seed_mode,
                     "search_focus_types": settings.search_focus_types.join(", "),
                     "search_focus_topics": settings.search_focus_topics.join(", "),
+                    "admin_score_display": &settings.admin_score_display,
                 } },
             )
             .upsert(true)
@@ -1099,10 +1112,12 @@ impl Store {
 
     /// Delete every page whose URL host matches `domain` (case-insensitive,
     /// with or without a `www.` prefix), scrubbing them from other pages'
-    /// link lists too so they don't get rediscovered. Returns how many were
-    /// removed. Used by the corpus-sanitize admin action to prune a domain
+    /// link lists too so they don't get rediscovered. Returns the deleted
+    /// URLs (the caller is expected to also remove them from Qdrant, if
+    /// semantic search is configured - `Store` doesn't know about that
+    /// itself). Used by the corpus-sanitize admin action to prune a domain
     /// that turned out to be low-value (e.g. mostly link-only stub pages).
-    pub async fn delete_by_domain(&self, domain: &str) -> Result<u64, String> {
+    pub async fn delete_by_domain(&self, domain: &str) -> Result<Vec<String>, String> {
         let pattern = format!(r"^https?://(www\.)?{}([/:]|$)", regex::escape(domain));
         self.delete_matching(doc! { "url": { "$regex": &pattern, "$options": "i" } })
             .await
@@ -1111,8 +1126,9 @@ impl Store {
     /// Delete every indexed page whose quality score (see `Quality::total`)
     /// is below `threshold`. Mirrors `Quality::total`'s formula server-side
     /// (sum of the five dimensions, absent treated as 0.0) so the deletion
-    /// matches what the admin sees on the corpus quality histogram.
-    pub async fn delete_below_quality(&self, threshold: f64) -> Result<u64, String> {
+    /// matches what the admin sees on the corpus quality histogram. Returns
+    /// the deleted URLs - see `delete_by_domain` on why.
+    pub async fn delete_below_quality(&self, threshold: f64) -> Result<Vec<String>, String> {
         let quality_sum = doc! {
             "$add": [
                 { "$ifNull": ["$analysis.quality.answer_quality", 0.0] },
@@ -1130,7 +1146,8 @@ impl Store {
     }
 
     /// Delete every page not fetched in over `older_than_days` days.
-    pub async fn delete_stale(&self, older_than_days: i64) -> Result<u64, String> {
+    /// Returns the deleted URLs - see `delete_by_domain` on why.
+    pub async fn delete_stale(&self, older_than_days: i64) -> Result<Vec<String>, String> {
         let cutoff = Utc::now() - chrono::Duration::days(older_than_days);
         let cutoff = mongodb::bson::DateTime::from_system_time(cutoff.into());
         self.delete_matching(doc! { "fetched_at": { "$lt": cutoff } })
@@ -1139,8 +1156,8 @@ impl Store {
 
     /// Find every URL matching `filter`, delete those documents, and scrub
     /// them from other pages' link lists. Shared by the corpus-sanitize
-    /// bulk-delete actions above.
-    async fn delete_matching(&self, filter: mongodb::bson::Document) -> Result<u64, String> {
+    /// bulk-delete actions above. Returns the deleted URLs.
+    async fn delete_matching(&self, filter: mongodb::bson::Document) -> Result<Vec<String>, String> {
         let raw: Collection<mongodb::bson::Document> = self.pages.clone_with_type();
         let mut cursor = raw
             .find(filter)
@@ -1159,16 +1176,15 @@ impl Store {
             }
         }
         if urls.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
 
-        let result = self
-            .pages
+        self.pages
             .delete_many(doc! { "url": { "$in": urls.clone() } })
             .await
             .map_err(|e| format!("Failed to delete matching pages: {}", e))?;
         self.scrub_links_to_many(&urls).await?;
-        Ok(result.deleted_count)
+        Ok(urls)
     }
 
     /// Bulk version of `scrub_links_to`: removes every URL in `urls` from

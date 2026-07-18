@@ -232,6 +232,40 @@
             explicit filter by definition).
           </p>
 
+          <label class="form-label hero-tagline small mb-1 d-block mt-3">
+            Score display (admin only - never shown to a regular visitor)
+          </label>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="admin-score-display-off"
+                   name="admin_score_display" value="off"
+                   {{#if admin_score_display_is_off}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="admin-score-display-off">
+              Off (default) - no score info on result cards.
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="admin-score-display-combined"
+                   name="admin_score_display" value="combined"
+                   {{#if admin_score_display_is_combined}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="admin-score-display-combined">
+              Combined - relevance (RRF) score plus the single blended quality total.
+            </label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="radio" class="form-check-input" id="admin-score-display-per-dimension"
+                   name="admin_score_display" value="per_dimension"
+                   {{#if admin_score_display_is_per_dimension}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="admin-score-display-per-dimension">
+              Per-dimension - relevance score plus each of the five quality dimensions individually.
+            </label>
+          </div>
+          <p class="hero-tagline small mb-0 mt-1">
+            Only ever shown when the request carries a valid admin session cookie (i.e. you're logged
+            into <code>/admin</code> in the same browser and viewing the search page) - an anonymous
+            visitor never sees this regardless of this setting. Only applies to free-text search
+            results, not topic/type browsing.
+          </p>
+
           <hr class="my-3">
 
           <label class="form-label hero-tagline small mb-1 d-block">
