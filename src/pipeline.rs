@@ -123,6 +123,20 @@ pub async fn verify_and_prune_if_dead(
     Ok(true)
 }
 
+/// Same as `process_html`, but run on tokio's blocking thread pool via
+/// `spawn_blocking`. Readability's HTML parsing (and the `scraper`
+/// fallback) is synchronous, CPU-bound work - left inline in an async
+/// function, a slow/complex page here ties up one of the runtime's worker
+/// threads, which also serve every other in-flight request (the search UI,
+/// admin pages, `/api/analyze`), making unrelated requests visibly stall
+/// while one page is being parsed. Every caller should use this, not
+/// `process_html` directly.
+pub async fn process_html_blocking(fetched: FetchedHtml) -> Result<FetchedPage, String> {
+    tokio::task::spawn_blocking(move || process_html(&fetched))
+        .await
+        .map_err(|e| format!("Content extraction task panicked: {}", e))?
+}
+
 /// Extract internal/external links from already-fetched HTML, then extract
 /// article content using readability (falling back to scraper, then raw
 /// tag-stripped HTML).
@@ -218,6 +232,26 @@ pub fn preprocess_document(document: &Document, strip_markup: Option<StripMarkup
         url: document.url.clone(),
         format: document.format.clone(),
         metadata: document.metadata.clone(),
+    }
+}
+
+/// Same as `preprocess_document`, but run on tokio's blocking thread pool -
+/// same reasoning as `process_html_blocking`: the char-by-char HTML
+/// stripping in `Preprocessor::clean_document` is synchronous CPU work,
+/// and shouldn't tie up a worker thread that unrelated requests (the
+/// search UI, admin pages) are also relying on. Every caller should use
+/// this, not `preprocess_document` directly.
+pub async fn preprocess_document_blocking(
+    document: Document,
+    strip_markup: Option<StripMarkupMode>,
+) -> Document {
+    let fallback = document.clone();
+    match tokio::task::spawn_blocking(move || preprocess_document(&document, strip_markup)).await {
+        Ok(cleaned) => cleaned,
+        Err(e) => {
+            tracing::error!("Preprocessing task panicked, using unprocessed text: {}", e);
+            fallback
+        }
     }
 }
 
