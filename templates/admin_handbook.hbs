@@ -161,11 +161,15 @@
 
         <h6 id="search-algorithm" class="mt-3">Search algorithm</h6>
         <p class="hero-tagline small">
-          "Both, combined" (recommended) fuses keyword (MongoDB `$text`) and semantic (Qdrant) search by
-          rank (Reciprocal Rank Fusion) rather than one replacing the other. "Keyword only" ignores
-          semantic search even if configured. "Semantic only" ignores keyword matching, but falls back
-          to keyword automatically if semantic search isn't configured, so it can't silently return zero
-          results.
+          "Both, combined" (recommended) combines keyword (MongoDB `$text`) and semantic (Qdrant) search:
+          each candidate is normalized to <code>0.0..1.0</code> relative to its own floor (see below) and
+          the strongest match this query actually found, then a page found by both sides takes the larger
+          of the two plus a small bonus for agreement (see "relevance" in the score display). This
+          replaced an earlier Reciprocal-Rank-Fusion scheme that ranked purely by list *position* and
+          discarded match strength entirely - which flattened an exact title match and a single incidental
+          word overlap to nearly the same tiny relevance number. "Keyword only" ignores semantic search
+          even if configured. "Semantic only" ignores keyword matching, but falls back to keyword
+          automatically if semantic search isn't configured, so it can't silently return zero results.
         </p>
 
         <h6 id="search-similarity" class="mt-3">Minimum semantic similarity</h6>
@@ -177,23 +181,58 @@
           texts touch the abstract concept of a "boundary"). Any semantic candidate below this
           cosine-similarity score (roughly <code>-1.0..1.0</code>, in practice almost always positive) is
           dropped before it's even considered a match. <code>0.4</code> is a reasoned starting point, not
-          empirically tuned against your corpus - turn on the score display below, watch the "semantic
-          sim." badge on real results, and adjust. <code>0.0</code> disables filtering entirely. Only
-          affects the semantic side - keyword matches are unaffected either way.
+          empirically tuned against your corpus - turn on the score display on
+          <a href="/admin/settings/ui">the UI settings page</a>, watch the "semantic sim." badge on real
+          results, and adjust. <code>0.0</code> disables filtering entirely. Only affects the semantic
+          side - keyword matches are unaffected either way.
+        </p>
+
+        <h6 id="search-keyword-score" class="mt-3">Minimum keyword score</h6>
+        <p class="hero-tagline small">
+          The keyword-side counterpart to minimum semantic similarity, above - MongoDB's `$text` search
+          matches on <em>any</em> significant word shared with the query, anywhere across url/title/
+          summary/questions/answers/claims, with no built-in floor. Without this, a single incidental word
+          shared with one item deep in a `claims` list - not the title, not a real topical match - still
+          counted as "found," which is what let an unrelated query surface confident results. Unlike
+          cosine similarity's fixed <code>-1.0..1.0</code> scale, MongoDB's `textScore` has no universal
+          range - it depends on term frequency and field length, so this default (<code>1.0</code>) is a
+          reasoned starting point, not a normalized threshold. Watch the "keyword score" badge in the
+          score display and adjust. <code>0.0</code> disables filtering entirely.
         </p>
 
         <h6 id="search-quality-boost" class="mt-3">Quality ranking boost</h6>
         <p class="hero-tagline small">
-          Applies LLM-judged quality as a ranking boost - lets a well-evidenced result outrank an equally
-          relevant but weak one, but never demotes a result below its raw relevance or lets quality alone
-          beat a more relevant result. Off ranks purely by relevance (keyword/semantic), ignoring quality
-          entirely.
+          Whether quality factors into ranking at all - see "ranking strategy" below for *how* it's
+          combined with relevance when this is on. Off ranks purely by relevance (keyword/semantic),
+          ignoring quality entirely.
         </p>
+
+        <h6 id="search-ranking-strategy" class="mt-3">Ranking strategy</h6>
+        <p class="hero-tagline small">
+          How relevance and quality combine into the number results are sorted by - only matters while
+          the quality boost above is on. In every mode, a page still has to clear the relevance floors
+          above to appear at all: a low-quality-but-relevant page can outrank a high-quality one, but a
+          page with <em>no</em> real relevance never shows up regardless of how good its quality is.
+        </p>
+        <ul class="hero-tagline small">
+          <li><strong>Relevance first</strong> (default, safest) - quality can boost a result by at most
+            "overall influence" as a fraction of its own relevance. A clearly-more-relevant-but-mediocre
+            page can never be outranked by a less-relevant-but-excellent one; quality only reorders within
+            a relevance tier.</li>
+          <li><strong>Quality first</strong> - sorts primarily by quality; relevance only breaks close ties
+            within the same quality level. A high-quality page <em>can</em> outrank a more-relevant-but-
+            lower-quality one, as long as both cleared the relevance floors. Pick this when "is it good"
+            matters more to you than "is it the closest match."</li>
+          <li><strong>Fusion</strong> - a plain weighted average of normalized relevance and quality
+            ("overall influence" is read as quality's share of the blend here, e.g. <code>0.5</code> means
+            an even split). A middle ground: quality and relevance trade off against each other in either
+            direction, but neither strictly dominates the way it does in the other two modes.</li>
+        </ul>
 
         <h6 id="search-weights" class="mt-3">Ranking weights</h6>
         <p class="hero-tagline small">
           Only matter while the quality boost above is on. Each weight scales that dimension's
-          contribution to the single quality number used in the boost - <code>1.0</code> is a
+          contribution to the single quality number used in ranking - <code>1.0</code> is a
           dimension's original, unweighted contribution; <code>0.0</code> excludes it from ranking
           entirely (it's still shown on result cards either way, this only affects ranking). Weights may
           be any sign, including negative - a negative weight flips a dimension's effect (e.g. a negative

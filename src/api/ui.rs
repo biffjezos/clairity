@@ -84,6 +84,13 @@ fn detail_sections(analysis: &DocumentAnalysis) -> Vec<DetailSection> {
 #[derive(Debug, Clone, Serialize)]
 struct AdminScoreDisplay {
     relevance_score: String,
+    /// Raw MongoDB `textScore`, if this result came from keyword search
+    /// (`StoredPage::score`) - shown alongside `semantic_similarity` so an
+    /// admin can calibrate `Settings.keyword_min_score` the same way that
+    /// setting's own doc comment recommends. `None` for a semantic-only
+    /// match, or a keyword match that came from the substring fallback
+    /// (which has no comparable score - see `Store::substring_search`).
+    keyword_score: Option<String>,
     /// Raw Qdrant cosine similarity, if this result came from semantic
     /// search (see `pipeline::ScoredPage::semantic_similarity`) - shown
     /// regardless of `"combined"` vs `"per_dimension"`, since it's a
@@ -122,12 +129,14 @@ fn build_admin_score(
     settings: &crate::db::Settings,
 ) -> Option<AdminScoreDisplay> {
     let relevance_score = format!("{:.4}", scored.relevance_score);
+    let keyword_score = scored.page.score.map(|s| format!("{:.3}", s));
     let semantic_similarity = scored.semantic_similarity.map(|s| format!("{:.3}", s));
     match mode {
         "combined" => {
             let weighted = crate::pipeline::weighted_quality_score(&scored.page.analysis, settings);
             Some(AdminScoreDisplay {
                 relevance_score,
+                keyword_score,
                 semantic_similarity,
                 quality_combined: Some(format!("{:.2}", weighted)),
                 quality_dimensions: None,
@@ -138,6 +147,7 @@ fn build_admin_score(
             let q = &analysis.quality;
             Some(AdminScoreDisplay {
                 relevance_score,
+                keyword_score,
                 semantic_similarity,
                 quality_combined: None,
                 quality_dimensions: Some(QualityDimensionsView {
@@ -168,6 +178,41 @@ fn is_admin_request(state: &SharedState, headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+/// Quality-dimension values for a result card's visitor-facing badges (see
+/// `Settings.show_badge_qualities`/`show_badge_penalties`/
+/// `show_badge_limitations`/`show_badge_warnings`) - always built, since
+/// which of these actually render is a template-level decision driven by
+/// those settings, not something computed per-result. Distinct from
+/// `QualityDimensionsView` (the admin-only debug display): that one is
+/// gated by an admin session cookie and shows the same numbers under a
+/// "raw ranking data" framing; this one is content, shown to any visitor
+/// the admin has opted to show it to.
+#[derive(Debug, Clone, Serialize)]
+struct QualityBadges {
+    answer_quality: String,
+    evidence_quality: String,
+    solving_quality: String,
+    unanswered_penalty: String,
+    unsupported_claims_penalty: String,
+    limitations_penalty: String,
+    warnings_penalty: String,
+}
+
+impl QualityBadges {
+    fn from_analysis(analysis: &DocumentAnalysis) -> Self {
+        let q = &analysis.quality;
+        QualityBadges {
+            answer_quality: format!("{:.2}", q.answer_quality.unwrap_or(0.0)),
+            evidence_quality: format!("{:.2}", q.evidence_quality.unwrap_or(0.0)),
+            solving_quality: format!("{:.2}", q.solving_quality.unwrap_or(0.0)),
+            unanswered_penalty: format!("{:.2}", q.unanswered_penalty.unwrap_or(0.0)),
+            unsupported_claims_penalty: format!("{:.2}", q.unsupported_claims_penalty.unwrap_or(0.0)),
+            limitations_penalty: format!("{:.2}", crate::pipeline::limitations_penalty(analysis)),
+            warnings_penalty: format!("{:.2}", crate::pipeline::warnings_penalty(analysis)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct UiResult {
     url: String,
@@ -178,6 +223,7 @@ struct UiResult {
     confidence_pct: Option<i64>,
     authors: Option<String>,
     detail_sections: Vec<DetailSection>,
+    quality_badges: QualityBadges,
     #[serde(default)]
     admin_score: Option<AdminScoreDisplay>,
 }
@@ -199,6 +245,7 @@ impl From<StoredPage> for UiResult {
                 Some(page.analysis.entities.authors.join(", "))
             },
             detail_sections: detail_sections(&page.analysis),
+            quality_badges: QualityBadges::from_analysis(&page.analysis),
             admin_score: None,
         }
     }
@@ -240,6 +287,21 @@ struct UiTemplateData {
     results: Vec<UiResult>,
     topic_badges: Vec<Badge>,
     type_badges: Vec<Badge>,
+    /// Visitor-facing badge visibility (see `Settings.show_badge_*`) - one
+    /// setting per page, not per-result, so these live at the top level and
+    /// the template reaches them via `../` from inside `{{#each results}}`.
+    show_badge_type: bool,
+    show_badge_topic: bool,
+    show_badge_confidence: bool,
+    show_badge_qualities: bool,
+    show_badge_penalties: bool,
+    show_badge_limitations: bool,
+    show_badge_warnings: bool,
+    /// Whether the analysis-confidence badge should carry an expand/
+    /// collapse arrow at all - true when at least one of
+    /// qualities/penalties/limitations/warnings is enabled, so there's
+    /// actually something for it to reveal.
+    has_expandable_badges: bool,
     git_commit: String,
 }
 
@@ -300,9 +362,13 @@ pub async fn ui_handler(
     let mut results: Vec<UiResult> = Vec::new();
     let mut topic_badges: Vec<Badge> = Vec::new();
     let mut type_badges: Vec<Badge> = Vec::new();
+    let settings = if let Some(db) = &state.db {
+        db.load_settings().await.unwrap_or_default()
+    } else {
+        crate::db::Settings::default()
+    };
 
     if let Some(db) = &state.db {
-        let settings = db.load_settings().await.unwrap_or_default();
         if let Some(topic) = &active_topic {
             match db.find_by_topic(topic, MAX_DISPLAYED_RESULTS as i64, &settings).await {
                 Ok(pages) => results = pages.into_iter().map(UiResult::from).collect(),
@@ -368,6 +434,11 @@ pub async fn ui_handler(
         if result_count == 1 { "" } else { "s" }
     );
 
+    let has_expandable_badges = settings.show_badge_qualities
+        || settings.show_badge_penalties
+        || settings.show_badge_limitations
+        || settings.show_badge_warnings;
+
     let data = UiTemplateData {
         query: trimmed,
         has_query,
@@ -379,6 +450,14 @@ pub async fn ui_handler(
         results,
         topic_badges,
         type_badges,
+        show_badge_type: settings.show_badge_type,
+        show_badge_topic: settings.show_badge_topic,
+        show_badge_confidence: settings.show_badge_confidence,
+        show_badge_qualities: settings.show_badge_qualities,
+        show_badge_penalties: settings.show_badge_penalties,
+        show_badge_limitations: settings.show_badge_limitations,
+        show_badge_warnings: settings.show_badge_warnings,
+        has_expandable_badges,
         git_commit: state.config.git_commit.clone(),
     };
 
@@ -401,6 +480,33 @@ mod tests {
             .register_template_string("index", include_str!("../../templates/index.hbs"))
             .expect("template should register");
         templates
+    }
+
+    /// A minimal, valid `UiTemplateData` (empty landing page, default badge
+    /// visibility) for tests that only care about a couple of fields -
+    /// callers override what they need with struct-update syntax.
+    fn landing_data() -> UiTemplateData {
+        UiTemplateData {
+            query: String::new(),
+            has_query: false,
+            active_topic: None,
+            active_type: None,
+            search_available: true,
+            result_count: 0,
+            result_label: "0 results".to_string(),
+            results: vec![],
+            topic_badges: vec![],
+            type_badges: vec![],
+            show_badge_type: true,
+            show_badge_topic: true,
+            show_badge_confidence: true,
+            show_badge_qualities: false,
+            show_badge_penalties: false,
+            show_badge_limitations: false,
+            show_badge_warnings: false,
+            has_expandable_badges: false,
+            git_commit: "test".to_string(),
+        }
     }
 
     fn scored_page(quality: crate::models::Quality) -> crate::pipeline::ScoredPage {
@@ -500,6 +606,14 @@ mod tests {
             results: vec![],
             topic_badges: vec![],
             type_badges: vec![],
+            show_badge_type: true,
+            show_badge_topic: true,
+            show_badge_confidence: true,
+            show_badge_qualities: false,
+            show_badge_penalties: false,
+            show_badge_limitations: false,
+            show_badge_warnings: false,
+            has_expandable_badges: false,
             git_commit: "test".to_string(),
         };
 
@@ -524,6 +638,14 @@ mod tests {
                 Badge::new("peace & conflict".to_string(), 2),
             ],
             type_badges: vec![Badge::new("blog".to_string(), 3)],
+            show_badge_type: true,
+            show_badge_topic: true,
+            show_badge_confidence: true,
+            show_badge_qualities: false,
+            show_badge_penalties: false,
+            show_badge_limitations: false,
+            show_badge_warnings: false,
+            has_expandable_badges: false,
             git_commit: "test".to_string(),
         };
 
@@ -567,10 +689,27 @@ mod tests {
                         count: 0,
                     },
                 ],
+                quality_badges: QualityBadges {
+                    answer_quality: "0.80".to_string(),
+                    evidence_quality: "0.50".to_string(),
+                    solving_quality: "0.00".to_string(),
+                    unanswered_penalty: "0.00".to_string(),
+                    unsupported_claims_penalty: "0.00".to_string(),
+                    limitations_penalty: "0.00".to_string(),
+                    warnings_penalty: "0.00".to_string(),
+                },
                 admin_score: None,
             }],
             topic_badges: vec![],
             type_badges: vec![],
+            show_badge_type: true,
+            show_badge_topic: true,
+            show_badge_confidence: true,
+            show_badge_qualities: true,
+            show_badge_penalties: false,
+            show_badge_limitations: false,
+            show_badge_warnings: false,
+            has_expandable_badges: true,
             git_commit: "test".to_string(),
         };
 
@@ -586,6 +725,47 @@ mod tests {
         assert!(html.contains("X causes Y"));
         assert!(html.contains("Methods (0)"));
         assert!(html.contains("No Methods found."));
+        // The expand/collapse arrow only appears when at least one of
+        // qualities/penalties/limitations/warnings is enabled - it is here.
+        assert!(html.contains("quality-toggle"));
+        assert!(html.contains("answer quality 0.80"));
+        // Penalties weren't enabled for this result set, so its badge
+        // shouldn't render even though the value is present on the struct.
+        assert!(!html.contains("unanswered penalty"));
+    }
+
+    #[test]
+    fn hides_the_expand_arrow_when_no_detail_badge_group_is_enabled() {
+        let mut data = landing_data();
+        data.has_query = true;
+        data.result_count = 1;
+        data.results = vec![UiResult {
+            url: "https://example.com/article".to_string(),
+            title: "Avoiding X".to_string(),
+            summary: "A guide to avoiding X.".to_string(),
+            r#type: None,
+            topic: None,
+            confidence_pct: Some(85),
+            authors: None,
+            detail_sections: vec![],
+            quality_badges: QualityBadges {
+                answer_quality: "0.80".to_string(),
+                evidence_quality: "0.00".to_string(),
+                solving_quality: "0.00".to_string(),
+                unanswered_penalty: "0.00".to_string(),
+                unsupported_claims_penalty: "0.00".to_string(),
+                limitations_penalty: "0.00".to_string(),
+                warnings_penalty: "0.00".to_string(),
+            },
+            admin_score: None,
+        }];
+
+        let html = registry().render("index", &data).unwrap();
+        assert!(html.contains("analysis confidence"));
+        // The inline <script> always references the ".quality-toggle" CSS
+        // class (it's static boilerplate, not conditional), so check for
+        // the actual button element rather than the bare class name.
+        assert!(!html.contains("class=\"quality-toggle\""));
     }
 
     #[test]
@@ -593,15 +773,8 @@ mod tests {
         let data = UiTemplateData {
             query: "nonexistent topic".to_string(),
             has_query: true,
-            active_topic: None,
-            active_type: None,
-            search_available: true,
-            result_count: 0,
             result_label: "0 results".to_string(),
-            results: vec![],
-            topic_badges: vec![],
-            type_badges: vec![],
-            git_commit: "test".to_string(),
+            ..landing_data()
         };
 
         let html = registry().render("index", &data).unwrap();

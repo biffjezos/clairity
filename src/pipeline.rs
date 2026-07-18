@@ -332,10 +332,12 @@ pub async fn embed_and_index(semantic: &SemanticServices, page: &StoredPage) -> 
     semantic.qdrant.upsert_point(&page.url, vector).await
 }
 
-/// Reciprocal Rank Fusion constant - the standard choice in IR literature.
-/// Large enough that rank differences among top results still matter,
-/// without letting rank 1 completely dominate rank 2.
-const RRF_K: f64 = 60.0;
+/// A dual-list match (a page found by *both* keyword and semantic search)
+/// gets this much extra credit on top of the plain max of its two
+/// normalized scores - two independent signals agreeing is worth
+/// something, without requiring it (a single very strong signal, e.g. an
+/// exact title match, should still be able to rank highly on its own).
+const DUAL_LIST_BONUS: f64 = 0.1;
 
 /// Penalty derived from how many limitations the LLM listed for a document
 /// (`DocumentAnalysis::limitations`) - not one of `Quality`'s own five
@@ -443,23 +445,70 @@ pub(crate) fn weighted_quality_norm(weighted_score: f64, settings: &crate::db::S
     ((weighted_score - min_possible) / (max_possible - min_possible)).clamp(0.0, 1.0)
 }
 
-/// Reciprocal Rank Fusion: combine any number of ranked URL lists into one
-/// relevance score per URL, using only each list's *rank order*, never raw
-/// scores. This is what makes it possible to combine a MongoDB `$text`
-/// relevance score and a Qdrant cosine similarity - two numbers that don't
-/// mean the same thing and can't be compared directly - without inventing
-/// an arbitrary conversion between them. A URL absent from a list simply
-/// doesn't get that list's term.
-fn reciprocal_rank_fusion<'a>(
-    ranked_lists: impl IntoIterator<Item = &'a [String]>,
-) -> std::collections::HashMap<String, f64> {
-    let mut scores: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
-    for list in ranked_lists {
-        for (rank, url) in list.iter().enumerate() {
-            *scores.entry(url.clone()).or_insert(0.0) += 1.0 / (RRF_K + rank as f64 + 1.0);
-        }
+/// Rescale a raw score to `0.0..1.0` relative to `floor` (the minimum score
+/// already required to be considered a candidate at all - see
+/// `Settings.semantic_min_similarity`/`keyword_min_score`) and `best` (the
+/// strongest score seen for this query, on this same list): `floor..best`
+/// maps to `0.0..1.0`, and anything at or above `best` is `1.0`.
+///
+/// If `best <= floor` (every passing candidate tied at the floor, or a
+/// single candidate) there's no useful spread to normalize against -
+/// returns `1.0` rather than dividing by zero, since having cleared the
+/// floor at all already means it's a real match, not a marginal one.
+fn normalize_relative_to_floor(score: f64, floor: f64, best: f64) -> f64 {
+    if best <= floor {
+        return 1.0;
     }
-    scores
+    ((score - floor) / (best - floor)).clamp(0.0, 1.0)
+}
+
+/// Combine a keyword-side and/or semantic-side normalized relevance
+/// (`0.0..1.0` each, see `normalize_relative_to_floor`) into one relevance
+/// score per URL. A URL found by only one side keeps that side's score
+/// unchanged - a single strong signal (e.g. an exact title match) can still
+/// rank at the top on its own. A URL found by *both* sides takes the larger
+/// of the two, plus `DUAL_LIST_BONUS` - two independent signals agreeing is
+/// worth a little extra, without punishing a page that only one side could
+/// find (e.g. a semantic-only paraphrase match with no shared keywords).
+fn combine_relevance(keyword_norm: Option<f64>, semantic_norm: Option<f64>) -> f64 {
+    match (keyword_norm, semantic_norm) {
+        (Some(k), Some(s)) => k.max(s) * (1.0 + DUAL_LIST_BONUS),
+        (Some(k), None) => k,
+        (None, Some(s)) => s,
+        (None, None) => 0.0,
+    }
+}
+
+/// A "quality dominates the sort key" multiplier for `"quality_first"` -
+/// large enough that any two distinct `quality_norm` values (which differ
+/// by at least a few hundredths in practice, given `weighted_quality_norm`'s
+/// continuous 0.0..1.0 range) produce a bigger swing than the entire
+/// relevance range (`combine_relevance`'s own roughly `0.0..1.1`) ever
+/// could - so relevance only breaks a tie between two pages of otherwise
+/// equal quality, never overrides a real quality difference.
+const QUALITY_FIRST_SCALE: f64 = 10.0;
+
+/// Combine `relevance` (see `combine_relevance`, roughly `0.0..1.1`) and
+/// `quality_norm` (`weighted_quality_norm`, `0.0..1.0`) into the single
+/// number `hybrid_search` sorts by, per `settings.ranking_strategy` - see
+/// that field's doc comment on `Settings` for what each mode means and why
+/// you'd pick it. Only called when `settings.quality_ranking_enabled` is
+/// true; the caller uses plain `relevance` unchanged otherwise.
+fn combine_with_quality(relevance: f64, quality_norm: f64, settings: &crate::db::Settings) -> f64 {
+    match settings.ranking_strategy.as_str() {
+        "quality_first" => quality_norm * QUALITY_FIRST_SCALE + relevance,
+        "fusion" => {
+            let quality_share = settings.ranking_quality_influence.clamp(0.0, 1.0);
+            let relevance_norm = relevance.min(1.0);
+            relevance_norm * (1.0 - quality_share) + quality_norm * quality_share
+        }
+        // "relevance_first" (the default) and anything unrecognized: a
+        // bounded multiplier - quality can move the score by at most
+        // `ranking_quality_influence` as a fraction of relevance itself,
+        // so it can reorder within a relevance tier but never let a
+        // lower-relevance page beat a clearly more relevant one.
+        _ => relevance * (1.0 + settings.ranking_quality_influence * quality_norm),
+    }
 }
 
 /// Query Qdrant for semantically similar pages, if semantic search is
@@ -499,13 +548,28 @@ async fn semantic_candidates(
 /// and the free-text branch of `ui_handler` so the two paths can't drift
 /// apart - see this module's own doc comment for why that matters.
 ///
-/// Ranking is Reciprocal Rank Fusion over the two lists' positions, then a
-/// bounded LLM-quality multiplier on top (see `RRF_K` above, and
-/// `Settings.ranking_quality_influence`/`ranking_weight_*` for why, not raw
-/// score addition). If `semantic` is `None`, this
-/// degenerates to keyword-only RRF - still a strict improvement over
-/// adding an unbounded Mongo textScore to quality, so keyword-only
-/// deployments benefit from this fix too.
+/// Both sides are floored before anything else happens - `settings.
+/// keyword_min_score` against MongoDB's `textScore`, `settings.
+/// semantic_min_similarity` against Qdrant's cosine similarity - so a
+/// candidate that only weakly overlaps the query on either side never
+/// becomes a result at all, regardless of how it ranks relative to other
+/// candidates. What clears the floor is then rescaled to `0.0..1.0`
+/// relative to that floor and the strongest match this query actually
+/// found (`normalize_relative_to_floor`), and combined via
+/// `combine_relevance`: a page found by only one side keeps that side's
+/// score, a page found by both takes the larger score plus a small bonus.
+/// This replaces an earlier Reciprocal-Rank-Fusion scheme that discarded
+/// match *strength* entirely and used only rank position - which flattened
+/// every single-list result to a near-identical, tiny relevance number
+/// (topping out around 0.016) regardless of whether it was an exact title
+/// match or one incidental shared word, and had no way to say "nothing
+/// here is actually relevant."
+///
+/// A bounded LLM-quality multiplier is applied on top of the combined
+/// relevance (see `Settings.ranking_quality_influence`/`ranking_weight_*`) -
+/// it can reorder among already-relevant results, but can never pull a
+/// result up from below the floor or invert relevance order, so quality
+/// alone can never make an irrelevant page outrank a relevant one.
 ///
 /// `settings.search_mode`: `"keyword_only"` skips the semantic side
 /// entirely (regardless of whether it's configured); `"semantic_only"`
@@ -522,8 +586,10 @@ async fn semantic_candidates(
 #[derive(Debug, Clone)]
 pub struct ScoredPage {
     pub page: StoredPage,
-    /// Reciprocal Rank Fusion relevance score (from keyword/semantic rank
-    /// position), before any quality multiplier.
+    /// Combined keyword/semantic relevance (see `combine_relevance`),
+    /// before any quality multiplier. Roughly `0.0..1.1` - `1.0` is the
+    /// strongest single-side match this query found, `1.1` a
+    /// dual-list match at that same strength (see `DUAL_LIST_BONUS`).
     pub relevance_score: f64,
     /// `relevance_score` after `settings.quality_ranking_enabled`'s bounded
     /// quality multiplier - equal to `relevance_score` when that's off.
@@ -532,8 +598,9 @@ pub struct ScoredPage {
     /// Raw Qdrant cosine similarity between the query and this page, if it
     /// came back from semantic search (already cleared
     /// `settings.semantic_min_similarity`, since anything below that was
-    /// dropped before RRF ever saw it). `None` if this result only matched
-    /// on keyword search, or semantic search isn't configured/enabled.
+    /// dropped before ranking ever saw it). `None` if this result only
+    /// matched on keyword search, or semantic search isn't
+    /// configured/enabled.
     pub semantic_similarity: Option<f32>,
 }
 
@@ -551,7 +618,7 @@ pub async fn hybrid_search(
 
     let keyword_future = async {
         if use_keyword {
-            db.search(query, candidate_limit as i64).await
+            db.search(query, candidate_limit as i64, settings.keyword_min_score).await
         } else {
             Ok(Vec::new())
         }
@@ -564,6 +631,9 @@ pub async fn hybrid_search(
         }
     };
     let (keyword_result, semantic_candidates_result) = tokio::join!(keyword_future, semantic_future);
+    // Already floored by `min_score` inside `Store::text_search` - a
+    // substring-fallback result (see `Store::search`) has no `score` at
+    // all, which is handled below, not here.
     let keyword_pages = keyword_result?;
 
     // Qdrant's nearest-neighbor search has no concept of "no good match" -
@@ -581,16 +651,65 @@ pub async fn hybrid_search(
     let semantic_similarity_by_url: std::collections::HashMap<String, f32> =
         semantic_candidates.iter().cloned().collect();
 
-    let keyword_urls: Vec<String> = keyword_pages.iter().map(|p| p.url.clone()).collect();
-    let semantic_urls: Vec<String> = semantic_candidates.into_iter().map(|(url, _)| url).collect();
-    let rrf_scores = reciprocal_rank_fusion([keyword_urls.as_slice(), semantic_urls.as_slice()]);
+    // Keyword side: normalize each matched page's raw textScore relative to
+    // the floor already applied and the strongest score this query's
+    // keyword search actually found. A substring-fallback match (`score:
+    // None` - see `Store::search`/`Store::substring_search`) matched the
+    // *entire query* verbatim, a stronger signal than any partial `$text`
+    // term overlap, so it's treated as a full-strength `1.0` directly
+    // rather than compared against a scale it was never scored on.
+    let top_keyword_score = keyword_pages
+        .iter()
+        .filter_map(|p| p.score)
+        .fold(f64::MIN, f64::max);
+    let keyword_norm_by_url: std::collections::HashMap<String, f64> = keyword_pages
+        .iter()
+        .map(|p| {
+            let norm = match p.score {
+                Some(score) => {
+                    normalize_relative_to_floor(score, settings.keyword_min_score, top_keyword_score)
+                }
+                None => 1.0,
+            };
+            (p.url.clone(), norm)
+        })
+        .collect();
+
+    // Semantic side: same idea, relative to `min_similarity` and this
+    // query's own best cosine similarity.
+    let top_similarity = semantic_candidates
+        .iter()
+        .map(|(_, s)| *s as f64)
+        .fold(f64::MIN, f64::max);
+    let semantic_norm_by_url: std::collections::HashMap<String, f64> = semantic_candidates
+        .iter()
+        .map(|(url, similarity)| {
+            let norm =
+                normalize_relative_to_floor(*similarity as f64, min_similarity as f64, top_similarity);
+            (url.clone(), norm)
+        })
+        .collect();
+
+    let all_urls: std::collections::HashSet<String> = keyword_norm_by_url
+        .keys()
+        .chain(semantic_norm_by_url.keys())
+        .cloned()
+        .collect();
+    let relevance_by_url: std::collections::HashMap<String, f64> = all_urls
+        .into_iter()
+        .map(|url| {
+            let relevance =
+                combine_relevance(keyword_norm_by_url.get(&url).copied(), semantic_norm_by_url.get(&url).copied());
+            (url, relevance)
+        })
+        .collect();
 
     // Pages already fetched via the keyword search are reused directly; any
     // URL that only came back from semantic search still needs its full
     // document loaded from Mongo.
     let mut pages_by_url: std::collections::HashMap<String, StoredPage> =
         keyword_pages.into_iter().map(|p| (p.url.clone(), p)).collect();
-    let missing_urls: Vec<String> = rrf_scores
+    let missing_urls: Vec<String> = relevance_by_url
         .keys()
         .filter(|url| !pages_by_url.contains_key(*url))
         .cloned()
@@ -601,9 +720,9 @@ pub async fn hybrid_search(
         }
     }
 
-    let mut ranked: Vec<ScoredPage> = rrf_scores
+    let mut ranked: Vec<ScoredPage> = relevance_by_url
         .into_iter()
-        .filter_map(|(url, rrf_score)| {
+        .filter_map(|(url, relevance_score)| {
             let page = pages_by_url.remove(&url)?;
             if !matches_search_focus(&page, settings) {
                 return None;
@@ -611,14 +730,14 @@ pub async fn hybrid_search(
             let final_score = if settings.quality_ranking_enabled {
                 let weighted = weighted_quality_score(&page.analysis, settings);
                 let quality = weighted_quality_norm(weighted, settings);
-                rrf_score * (1.0 + settings.ranking_quality_influence * quality)
+                combine_with_quality(relevance_score, quality, settings)
             } else {
-                rrf_score
+                relevance_score
             };
             let semantic_similarity = semantic_similarity_by_url.get(&url).copied();
             Some(ScoredPage {
                 page,
-                relevance_score: rrf_score,
+                relevance_score,
                 final_score,
                 semantic_similarity,
             })
@@ -797,27 +916,95 @@ mod hybrid_search_tests {
     }
 
     #[test]
-    fn rrf_rewards_a_url_ranked_first_in_both_lists_most() {
-        let a = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        let b = vec!["a".to_string(), "c".to_string(), "b".to_string()];
-        let scores = reciprocal_rank_fusion([a.as_slice(), b.as_slice()]);
-        assert!(scores["a"] > scores["b"]);
-        assert!(scores["a"] > scores["c"]);
+    fn normalize_relative_to_floor_maps_floor_to_zero_and_best_to_one() {
+        assert_eq!(normalize_relative_to_floor(1.0, 1.0, 3.0), 0.0);
+        assert_eq!(normalize_relative_to_floor(3.0, 1.0, 3.0), 1.0);
+        assert!((normalize_relative_to_floor(2.0, 1.0, 3.0) - 0.5).abs() < 1e-9);
     }
 
     #[test]
-    fn rrf_gives_partial_credit_for_appearing_in_only_one_list() {
-        let a = vec!["a".to_string(), "only_in_a".to_string()];
-        let b = vec!["a".to_string(), "b".to_string()];
-        let scores = reciprocal_rank_fusion([a.as_slice(), b.as_slice()]);
-        // "a" appears first in both lists, so it should outscore anything
-        // that only appears in one.
-        assert!(scores["a"] > scores["only_in_a"]);
-        assert!(scores["a"] > scores["b"]);
-        // Appearing in only one list still contributes something, unlike
-        // the old score-addition approach where a missing relevance score
-        // defaulted to a neutral 1.0 indistinguishable from a real match.
-        assert!(scores["only_in_a"] > 0.0);
+    fn normalize_relative_to_floor_clamps_and_avoids_division_by_zero() {
+        // best <= floor (a single candidate, or every candidate tied at the
+        // floor) - no useful spread, so anything that cleared the floor at
+        // all counts as a full-strength match.
+        assert_eq!(normalize_relative_to_floor(1.0, 1.0, 1.0), 1.0);
+        // A score above `best` (shouldn't happen, `best` is the max by
+        // construction, but defensively clamped) still tops out at 1.0.
+        assert_eq!(normalize_relative_to_floor(5.0, 1.0, 3.0), 1.0);
+    }
+
+    #[test]
+    fn combine_relevance_keeps_a_single_sided_strong_match_high() {
+        // An exact keyword-only match (normalized to 1.0, the strongest
+        // this query found) isn't diluted just because semantic search
+        // found nothing for it - this is what fixes "an exact title match
+        // still shows a tiny, near-constant relevance score."
+        assert_eq!(combine_relevance(Some(1.0), None), 1.0);
+        assert_eq!(combine_relevance(None, Some(1.0)), 1.0);
+    }
+
+    #[test]
+    fn combine_relevance_rewards_agreement_between_both_sides() {
+        let dual = combine_relevance(Some(1.0), Some(1.0));
+        let single = combine_relevance(Some(1.0), None);
+        assert!(dual > single);
+    }
+
+    #[test]
+    fn combine_relevance_is_zero_when_neither_side_matched() {
+        assert_eq!(combine_relevance(None, None), 0.0);
+    }
+
+    #[test]
+    fn relevance_first_never_lets_quality_beat_a_much_more_relevant_page() {
+        let settings = crate::db::Settings {
+            ranking_strategy: "relevance_first".to_string(),
+            ranking_quality_influence: 0.5,
+            ..Default::default()
+        };
+        // A highly relevant but zero-quality page...
+        let high_relevance_low_quality = combine_with_quality(1.0, 0.0, &settings);
+        // ...still beats a barely-relevant, maximum-quality page, since the
+        // multiplier is capped at 1.0 + influence (1.5x here).
+        let low_relevance_high_quality = combine_with_quality(0.1, 1.0, &settings);
+        assert!(high_relevance_low_quality > low_relevance_high_quality);
+    }
+
+    #[test]
+    fn quality_first_lets_a_higher_quality_page_beat_a_more_relevant_one() {
+        let settings = crate::db::Settings {
+            ranking_strategy: "quality_first".to_string(),
+            ..Default::default()
+        };
+        let more_relevant_lower_quality = combine_with_quality(1.0, 0.3, &settings);
+        let less_relevant_higher_quality = combine_with_quality(0.5, 0.9, &settings);
+        assert!(less_relevant_higher_quality > more_relevant_lower_quality);
+    }
+
+    #[test]
+    fn quality_first_breaks_ties_on_relevance_when_quality_is_equal() {
+        let settings = crate::db::Settings {
+            ranking_strategy: "quality_first".to_string(),
+            ..Default::default()
+        };
+        let a = combine_with_quality(0.8, 0.5, &settings);
+        let b = combine_with_quality(0.3, 0.5, &settings);
+        assert!(a > b);
+    }
+
+    #[test]
+    fn fusion_blends_relevance_and_quality_by_the_configured_share() {
+        let settings = crate::db::Settings {
+            ranking_strategy: "fusion".to_string(),
+            ranking_quality_influence: 0.5,
+            ..Default::default()
+        };
+        // Equal weight: a page with relevance 1.0/quality 0.0 and a page
+        // with relevance 0.0/quality 1.0 should score identically.
+        let a = combine_with_quality(1.0, 0.0, &settings);
+        let b = combine_with_quality(0.0, 1.0, &settings);
+        assert!((a - b).abs() < 1e-9);
+        assert!((a - 0.5).abs() < 1e-9);
     }
 
     #[test]

@@ -848,7 +848,11 @@ pub async fn admin_search_handler(State(state): State<SharedState>) -> impl Into
         "search_mode_is_keyword_only": settings.search_mode == "keyword_only",
         "search_mode_is_semantic_only": settings.search_mode == "semantic_only",
         "semantic_min_similarity": settings.semantic_min_similarity,
+        "keyword_min_score": settings.keyword_min_score,
         "quality_ranking_enabled": settings.quality_ranking_enabled,
+        "ranking_strategy_is_relevance_first": settings.ranking_strategy != "quality_first" && settings.ranking_strategy != "fusion",
+        "ranking_strategy_is_quality_first": settings.ranking_strategy == "quality_first",
+        "ranking_strategy_is_fusion": settings.ranking_strategy == "fusion",
         "ranking_quality_influence": settings.ranking_quality_influence,
         "ranking_weight_answer_quality": settings.ranking_weight_answer_quality,
         "ranking_weight_evidence_quality": settings.ranking_weight_evidence_quality,
@@ -968,18 +972,20 @@ pub async fn update_crawler_settings_handler(
     Redirect::to("/admin/crawler")
 }
 
-/// Form body for `POST /api/admin/search-settings`. `search_focus_types`/
-/// `search_focus_topics` are `Vec<String>` because they come from a group
-/// of same-named checkboxes (the toggleable type/topic badges) rather than
-/// a single text field - `axum::Form` (via `serde_urlencoded`) collects
-/// repeated form keys into a sequence field automatically.
+/// Form body for `POST /api/admin/search-settings`, deliberately *without*
+/// `search_focus_types`/`search_focus_topics` - see
+/// `update_search_settings_handler` for why those two are parsed
+/// separately from the raw body instead of through this struct.
 #[derive(Debug, Deserialize)]
 pub struct SearchSettingsForm {
     #[serde(default)]
     pub search_mode: String,
     pub semantic_min_similarity: f64,
+    pub keyword_min_score: f64,
     #[serde(default)]
     pub quality_ranking_enabled: bool,
+    #[serde(default)]
+    pub ranking_strategy: String,
     pub ranking_quality_influence: f64,
     pub ranking_weight_answer_quality: f64,
     pub ranking_weight_evidence_quality: f64,
@@ -988,19 +994,52 @@ pub struct SearchSettingsForm {
     pub ranking_weight_unsupported_claims_penalty: f64,
     pub ranking_weight_limitations: f64,
     pub ranking_weight_warnings: f64,
-    #[serde(default)]
-    pub search_focus_types: Vec<String>,
-    #[serde(default)]
-    pub search_focus_topics: Vec<String>,
+}
+
+/// Every value submitted for `key` in a `application/x-www-form-urlencoded`
+/// body, in order - used for `search_focus_types`/`search_focus_topics`,
+/// the toggleable-badge checkbox groups on `/admin/search`.
+///
+/// `axum::Form` (backed by `serde_urlencoded`) can't represent this as a
+/// plain `Vec<String>` struct field: `serde_urlencoded` surfaces the body
+/// as a map, and a repeated key is a "duplicate field" error there
+/// regardless of the target field's type - it has no concept of collecting
+/// repeats into a sequence. That's what broke saving search settings the
+/// moment an admin toggled even a *single* focus badge on (one occurrence
+/// of the key), and it would have broken just as surely with two or more.
+/// Parsing the raw body with `url::form_urlencoded` directly - the same
+/// crate `axum::Form` itself uses to tokenize the body before handing it to
+/// `serde_urlencoded` - sidesteps the problem entirely.
+fn form_values(body: &[u8], key: &str) -> Vec<String> {
+    url::form_urlencoded::parse(body)
+        .filter(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+        .collect()
 }
 
 /// `POST /api/admin/search-settings`: persist the search-related subset of
 /// runtime settings - see `update_crawler_settings_handler` on why this
 /// loads-then-overlays instead of building a fresh `Settings` literal.
+/// Takes the raw body rather than an `axum::Form` extractor so
+/// `search_focus_types`/`search_focus_topics` can be pulled out with
+/// `form_values` first (see its doc comment) before the rest is decoded
+/// normally via `serde_urlencoded` - which silently ignores whatever
+/// key(s) it doesn't recognize, duplicates included, since `SearchSettingsForm`
+/// no longer declares those two fields at all.
 pub async fn update_search_settings_handler(
     State(state): State<SharedState>,
-    Form(form): Form<SearchSettingsForm>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
+    let form: SearchSettingsForm = match serde_urlencoded::from_bytes(&body) {
+        Ok(form) => form,
+        Err(e) => {
+            eprintln!("Failed to parse search settings form: {}", e);
+            return (StatusCode::BAD_REQUEST, "Invalid form data").into_response();
+        }
+    };
+    let focus_types = form_values(&body, "search_focus_types");
+    let focus_topics = form_values(&body, "search_focus_topics");
+
     if let Some(db) = &state.db {
         let mut settings = db.load_settings().await.unwrap_or_default();
 
@@ -1011,7 +1050,14 @@ pub async fn update_search_settings_handler(
         }
         .to_string();
         settings.semantic_min_similarity = form.semantic_min_similarity.clamp(-1.0, 1.0);
+        settings.keyword_min_score = form.keyword_min_score.max(0.0);
         settings.quality_ranking_enabled = form.quality_ranking_enabled;
+        settings.ranking_strategy = match form.ranking_strategy.as_str() {
+            "quality_first" => "quality_first",
+            "fusion" => "fusion",
+            _ => "relevance_first",
+        }
+        .to_string();
         // Overall influence is a fraction/cap on how much quality can move a
         // relevance score, not a per-dimension weight - negative doesn't
         // have a sensible meaning here, so this one alone stays clamped.
@@ -1026,14 +1072,12 @@ pub async fn update_search_settings_handler(
             form.ranking_weight_unsupported_claims_penalty;
         settings.ranking_weight_limitations = form.ranking_weight_limitations;
         settings.ranking_weight_warnings = form.ranking_weight_warnings;
-        settings.search_focus_types = form
-            .search_focus_types
+        settings.search_focus_types = focus_types
             .into_iter()
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
-        settings.search_focus_topics = form
-            .search_focus_topics
+        settings.search_focus_topics = focus_topics
             .into_iter()
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty())
@@ -1046,10 +1090,12 @@ pub async fn update_search_settings_handler(
                 "(admin)",
                 "search settings updated",
                 Some(format!(
-                    "search_mode={}, semantic_min_similarity={}, quality_ranking_enabled={}, ranking_quality_influence={}, ranking_weights=[answer={}, evidence={}, solving={}, unanswered={}, unsupported={}, limitations={}, warnings={}], search_focus_types={:?}, search_focus_topics={:?}",
+                    "search_mode={}, semantic_min_similarity={}, keyword_min_score={}, quality_ranking_enabled={}, ranking_strategy={}, ranking_quality_influence={}, ranking_weights=[answer={}, evidence={}, solving={}, unanswered={}, unsupported={}, limitations={}, warnings={}], search_focus_types={:?}, search_focus_topics={:?}",
                     settings.search_mode,
                     settings.semantic_min_similarity,
+                    settings.keyword_min_score,
                     settings.quality_ranking_enabled,
+                    settings.ranking_strategy,
                     settings.ranking_quality_influence,
                     settings.ranking_weight_answer_quality,
                     settings.ranking_weight_evidence_quality,
@@ -1064,20 +1110,40 @@ pub async fn update_search_settings_handler(
             );
         }
     }
-    Redirect::to("/admin/search")
+    Redirect::to("/admin/search").into_response()
 }
 
-/// Form body for `POST /api/admin/ui-settings`.
+/// Form body for `POST /api/admin/ui-settings`. Two genuinely different
+/// kinds of setting live on this one page/form: `show_badge_*` controls
+/// what **every visitor** sees on a result card (content), while
+/// `admin_score_display` is a raw-number debug view gated by an admin
+/// session cookie and never shown to anyone else. Grouped together only
+/// because both are "how does a result card look," not because they share
+/// an audience - see the template for the visible section split.
 #[derive(Debug, Deserialize)]
 pub struct UiSettingsForm {
+    #[serde(default)]
+    pub show_badge_type: bool,
+    #[serde(default)]
+    pub show_badge_topic: bool,
+    #[serde(default)]
+    pub show_badge_confidence: bool,
+    #[serde(default)]
+    pub show_badge_qualities: bool,
+    #[serde(default)]
+    pub show_badge_penalties: bool,
+    #[serde(default)]
+    pub show_badge_limitations: bool,
+    #[serde(default)]
+    pub show_badge_warnings: bool,
     #[serde(default)]
     pub admin_score_display: String,
 }
 
-/// `GET /admin/settings/ui`: admin-only UI settings - currently just score
-/// display on search result cards. Split out from `/admin/search` since it
-/// governs how *this admin's own browser* sees results, not how search
-/// itself behaves for anyone else.
+/// `GET /admin/settings/ui`: result-card badge visibility (shown to every
+/// visitor - see `Settings.show_badge_*`) plus the admin-only raw-score
+/// debug display. Split out from `/admin/search` since neither of these
+/// governs search *behavior* - only how a result card is drawn.
 pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl IntoResponse {
     let settings = if let Some(db) = &state.db {
         db.load_settings().await.unwrap_or_default()
@@ -1087,6 +1153,13 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
 
     let data = serde_json::json!({
         "db_configured": state.db.is_some(),
+        "show_badge_type": settings.show_badge_type,
+        "show_badge_topic": settings.show_badge_topic,
+        "show_badge_confidence": settings.show_badge_confidence,
+        "show_badge_qualities": settings.show_badge_qualities,
+        "show_badge_penalties": settings.show_badge_penalties,
+        "show_badge_limitations": settings.show_badge_limitations,
+        "show_badge_warnings": settings.show_badge_warnings,
         "admin_score_display_is_off": settings.admin_score_display != "combined" && settings.admin_score_display != "per_dimension",
         "admin_score_display_is_combined": settings.admin_score_display == "combined",
         "admin_score_display_is_per_dimension": settings.admin_score_display == "per_dimension",
@@ -1102,8 +1175,8 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
     }
 }
 
-/// `POST /api/admin/ui-settings`: persist the admin-UI-only subset of
-/// runtime settings - see `update_crawler_settings_handler` on why this
+/// `POST /api/admin/ui-settings`: persist this page's subset of runtime
+/// settings - see `update_crawler_settings_handler` on why this
 /// loads-then-overlays instead of building a fresh `Settings` literal.
 pub async fn update_ui_settings_handler(
     State(state): State<SharedState>,
@@ -1112,6 +1185,13 @@ pub async fn update_ui_settings_handler(
     if let Some(db) = &state.db {
         let mut settings = db.load_settings().await.unwrap_or_default();
 
+        settings.show_badge_type = form.show_badge_type;
+        settings.show_badge_topic = form.show_badge_topic;
+        settings.show_badge_confidence = form.show_badge_confidence;
+        settings.show_badge_qualities = form.show_badge_qualities;
+        settings.show_badge_penalties = form.show_badge_penalties;
+        settings.show_badge_limitations = form.show_badge_limitations;
+        settings.show_badge_warnings = form.show_badge_warnings;
         settings.admin_score_display = match form.admin_score_display.as_str() {
             "combined" => "combined",
             "per_dimension" => "per_dimension",
@@ -1125,7 +1205,17 @@ pub async fn update_ui_settings_handler(
             state.events.push(
                 "(admin)",
                 "UI settings updated",
-                Some(format!("admin_score_display={}", settings.admin_score_display)),
+                Some(format!(
+                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}], admin_score_display={}",
+                    settings.show_badge_type,
+                    settings.show_badge_topic,
+                    settings.show_badge_confidence,
+                    settings.show_badge_qualities,
+                    settings.show_badge_penalties,
+                    settings.show_badge_limitations,
+                    settings.show_badge_warnings,
+                    settings.admin_score_display,
+                )),
             );
         }
     }
@@ -1134,6 +1224,7 @@ pub async fn update_ui_settings_handler(
 
 #[cfg(test)]
 mod tests {
+    use super::form_values;
     use crate::api::{build_state, create_router};
     use crate::config::{AdminConfig, AppConfig};
     use axum::body::Body;
@@ -1209,5 +1300,74 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(response.headers().get("location").unwrap(), "/admin/login");
+    }
+
+    #[test]
+    fn form_values_collects_zero_one_and_many_occurrences() {
+        assert_eq!(form_values(b"other=x", "search_focus_topics"), Vec::<String>::new());
+        assert_eq!(form_values(b"search_focus_topics=leadership", "search_focus_topics"), vec!["leadership".to_string()]);
+        assert_eq!(
+            form_values(b"search_focus_topics=leadership&other=x&search_focus_topics=economics", "search_focus_topics"),
+            vec!["leadership".to_string(), "economics".to_string()]
+        );
+    }
+
+    #[test]
+    fn form_values_url_decodes_and_ignores_other_keys() {
+        assert_eq!(
+            form_values(b"search_focus_topics=peace+%26+conflict", "search_focus_topics"),
+            vec!["peace & conflict".to_string()]
+        );
+    }
+
+    /// Regression test for a real bug: `axum::Form` (via `serde_urlencoded`)
+    /// treats the request body as a map and errors with "duplicate field"
+    /// the moment the *same* key appears more than once - it has no notion
+    /// of collecting repeats into a `Vec`. Since a checkbox group only ever
+    /// submits its name when checked, this broke saving search settings the
+    /// instant an admin toggled even a *single* focus badge on (a
+    /// one-occurrence "duplicate" isn't triggered, but the fix has to work
+    /// for any count, so this exercises the actual failure case end to end
+    /// through the real router instead of just unit-testing `form_values`).
+    #[tokio::test]
+    async fn saving_search_settings_with_one_focus_badge_selected_succeeds() {
+        let state = build_state(config_with_admin(), None, None);
+        let app = create_router(state);
+
+        let login_request = Request::builder()
+            .method("POST")
+            .uri("/admin/login")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("email=admin@example.com&token=secret"))
+            .unwrap();
+        let login_response = app.clone().oneshot(login_request).await.unwrap();
+        let cookie = login_response
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let body = "search_mode=hybrid&semantic_min_similarity=0.4&keyword_min_score=1.0&\
+                     ranking_quality_influence=0.5&ranking_weight_answer_quality=1.0&\
+                     ranking_weight_evidence_quality=1.5&ranking_weight_solving_quality=0.75&\
+                     ranking_weight_unanswered_penalty=1.0&ranking_weight_unsupported_claims_penalty=1.5&\
+                     ranking_weight_limitations=0.0&ranking_weight_warnings=0.0&\
+                     search_focus_topics=leadership";
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/admin/search-settings")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", cookie)
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+
+        // A 400 here is exactly the bug report: "Failed to deserialize form
+        // body: search_focus_topics: invalid type: string ..., expected a
+        // sequence".
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers().get("location").unwrap(), "/admin/search");
     }
 }

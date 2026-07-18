@@ -72,6 +72,14 @@
                      name="semantic_min_similarity" class="form-control form-control-sm"
                      value="{{semantic_min_similarity}}">
             </div>
+            <div class="col-6 col-md-3">
+              <label for="keyword-min-score" class="form-label hero-tagline small mb-1">
+                Min. keyword score
+              </label>
+              <input type="number" min="0" step="0.05" id="keyword-min-score"
+                     name="keyword_min_score" class="form-control form-control-sm"
+                     value="{{keyword_min_score}}">
+            </div>
           </div>
 
           <div class="form-check mb-3">
@@ -81,6 +89,28 @@
             <label class="form-check-label hero-tagline small" for="quality-ranking-enabled">
               Apply LLM-judged quality as a ranking boost
             </label>
+          </div>
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Ranking strategy <a href="/admin/handbook#search-ranking-strategy" class="text-muted">(?)</a>
+          </label>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="ranking-strategy-relevance-first"
+                   name="ranking_strategy" value="relevance_first"
+                   {{#if ranking_strategy_is_relevance_first}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="ranking-strategy-relevance-first">Relevance first (default)</label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="ranking-strategy-quality-first"
+                   name="ranking_strategy" value="quality_first"
+                   {{#if ranking_strategy_is_quality_first}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="ranking-strategy-quality-first">Quality first</label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="radio" class="form-check-input" id="ranking-strategy-fusion"
+                   name="ranking_strategy" value="fusion"
+                   {{#if ranking_strategy_is_fusion}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="ranking-strategy-fusion">Fusion (blend)</label>
           </div>
 
           <label class="form-label hero-tagline small mb-1 d-block">
