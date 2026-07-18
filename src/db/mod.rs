@@ -295,6 +295,29 @@ pub struct Settings {
     /// filtering entirely (every candidate Qdrant returns is kept, the
     /// pre-existing behavior).
     pub semantic_min_similarity: f64,
+    /// Minimum MongoDB `$text` relevance score (`textScore`, via
+    /// `Store::text_search`) a keyword candidate must clear to be
+    /// considered a real match at all - the keyword-side counterpart to
+    /// `semantic_min_similarity` above, closing the same "no concept of no
+    /// good match" gap on the other side of `pipeline::hybrid_search`.
+    /// `$text` matches on ANY of the indexed fields (url/title/summary/
+    /// questions/answers/claims) containing ANY significant (non-stopword)
+    /// query term, with no built-in minimum - without this floor, a single
+    /// incidental word shared with a long `claims`/`answers` list (not the
+    /// title, not a real topical match) still counts as "found," which is
+    /// exactly what let a query like "how to fix a broken bike" surface
+    /// results from an unrelated corpus.
+    ///
+    /// Unlike `semantic_min_similarity`'s well-understood `-1.0..1.0`
+    /// cosine-similarity scale, `textScore` has no fixed range - it's a
+    /// function of term frequency and field length that varies with your
+    /// corpus and query, so this default (`1.0`) is a reasoned starting
+    /// point, not a normalized threshold. Turn on the score display on
+    /// `/admin/settings/ui`, watch the raw score on real results, and
+    /// adjust. `0.0` disables filtering entirely (the pre-existing
+    /// behavior). Only applies to the keyword side; semantic matches are
+    /// unaffected.
+    pub keyword_min_score: f64,
     /// Whether `pipeline::hybrid_search` applies the LLM-judged quality
     /// multiplier on top of relevance (RRF) at all. `true` (the default):
     /// quality can boost a result's score (see `ranking_quality_influence`
@@ -312,6 +335,36 @@ pub struct Settings {
     /// values let quality matter more relative to relevance; `0.0` is
     /// equivalent to `quality_ranking_enabled: false`.
     pub ranking_quality_influence: f64,
+    /// How `pipeline::hybrid_search` combines relevance and quality into
+    /// the single number results are sorted by - only matters while
+    /// `quality_ranking_enabled` is on. All three modes only ever rank
+    /// *among* pages that already cleared `semantic_min_similarity`/
+    /// `keyword_min_score` - a page that isn't relevant at all never
+    /// appears regardless of how good its quality is, in every mode.
+    ///
+    /// `"relevance_first"` (the default): `relevance * (1.0 +
+    /// ranking_quality_influence * quality)` - a bounded multiplier.
+    /// Quality can only ever move a result by up to
+    /// `ranking_quality_influence` as a fraction of its own relevance, so a
+    /// clearly-more-relevant-but-mediocre page can never be outranked by a
+    /// less-relevant-but-excellent one. Safest default: relevance always
+    /// dominates, quality only reorders within a relevance tier.
+    ///
+    /// `"quality_first"`: sorts primarily by quality, relevance only breaks
+    /// close ties within the same quality level - a high-quality page can
+    /// outrank a more-relevant-but-lower-quality one, as long as both
+    /// cleared the relevance floor. Matches "prefer the best-quality
+    /// relevant page over a merely-more-relevant one."
+    ///
+    /// `"fusion"`: a plain weighted average of normalized relevance and
+    /// quality - `relevance * (1 - ranking_quality_influence) + quality *
+    /// ranking_quality_influence` (here `ranking_quality_influence` is
+    /// read as quality's *share* of the blend, clamped to `0.0..1.0`,
+    /// rather than a multiplier cap). A middle ground: quality and
+    /// relevance can trade off against each other in either direction,
+    /// but neither strictly dominates the other the way it does in the
+    /// other two modes.
+    pub ranking_strategy: String,
     /// Per-dimension weight on `Quality::answer_quality` when computing the
     /// weighted quality score `pipeline::hybrid_search` actually ranks
     /// with (see `pipeline::weighted_quality_score`) - distinct from
@@ -438,6 +491,35 @@ pub struct Settings {
     /// the single blended quality total. `"per_dimension"`: relevance score
     /// plus each of the five `Quality` dimensions individually.
     pub admin_score_display: String,
+    /// The following `show_badge_*` fields control which badges appear on
+    /// search result cards for **every visitor**, not just an admin - this
+    /// is a content/display decision distinct from `admin_score_display`
+    /// above (which is a debug view of raw ranking numbers, gated by an
+    /// admin session cookie, and never shown to a regular visitor
+    /// regardless of these settings).
+    ///
+    /// `show_badge_type`/`show_badge_topic`/`show_badge_confidence` (each
+    /// `true` by default, preserving the original always-on behavior):
+    /// whether a result card shows its type/topic/analysis-confidence
+    /// badge at all when that field is present on the page.
+    pub show_badge_type: bool,
+    pub show_badge_topic: bool,
+    pub show_badge_confidence: bool,
+    /// Whether a result card shows its answer/evidence/solving quality
+    /// values (all three together, not individually toggleable) as
+    /// visitor-facing badges. `false` by default - these are the LLM's raw
+    /// per-document judgments, more detail than most visitors want by
+    /// default.
+    pub show_badge_qualities: bool,
+    /// Same idea as `show_badge_qualities`, for the unanswered/unsupported-
+    /// claims penalty values (together).
+    pub show_badge_penalties: bool,
+    /// Whether a result card shows its derived limitations-penalty badge
+    /// (see `pipeline::limitations_penalty`).
+    pub show_badge_limitations: bool,
+    /// Same idea as `show_badge_limitations`, for the derived
+    /// warnings-penalty badge (see `pipeline::warnings_penalty`).
+    pub show_badge_warnings: bool,
 }
 
 impl Settings {
@@ -488,8 +570,10 @@ impl Default for Settings {
             oversized_document_action: "skip".to_string(),
             search_mode: "hybrid".to_string(),
             semantic_min_similarity: 0.4,
+            keyword_min_score: 1.0,
             quality_ranking_enabled: true,
             ranking_quality_influence: 0.5,
+            ranking_strategy: "relevance_first".to_string(),
             ranking_weight_answer_quality: 1.0,
             ranking_weight_evidence_quality: 1.5,
             ranking_weight_solving_quality: 0.75,
@@ -503,6 +587,13 @@ impl Default for Settings {
             search_focus_types: Vec::new(),
             search_focus_topics: Vec::new(),
             admin_score_display: "off".to_string(),
+            show_badge_type: true,
+            show_badge_topic: true,
+            show_badge_confidence: true,
+            show_badge_qualities: false,
+            show_badge_penalties: false,
+            show_badge_limitations: false,
+            show_badge_warnings: false,
         }
     }
 }
@@ -638,12 +729,19 @@ impl Store {
             semantic_min_similarity: doc
                 .get_f64("semantic_min_similarity")
                 .unwrap_or(defaults.semantic_min_similarity),
+            keyword_min_score: doc
+                .get_f64("keyword_min_score")
+                .unwrap_or(defaults.keyword_min_score),
             quality_ranking_enabled: doc
                 .get_bool("quality_ranking_enabled")
                 .unwrap_or(defaults.quality_ranking_enabled),
             ranking_quality_influence: doc
                 .get_f64("ranking_quality_influence")
                 .unwrap_or(defaults.ranking_quality_influence),
+            ranking_strategy: doc
+                .get_str("ranking_strategy")
+                .map(|s| s.to_string())
+                .unwrap_or(defaults.ranking_strategy),
             ranking_weight_answer_quality: doc
                 .get_f64("ranking_weight_answer_quality")
                 .unwrap_or(defaults.ranking_weight_answer_quality),
@@ -680,6 +778,23 @@ impl Store {
                 .get_str("admin_score_display")
                 .map(|s| s.to_string())
                 .unwrap_or(defaults.admin_score_display),
+            show_badge_type: doc.get_bool("show_badge_type").unwrap_or(defaults.show_badge_type),
+            show_badge_topic: doc.get_bool("show_badge_topic").unwrap_or(defaults.show_badge_topic),
+            show_badge_confidence: doc
+                .get_bool("show_badge_confidence")
+                .unwrap_or(defaults.show_badge_confidence),
+            show_badge_qualities: doc
+                .get_bool("show_badge_qualities")
+                .unwrap_or(defaults.show_badge_qualities),
+            show_badge_penalties: doc
+                .get_bool("show_badge_penalties")
+                .unwrap_or(defaults.show_badge_penalties),
+            show_badge_limitations: doc
+                .get_bool("show_badge_limitations")
+                .unwrap_or(defaults.show_badge_limitations),
+            show_badge_warnings: doc
+                .get_bool("show_badge_warnings")
+                .unwrap_or(defaults.show_badge_warnings),
         })
     }
 
@@ -699,8 +814,10 @@ impl Store {
                     "oversized_document_action": &settings.oversized_document_action,
                     "search_mode": &settings.search_mode,
                     "semantic_min_similarity": settings.semantic_min_similarity,
+                    "keyword_min_score": settings.keyword_min_score,
                     "quality_ranking_enabled": settings.quality_ranking_enabled,
                     "ranking_quality_influence": settings.ranking_quality_influence,
+                    "ranking_strategy": &settings.ranking_strategy,
                     "ranking_weight_answer_quality": settings.ranking_weight_answer_quality,
                     "ranking_weight_evidence_quality": settings.ranking_weight_evidence_quality,
                     "ranking_weight_solving_quality": settings.ranking_weight_solving_quality,
@@ -714,6 +831,13 @@ impl Store {
                     "search_focus_types": settings.search_focus_types.join(", "),
                     "search_focus_topics": settings.search_focus_topics.join(", "),
                     "admin_score_display": &settings.admin_score_display,
+                    "show_badge_type": settings.show_badge_type,
+                    "show_badge_topic": settings.show_badge_topic,
+                    "show_badge_confidence": settings.show_badge_confidence,
+                    "show_badge_qualities": settings.show_badge_qualities,
+                    "show_badge_penalties": settings.show_badge_penalties,
+                    "show_badge_limitations": settings.show_badge_limitations,
+                    "show_badge_warnings": settings.show_badge_warnings,
                 } },
             )
             .upsert(true)
@@ -1220,14 +1344,16 @@ impl Store {
         Ok(results)
     }
 
-    /// Full-text search over indexed pages, ranked by relevance. Falls
-    /// back to a substring match (url/title/summary) when the text index
-    /// finds nothing - `$text` only matches whole words/stems, so a
-    /// partial word, a slug fragment, or something oddly tokenized would
-    /// otherwise silently return zero results even when it's obviously in
-    /// the data.
-    pub async fn search(&self, query: &str, limit: i64) -> Result<Vec<StoredPage>, String> {
-        let results = self.text_search(query, limit).await?;
+    /// Full-text search over indexed pages, ranked by relevance and
+    /// filtered to `min_score` or above (see `Settings.keyword_min_score`).
+    /// Falls back to a substring match (url/title/summary) when the text
+    /// index finds nothing above that floor - `$text` only matches whole
+    /// words/stems, so a partial word, a slug fragment, or something oddly
+    /// tokenized would otherwise silently return zero results even when
+    /// it's obviously in the data; an exact-phrase substring hit is treated
+    /// as a strong match regardless (see `pipeline::hybrid_search`).
+    pub async fn search(&self, query: &str, limit: i64, min_score: f64) -> Result<Vec<StoredPage>, String> {
+        let results = self.text_search(query, limit, min_score).await?;
         if !results.is_empty() {
             return Ok(results);
         }
@@ -1496,7 +1622,7 @@ impl Store {
         Ok(result.modified_count)
     }
 
-    async fn text_search(&self, query: &str, limit: i64) -> Result<Vec<StoredPage>, String> {
+    async fn text_search(&self, query: &str, limit: i64, min_score: f64) -> Result<Vec<StoredPage>, String> {
         let filter = doc! {
             "$text": { "$search": query },
             "status": STATUS_INDEXED,
@@ -1538,7 +1664,12 @@ impl Store {
             .await
             .map_err(|e| format!("Failed to read search results: {}", e))?
         {
-            results.push(page);
+            let page: StoredPage = page;
+            // Already sorted best-first, so dropping anything below the
+            // floor here never skips a stronger match further down.
+            if page.score.unwrap_or(0.0) >= min_score {
+                results.push(page);
+            }
         }
         Ok(results)
     }

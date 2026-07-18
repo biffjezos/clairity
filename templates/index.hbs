@@ -87,19 +87,51 @@
                     {{#if this.authors}}
                       <p class="result-authors mb-2">by {{this.authors}}</p>
                     {{/if}}
-                    <div class="mb-2">
-                      {{#if this.type}}<span class="badge badge-type me-1">{{this.type}}</span>{{/if}}
-                      {{#if this.topic}}<span class="badge badge-topic me-1">{{this.topic}}</span>{{/if}}
-                      {{#if this.confidence_pct}}
-                        <span class="badge badge-confidence"
-                              title="The LLM's confidence in its own reading of this document - not a measure of how well it matches your search.">
-                          {{this.confidence_pct}}% analysis confidence
-                        </span>
+                    <div class="mb-2 d-flex align-items-center flex-wrap">
+                      {{#if ../show_badge_type}}
+                        {{#if this.type}}<span class="badge badge-type me-1">{{this.type}}</span>{{/if}}
+                      {{/if}}
+                      {{#if ../show_badge_topic}}
+                        {{#if this.topic}}<span class="badge badge-topic me-1">{{this.topic}}</span>{{/if}}
+                      {{/if}}
+                      {{#if ../show_badge_confidence}}
+                        {{#if this.confidence_pct}}
+                          <span class="badge badge-confidence me-1"
+                                title="The LLM's confidence in its own reading of this document - not a measure of how well it matches your search.">
+                            {{this.confidence_pct}}% analysis confidence
+                          </span>
+                          {{#if ../has_expandable_badges}}
+                            <button type="button" class="quality-toggle" data-target="quality-{{@index}}"
+                                    aria-label="Show more detail badges" title="Show more">▾</button>
+                          {{/if}}
+                        {{/if}}
                       {{/if}}
                     </div>
+                    {{#if ../has_expandable_badges}}
+                      <div class="mb-2 quality-row" id="quality-{{@index}}">
+                        {{#if ../show_badge_qualities}}
+                          <span class="badge badge-confidence me-1">answer quality {{this.quality_badges.answer_quality}}</span>
+                          <span class="badge badge-confidence me-1">evidence quality {{this.quality_badges.evidence_quality}}</span>
+                          <span class="badge badge-confidence me-1">solving quality {{this.quality_badges.solving_quality}}</span>
+                        {{/if}}
+                        {{#if ../show_badge_penalties}}
+                          <span class="badge badge-confidence me-1">unanswered penalty {{this.quality_badges.unanswered_penalty}}</span>
+                          <span class="badge badge-confidence me-1">unsupported claims penalty {{this.quality_badges.unsupported_claims_penalty}}</span>
+                        {{/if}}
+                        {{#if ../show_badge_limitations}}
+                          <span class="badge badge-confidence me-1" title="Derived from list length, not LLM-judged">limitations {{this.quality_badges.limitations_penalty}}</span>
+                        {{/if}}
+                        {{#if ../show_badge_warnings}}
+                          <span class="badge badge-confidence me-1" title="Derived from list length, not LLM-judged">warnings {{this.quality_badges.warnings_penalty}}</span>
+                        {{/if}}
+                      </div>
+                    {{/if}}
                     {{#if this.admin_score}}
                       <div class="mb-2">
                         <span class="badge badge-confidence me-1">relevance {{this.admin_score.relevance_score}}</span>
+                        {{#if this.admin_score.keyword_score}}
+                          <span class="badge badge-confidence me-1" title="Raw MongoDB textScore - compare against the keyword_min_score floor on /admin/search">keyword score {{this.admin_score.keyword_score}}</span>
+                        {{/if}}
                         {{#if this.admin_score.semantic_similarity}}
                           <span class="badge badge-confidence me-1" title="Raw Qdrant cosine similarity - compare against the semantic_min_similarity floor on /admin/search">semantic sim. {{this.admin_score.semantic_similarity}}</span>
                         {{/if}}
@@ -159,6 +191,19 @@
   <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
   <script>
     (function () {
+      // The small arrow next to the analysis-confidence badge expands/
+      // collapses that card's row of quality/penalty/limitations/warnings
+      // badges (only rendered at all when at least one is enabled - see
+      // Settings.show_badge_*).
+      document.addEventListener('click', function (e) {
+        var toggle = e.target.closest('.quality-toggle');
+        if (!toggle) return;
+        var target = document.getElementById(toggle.getAttribute('data-target'));
+        if (!target) return;
+        var open = target.classList.toggle('quality-row-open');
+        toggle.textContent = open ? '▴' : '▾';
+      });
+
       // Each result card's detail badges toggle their matching panel;
       // clicking a different badge within the same card closes whichever
       // panel was open and opens the new one instead - only one view per

@@ -848,7 +848,11 @@ pub async fn admin_search_handler(State(state): State<SharedState>) -> impl Into
         "search_mode_is_keyword_only": settings.search_mode == "keyword_only",
         "search_mode_is_semantic_only": settings.search_mode == "semantic_only",
         "semantic_min_similarity": settings.semantic_min_similarity,
+        "keyword_min_score": settings.keyword_min_score,
         "quality_ranking_enabled": settings.quality_ranking_enabled,
+        "ranking_strategy_is_relevance_first": settings.ranking_strategy != "quality_first" && settings.ranking_strategy != "fusion",
+        "ranking_strategy_is_quality_first": settings.ranking_strategy == "quality_first",
+        "ranking_strategy_is_fusion": settings.ranking_strategy == "fusion",
         "ranking_quality_influence": settings.ranking_quality_influence,
         "ranking_weight_answer_quality": settings.ranking_weight_answer_quality,
         "ranking_weight_evidence_quality": settings.ranking_weight_evidence_quality,
@@ -978,8 +982,11 @@ pub struct SearchSettingsForm {
     #[serde(default)]
     pub search_mode: String,
     pub semantic_min_similarity: f64,
+    pub keyword_min_score: f64,
     #[serde(default)]
     pub quality_ranking_enabled: bool,
+    #[serde(default)]
+    pub ranking_strategy: String,
     pub ranking_quality_influence: f64,
     pub ranking_weight_answer_quality: f64,
     pub ranking_weight_evidence_quality: f64,
@@ -1011,7 +1018,14 @@ pub async fn update_search_settings_handler(
         }
         .to_string();
         settings.semantic_min_similarity = form.semantic_min_similarity.clamp(-1.0, 1.0);
+        settings.keyword_min_score = form.keyword_min_score.max(0.0);
         settings.quality_ranking_enabled = form.quality_ranking_enabled;
+        settings.ranking_strategy = match form.ranking_strategy.as_str() {
+            "quality_first" => "quality_first",
+            "fusion" => "fusion",
+            _ => "relevance_first",
+        }
+        .to_string();
         // Overall influence is a fraction/cap on how much quality can move a
         // relevance score, not a per-dimension weight - negative doesn't
         // have a sensible meaning here, so this one alone stays clamped.
@@ -1046,10 +1060,12 @@ pub async fn update_search_settings_handler(
                 "(admin)",
                 "search settings updated",
                 Some(format!(
-                    "search_mode={}, semantic_min_similarity={}, quality_ranking_enabled={}, ranking_quality_influence={}, ranking_weights=[answer={}, evidence={}, solving={}, unanswered={}, unsupported={}, limitations={}, warnings={}], search_focus_types={:?}, search_focus_topics={:?}",
+                    "search_mode={}, semantic_min_similarity={}, keyword_min_score={}, quality_ranking_enabled={}, ranking_strategy={}, ranking_quality_influence={}, ranking_weights=[answer={}, evidence={}, solving={}, unanswered={}, unsupported={}, limitations={}, warnings={}], search_focus_types={:?}, search_focus_topics={:?}",
                     settings.search_mode,
                     settings.semantic_min_similarity,
+                    settings.keyword_min_score,
                     settings.quality_ranking_enabled,
+                    settings.ranking_strategy,
                     settings.ranking_quality_influence,
                     settings.ranking_weight_answer_quality,
                     settings.ranking_weight_evidence_quality,
@@ -1067,17 +1083,37 @@ pub async fn update_search_settings_handler(
     Redirect::to("/admin/search")
 }
 
-/// Form body for `POST /api/admin/ui-settings`.
+/// Form body for `POST /api/admin/ui-settings`. Two genuinely different
+/// kinds of setting live on this one page/form: `show_badge_*` controls
+/// what **every visitor** sees on a result card (content), while
+/// `admin_score_display` is a raw-number debug view gated by an admin
+/// session cookie and never shown to anyone else. Grouped together only
+/// because both are "how does a result card look," not because they share
+/// an audience - see the template for the visible section split.
 #[derive(Debug, Deserialize)]
 pub struct UiSettingsForm {
+    #[serde(default)]
+    pub show_badge_type: bool,
+    #[serde(default)]
+    pub show_badge_topic: bool,
+    #[serde(default)]
+    pub show_badge_confidence: bool,
+    #[serde(default)]
+    pub show_badge_qualities: bool,
+    #[serde(default)]
+    pub show_badge_penalties: bool,
+    #[serde(default)]
+    pub show_badge_limitations: bool,
+    #[serde(default)]
+    pub show_badge_warnings: bool,
     #[serde(default)]
     pub admin_score_display: String,
 }
 
-/// `GET /admin/settings/ui`: admin-only UI settings - currently just score
-/// display on search result cards. Split out from `/admin/search` since it
-/// governs how *this admin's own browser* sees results, not how search
-/// itself behaves for anyone else.
+/// `GET /admin/settings/ui`: result-card badge visibility (shown to every
+/// visitor - see `Settings.show_badge_*`) plus the admin-only raw-score
+/// debug display. Split out from `/admin/search` since neither of these
+/// governs search *behavior* - only how a result card is drawn.
 pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl IntoResponse {
     let settings = if let Some(db) = &state.db {
         db.load_settings().await.unwrap_or_default()
@@ -1087,6 +1123,13 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
 
     let data = serde_json::json!({
         "db_configured": state.db.is_some(),
+        "show_badge_type": settings.show_badge_type,
+        "show_badge_topic": settings.show_badge_topic,
+        "show_badge_confidence": settings.show_badge_confidence,
+        "show_badge_qualities": settings.show_badge_qualities,
+        "show_badge_penalties": settings.show_badge_penalties,
+        "show_badge_limitations": settings.show_badge_limitations,
+        "show_badge_warnings": settings.show_badge_warnings,
         "admin_score_display_is_off": settings.admin_score_display != "combined" && settings.admin_score_display != "per_dimension",
         "admin_score_display_is_combined": settings.admin_score_display == "combined",
         "admin_score_display_is_per_dimension": settings.admin_score_display == "per_dimension",
@@ -1102,8 +1145,8 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
     }
 }
 
-/// `POST /api/admin/ui-settings`: persist the admin-UI-only subset of
-/// runtime settings - see `update_crawler_settings_handler` on why this
+/// `POST /api/admin/ui-settings`: persist this page's subset of runtime
+/// settings - see `update_crawler_settings_handler` on why this
 /// loads-then-overlays instead of building a fresh `Settings` literal.
 pub async fn update_ui_settings_handler(
     State(state): State<SharedState>,
@@ -1112,6 +1155,13 @@ pub async fn update_ui_settings_handler(
     if let Some(db) = &state.db {
         let mut settings = db.load_settings().await.unwrap_or_default();
 
+        settings.show_badge_type = form.show_badge_type;
+        settings.show_badge_topic = form.show_badge_topic;
+        settings.show_badge_confidence = form.show_badge_confidence;
+        settings.show_badge_qualities = form.show_badge_qualities;
+        settings.show_badge_penalties = form.show_badge_penalties;
+        settings.show_badge_limitations = form.show_badge_limitations;
+        settings.show_badge_warnings = form.show_badge_warnings;
         settings.admin_score_display = match form.admin_score_display.as_str() {
             "combined" => "combined",
             "per_dimension" => "per_dimension",
@@ -1125,7 +1175,17 @@ pub async fn update_ui_settings_handler(
             state.events.push(
                 "(admin)",
                 "UI settings updated",
-                Some(format!("admin_score_display={}", settings.admin_score_display)),
+                Some(format!(
+                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}], admin_score_display={}",
+                    settings.show_badge_type,
+                    settings.show_badge_topic,
+                    settings.show_badge_confidence,
+                    settings.show_badge_qualities,
+                    settings.show_badge_penalties,
+                    settings.show_badge_limitations,
+                    settings.show_badge_warnings,
+                    settings.admin_score_display,
+                )),
             );
         }
     }
