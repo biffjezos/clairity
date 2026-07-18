@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::api::SharedState;
+use crate::config::CrawlScope;
 use crate::db::{Store, StoredPage};
 use crate::models::{AnalysisConfig, Document, DocumentAnalysis};
 use crate::pipeline;
@@ -115,6 +116,36 @@ pub async fn run(state: SharedState) {
             continue;
         }
 
+        // Prioritized seeds (see Settings::priority_seed_mode) always drain
+        // completely before the regular queue is even looked at, whenever
+        // this queue is non-empty - not just this tick's batch, every tick,
+        // until it's empty. This is what makes "seed one page on a site"
+        // able to become "finish indexing the whole site before touching
+        // the regular queue": the regular queue is never dequeued from at
+        // all while this has anything pending, so its contents and order
+        // stay completely untouched in the meantime.
+        let priority_batch = state
+            .priority_queue
+            .dequeue_batch(settings.max_concurrent_domains, settings.random_order);
+        if !priority_batch.is_empty() {
+            let handles: Vec<_> = priority_batch
+                .into_iter()
+                .map(|url| {
+                    let state = state.clone();
+                    let db = db.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = crawl_one(&state, &db, url.clone(), true).await {
+                            tracing::warn!("Crawler tick failed for {} (priority): {}", url, e);
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                let _ = handle.await;
+            }
+            continue;
+        }
+
         let batch = state
             .crawl_queue
             .dequeue_batch(settings.max_concurrent_domains, settings.random_order);
@@ -132,7 +163,7 @@ pub async fn run(state: SharedState) {
                 let state = state.clone();
                 let db = db.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = crawl_one(&state, &db, url.clone()).await {
+                    if let Err(e) = crawl_one(&state, &db, url.clone(), false).await {
                         tracing::warn!("Crawler tick failed for {}: {}", url, e);
                     }
                 })
@@ -145,7 +176,10 @@ pub async fn run(state: SharedState) {
 }
 
 /// Process a single already-dequeued URL: analyze it and store the result.
-async fn crawl_one(state: &SharedState, db: &Store, url: String) -> Result<(), String> {
+/// `from_priority` is whether `url` itself came from `state.priority_queue`
+/// rather than the regular queue - see `distribute_links` for how that
+/// affects where this page's own discovered links end up.
+async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: bool) -> Result<(), String> {
     if state.crawl_queue.is_seen(&url) {
         return Ok(());
     }
@@ -296,10 +330,12 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String) -> Result<(), S
             }
         }
 
-        state.crawl_queue.enqueue_links(
+        distribute_links(
+            state,
             &fetched.links.internal,
             &fetched.links.external,
-            state.config.crawler.scope,
+            from_priority,
+            &settings.priority_seed_mode,
         );
         return Ok(());
     }
@@ -342,10 +378,12 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String) -> Result<(), S
                 }
             }
 
-            state.crawl_queue.enqueue_links(
+            distribute_links(
+                state,
                 &fetched.links.internal,
                 &fetched.links.external,
-                state.config.crawler.scope,
+                from_priority,
+                &settings.priority_seed_mode,
             );
             return Ok(());
         }
@@ -399,11 +437,50 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String) -> Result<(), S
         }
     }
 
-    state.crawl_queue.enqueue_links(
+    distribute_links(
+        state,
         &fetched.links.internal,
         &fetched.links.external,
-        state.config.crawler.scope,
+        from_priority,
+        &settings.priority_seed_mode,
     );
 
     Ok(())
+}
+
+/// Feed a crawled page's discovered links into the appropriate queue(s).
+///
+/// If this page itself came from the priority queue (`from_priority`) and
+/// `priority_seed_mode` calls for propagating its links too, matching
+/// links go into the priority queue *instead of* the regular one - never
+/// both, since duplicating them into the regular queue as well would
+/// violate the promise that the regular queue's contents and order are
+/// never touched by a priority crawl in progress. Everything else goes
+/// into the regular queue exactly as it always has.
+fn distribute_links(
+    state: &SharedState,
+    internal: &[String],
+    external: &[String],
+    from_priority: bool,
+    priority_seed_mode: &str,
+) {
+    let scope = state.config.crawler.scope;
+    let propagate_internal =
+        from_priority && matches!(priority_seed_mode, "seed_and_internal" | "seed_and_all_links");
+    let propagate_external = from_priority && priority_seed_mode == "seed_and_all_links";
+
+    let regular_internal: &[String] = if propagate_internal { &[] } else { internal };
+    let regular_external: &[String] = if propagate_external { &[] } else { external };
+    state.crawl_queue.enqueue_links(regular_internal, regular_external, scope);
+
+    if propagate_internal && matches!(scope, CrawlScope::Internal | CrawlScope::Both) {
+        for link in internal {
+            state.priority_queue.enqueue(link, &state.crawl_queue);
+        }
+    }
+    if propagate_external && matches!(scope, CrawlScope::External | CrawlScope::Both) {
+        for link in external {
+            state.priority_queue.enqueue(link, &state.crawl_queue);
+        }
+    }
 }

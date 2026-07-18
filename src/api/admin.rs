@@ -160,6 +160,7 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         "queue_len": state.crawl_queue.queue_len(),
         "seen_len": state.crawl_queue.seen_len(),
         "verify_queue_len": state.verify_queue.len(),
+        "priority_queue_len": state.priority_queue.len(),
         "max_indexed_pages": state.config.crawler.max_indexed_pages,
         "interval_secs": state.config.crawler.interval_secs,
         "min_content_words": state.config.crawler.min_content_words,
@@ -216,9 +217,10 @@ pub struct SeedForm {
 
 /// `POST /api/admin/seed`: parse one or more URLs (one per line, or
 /// comma-separated) out of a textarea, and queue whichever aren't excluded.
-/// Doesn't call the LLM itself - it just seeds the crawl queue; the
-/// background crawler bot (already running on its own timer, see
-/// CRAWLER_ENABLED) picks queued URLs up on its next ticks.
+/// Doesn't call the LLM itself - it just seeds the crawl queue (or the
+/// priority queue - see `Settings::priority_seed_mode`); the background
+/// crawler bot (already running on its own timer, see CRAWLER_ENABLED)
+/// picks queued URLs up on its next ticks.
 ///
 /// In "skip" mode (default), a URL already present in the index is left
 /// alone. In "force" mode, an already-indexed URL is deleted first (so the
@@ -243,6 +245,12 @@ pub async fn seed_handler(
     } else {
         Vec::new()
     };
+    let priority_seed_mode = if let Some(db) = &state.db {
+        db.load_settings().await.unwrap_or_default().priority_seed_mode
+    } else {
+        "off".to_string()
+    };
+    let prioritized = priority_seed_mode != "off";
 
     let mut to_queue = Vec::new();
     for candidate in &candidates {
@@ -270,7 +278,21 @@ pub async fn seed_handler(
         to_queue.push(normalized);
     }
 
-    let queued = if force {
+    let queued = if prioritized {
+        // force_seed's own seen-clearing is specific to how it re-adds to
+        // CrawlQueue's own todo list - replicate just the clearing part
+        // here, since PriorityQueue::enqueue doesn't do it itself (it's a
+        // substitute for this path, not a wrapper around it).
+        if force {
+            for url in &to_queue {
+                state.crawl_queue.clear_seen(url);
+            }
+        }
+        for url in &to_queue {
+            state.priority_queue.enqueue(url, &state.crawl_queue);
+        }
+        to_queue.len()
+    } else if force {
         state.crawl_queue.force_seed(&to_queue)
     } else {
         state.crawl_queue.seed(&to_queue)
@@ -278,7 +300,11 @@ pub async fn seed_handler(
 
     state.events.push(
         "(admin)",
-        if force { "seeded queue (force re-index)" } else { "seeded queue" },
+        match (prioritized, force) {
+            (true, _) => "seeded priority queue",
+            (false, true) => "seeded queue (force re-index)",
+            (false, false) => "seeded queue",
+        },
         Some(format!(
             "{} queued, {} skipped (excluded or invalid{}) of {} submitted",
             queued,
@@ -332,6 +358,7 @@ pub async fn delete_all_pages_handler(State(state): State<SharedState>) -> impl 
         match db.delete_all_pages().await {
             Ok(count) => {
                 state.crawl_queue.clear();
+                state.priority_queue.clear();
                 state.events.push(
                     "(admin)",
                     "index wiped",
@@ -486,6 +513,11 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
         "search_mode_is_hybrid": settings.search_mode != "keyword_only" && settings.search_mode != "semantic_only",
         "search_mode_is_keyword_only": settings.search_mode == "keyword_only",
         "search_mode_is_semantic_only": settings.search_mode == "semantic_only",
+        "priority_seed_mode_is_off": settings.priority_seed_mode == "off",
+        "priority_seed_mode_is_seed_only": settings.priority_seed_mode == "seed_only",
+        "priority_seed_mode_is_seed_and_internal": settings.priority_seed_mode == "seed_and_internal",
+        "priority_seed_mode_is_seed_and_all_links": settings.priority_seed_mode == "seed_and_all_links",
+        "priority_queue_len": state.priority_queue.len(),
         "exclusion_count": exclusions.len(),
         "exclusions": exclusions,
         "interval_secs": state.config.crawler.interval_secs,
@@ -535,6 +567,8 @@ pub struct SettingsForm {
     pub oversized_document_action: String,
     #[serde(default)]
     pub search_mode: String,
+    #[serde(default)]
+    pub priority_seed_mode: String,
 }
 
 /// `POST /api/admin/settings`: persist updated runtime settings.
@@ -566,6 +600,13 @@ pub async fn update_settings_handler(
             _ => "hybrid",
         }
         .to_string();
+        let priority_seed_mode = match form.priority_seed_mode.as_str() {
+            "seed_only" => "seed_only",
+            "seed_and_internal" => "seed_and_internal",
+            "seed_and_all_links" => "seed_and_all_links",
+            _ => "off",
+        }
+        .to_string();
         let settings = crate::db::Settings {
             max_concurrent_domains: form.max_concurrent_domains.max(1),
             random_order: form.random_order,
@@ -577,6 +618,7 @@ pub async fn update_settings_handler(
             oversized_document_action,
             search_mode,
             crawler_paused,
+            priority_seed_mode,
         };
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save settings: {}", e);
@@ -585,7 +627,7 @@ pub async fn update_settings_handler(
                 "(admin)",
                 "settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, search_mode={}",
+                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, search_mode={}, priority_seed_mode={}",
                     settings.max_concurrent_domains,
                     settings.random_order,
                     settings.require_title,
@@ -595,6 +637,7 @@ pub async fn update_settings_handler(
                     settings.max_content_words,
                     settings.oversized_document_action,
                     settings.search_mode,
+                    settings.priority_seed_mode,
                 )),
             );
         }

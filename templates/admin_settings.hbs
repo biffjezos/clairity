@@ -41,6 +41,10 @@
           URLs listed above</em> from scratch - it never touches the rest of the index. Either way
           this only queues them - the crawler bot picks them up on its own schedule, no separate
           "start" needed.
+          {{#unless priority_seed_mode_is_off}}
+            <strong>Priority indexing is on</strong> (see below) - these will jump ahead of the regular
+            queue.
+          {{/unless}}
         </p>
       </div>
     </div>
@@ -186,6 +190,56 @@
             <label class="form-check-label hero-tagline small" for="search-mode-semantic">
               Semantic only - ignore keyword matching. Falls back to keyword automatically if semantic
               search isn't configured, so this can't silently return zero results.
+            </label>
+          </div>
+
+          <hr class="my-3">
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Priority indexing for new seeds
+          </label>
+          <p class="hero-tagline small mb-2">
+            Controls what happens when URLs are submitted below ("Seed new URLs to crawl"). The regular
+            queue's own contents and order are never touched by this - a prioritized seed (and, depending
+            on the choice below, its links) lives in a separate queue that's always drained completely
+            before the regular queue is touched at all, currently
+            <strong>{{priority_queue_len}} URL(s) pending</strong>. Switching back to "Off" only stops
+            <em>new</em> URLs from being added to it - anything already pending still finishes first.
+          </p>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="priority-seed-off"
+                   name="priority_seed_mode" value="off"
+                   {{#if priority_seed_mode_is_off}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="priority-seed-off">
+              Off (default) - seeds go into the regular queue like any other URL, no special treatment.
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="priority-seed-only"
+                   name="priority_seed_mode" value="seed_only"
+                   {{#if priority_seed_mode_is_seed_only}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="priority-seed-only">
+              Prioritize seed only - just the submitted URL(s) jump the queue; links found while crawling
+              them go into the regular queue as usual.
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="priority-seed-internal"
+                   name="priority_seed_mode" value="seed_and_internal"
+                   {{#if priority_seed_mode_is_seed_and_internal}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="priority-seed-internal">
+              Prioritize seed + internal links - every internal link discovered while crawling a
+              prioritized page is prioritized too, recursively. Seeding one page effectively finishes
+              indexing that whole site before the regular queue resumes.
+            </label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="radio" class="form-check-input" id="priority-seed-all"
+                   name="priority_seed_mode" value="seed_and_all_links"
+                   {{#if priority_seed_mode_is_seed_and_all_links}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="priority-seed-all">
+              Prioritize seed + internal and external links - same as above, but links to other domains
+              discovered along the way are prioritized as well.
             </label>
           </div>
 
