@@ -361,15 +361,17 @@ pub struct Settings {
     /// Same idea as `llm_price_per_million_input_tokens`, for output
     /// tokens.
     pub llm_price_per_million_output_tokens: f64,
-    /// Whether analysis prompts mark their static schema/instructions
-    /// section as cacheable (Anthropic's explicit `cache_control`) so
+    /// Whether analysis prompts opt into provider-side prompt caching, so
     /// repeated calls with the same `document_types`/prompt config are
     /// billed at a fraction of the price on a cache hit. `false` (the
     /// default) sends every prompt uncached, identical to behavior before
-    /// this setting existed. Only Anthropic honors this explicitly - the
-    /// OpenAI-compatible backend (OpenAI, Mistral) caches matching prefixes
-    /// automatically on their end regardless of this setting, so it's a
-    /// no-op there either way. See `prompt::PromptBuilder::cache_boundary`.
+    /// this setting existed. Anthropic gets an explicit `cache_control`
+    /// marker on the static schema/instructions prefix; Mistral gets a
+    /// fixed `prompt_cache_key` (see `llm::openai::MISTRAL_PROMPT_CACHE_KEY`)
+    /// so its own prefix-matching groups all analysis calls into one cache
+    /// scope. OpenAI ignores this setting entirely - its caching is fully
+    /// automatic with no request-level opt-in to set. See
+    /// `prompt::PromptBuilder::cache_boundary`.
     pub llm_prompt_caching_enabled: bool,
     /// Which relevance signal(s) `pipeline::hybrid_search` uses to rank
     /// search results. `"hybrid"` (the default) combines keyword (MongoDB
@@ -854,6 +856,9 @@ impl Store {
             pages_indexed: doc.get_i64("pages_indexed").unwrap_or(0) as u64,
             pages_skipped: doc.get_i64("pages_skipped").unwrap_or(0) as u64,
             pages_failed: doc.get_i64("pages_failed").unwrap_or(0) as u64,
+            llm_prompt_tokens: doc.get_i64("llm_prompt_tokens").unwrap_or(0) as u64,
+            llm_completion_tokens: doc.get_i64("llm_completion_tokens").unwrap_or(0) as u64,
+            llm_cached_tokens: doc.get_i64("llm_cached_tokens").unwrap_or(0) as u64,
         })
     }
 
@@ -870,6 +875,9 @@ impl Store {
                     "pages_indexed": stats.pages_indexed as i64,
                     "pages_skipped": stats.pages_skipped as i64,
                     "pages_failed": stats.pages_failed as i64,
+                    "llm_prompt_tokens": stats.llm_prompt_tokens as i64,
+                    "llm_completion_tokens": stats.llm_completion_tokens as i64,
+                    "llm_cached_tokens": stats.llm_cached_tokens as i64,
                 } },
             )
             .upsert(true)

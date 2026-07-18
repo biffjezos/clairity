@@ -15,6 +15,20 @@ pub fn preview_schema(document_types: &[String], include_aggregator_field: bool)
     templates::schema_json(include_aggregator_field, document_types)
 }
 
+/// The instructions section sent to the LLM alongside the schema (see
+/// `preview_schema`) - `templates::AGGREGATOR_INSTRUCTION` is only appended
+/// when `include_aggregator_field` is true, mirroring
+/// `PromptBuilder::build_instructions_section` exactly, so this preview
+/// changes in step with whatever `document_types`/near-duplicate-detection
+/// config actually produces.
+pub fn preview_instructions(include_aggregator_field: bool) -> String {
+    if include_aggregator_field {
+        format!("{}\n{}", templates::INSTRUCTIONS, templates::AGGREGATOR_INSTRUCTION)
+    } else {
+        templates::INSTRUCTIONS.to_string()
+    }
+}
+
 /// Prompt builder for LLM analysis.
 #[derive(Debug, Clone)]
 pub struct PromptBuilder;
@@ -183,6 +197,25 @@ impl PromptBuilder {
 mod tests {
     use super::*;
     use crate::models::{Document, FilterConfig};
+
+    #[test]
+    fn preview_instructions_matches_the_instructions_section_a_real_prompt_uses() {
+        let builder = PromptBuilder::new();
+        for detect_aggregator_pages in [false, true] {
+            let config = AnalysisConfig {
+                detect_aggregator_pages,
+                ..AnalysisConfig::default()
+            };
+            let doc = document_with_marker();
+            let prompt = builder.build_prompt(&doc, &config);
+            let boundary = builder.cache_boundary(&config);
+            let instructions_end = boundary - 1; // trailing "\n" before the document content
+            let schema_len = builder.build_schema_section(&config).len();
+            let instructions_in_prompt = &prompt[schema_len + 1..instructions_end];
+
+            assert_eq!(instructions_in_prompt, preview_instructions(detect_aggregator_pages));
+        }
+    }
 
     fn document_with_marker() -> Document {
         Document {

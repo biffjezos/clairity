@@ -510,7 +510,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     }
 
     state.events.push(url.as_str(), "analyzing", None);
-    let outcome = match pipeline::run_analysis(
+    let (outcome, usage) = match pipeline::run_analysis(
         llm_config,
         &cleaned_document,
         &analysis_config,
@@ -518,10 +518,10 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     )
     .await
     {
-        Ok(o) => Ok(o.raw_response),
-        Err(e) => Err(e),
+        Ok(o) => (Ok(o.raw_response), o.usage),
+        Err(e) => (Err(e), None),
     };
-    finish_page(state, db, &settings, &pending, &llm_config.model, outcome).await
+    finish_page(state, db, &settings, &pending, &llm_config.model, outcome, usage).await
 }
 
 /// Finish a page whose LLM analysis has come back - parse it, build the
@@ -530,7 +530,9 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
 /// path and `process_batches`' batch-result path so the two can't drift
 /// apart. `raw_response` is `Err` for a page whose LLM call itself failed
 /// (network/API error for the synchronous path; a per-item failure within
-/// an otherwise-successful batch job for the batch path).
+/// an otherwise-successful batch job for the batch path). `usage` is
+/// recorded into `state.stats` regardless of whether parsing later fails -
+/// a badly-shaped response was still a real, billed call.
 async fn finish_page(
     state: &SharedState,
     db: &Store,
@@ -538,6 +540,7 @@ async fn finish_page(
     pending: &crate::crawler::batch::PendingPage,
     model_name: &str,
     raw_response: Result<String, String>,
+    usage: Option<crate::llm::TokenUsage>,
 ) -> Result<(), String> {
     let url = &pending.url;
     let canonical_url = &pending.canonical_url;
@@ -551,6 +554,7 @@ async fn finish_page(
             return Ok(());
         }
     };
+    state.stats.record_llm_usage(usage.as_ref());
 
     let (parsed, parse_error) = pipeline::parse_analysis_response(&raw);
     if let Some(parse_error) = parse_error {
@@ -806,15 +810,17 @@ async fn finish_completed_batch(
             return;
         }
     };
-    let mut by_custom_id: std::collections::HashMap<String, Result<String, String>> =
-        results.into_iter().map(|r| (r.custom_id, r.response)).collect();
+    let mut by_custom_id: std::collections::HashMap<
+        String,
+        (Result<String, String>, Option<crate::llm::TokenUsage>),
+    > = results.into_iter().map(|r| (r.custom_id, (r.response, r.usage))).collect();
 
     let settings = db.load_settings().await.unwrap_or_default();
     for page in &batch.pages {
-        let outcome = by_custom_id
-            .remove(&page.canonical_url)
-            .unwrap_or_else(|| Err("No result returned for this page in the batch".to_string()));
-        if let Err(e) = finish_page(state, db, &settings, page, model_name, outcome).await {
+        let (outcome, usage) = by_custom_id.remove(&page.canonical_url).unwrap_or_else(|| {
+            (Err("No result returned for this page in the batch".to_string()), None)
+        });
+        if let Err(e) = finish_page(state, db, &settings, page, model_name, outcome, usage).await {
             tracing::warn!("Failed to finish batched page {}: {}", page.url, e);
         }
     }

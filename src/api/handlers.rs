@@ -573,7 +573,10 @@ pub async fn analyze_handler(
     )
     .await
     {
-        Ok(outcome) => outcome,
+        Ok(outcome) => {
+            state.stats.record_llm_usage(outcome.usage.as_ref());
+            outcome
+        }
         Err(e) => {
             state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
             state

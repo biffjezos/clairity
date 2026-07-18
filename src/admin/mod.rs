@@ -28,6 +28,17 @@ pub struct RequestStats {
     pub pages_indexed: AtomicU64,
     pub pages_skipped: AtomicU64,
     pub pages_failed: AtomicU64,
+    /// Cumulative LLM token usage across every backend (Anthropic, OpenAI,
+    /// Mistral) - not to be confused with `tokens_issued` above, which
+    /// counts auth access tokens handed out via `/api/token`. See
+    /// `record_llm_usage`.
+    pub llm_prompt_tokens: AtomicU64,
+    pub llm_completion_tokens: AtomicU64,
+    /// Of `llm_prompt_tokens`, how many were served from a provider's
+    /// prompt cache rather than billed at full price - nonzero only when
+    /// `Settings.llm_prompt_caching_enabled` is on and a call actually hit
+    /// the cache.
+    pub llm_cached_tokens: AtomicU64,
 }
 
 /// A point-in-time snapshot of `RequestStats`, suitable for serializing (or
@@ -40,6 +51,9 @@ pub struct RequestStatsSnapshot {
     pub pages_indexed: u64,
     pub pages_skipped: u64,
     pub pages_failed: u64,
+    pub llm_prompt_tokens: u64,
+    pub llm_completion_tokens: u64,
+    pub llm_cached_tokens: u64,
 }
 
 impl RequestStats {
@@ -55,6 +69,9 @@ impl RequestStats {
             pages_indexed: self.pages_indexed.load(Ordering::Relaxed),
             pages_skipped: self.pages_skipped.load(Ordering::Relaxed),
             pages_failed: self.pages_failed.load(Ordering::Relaxed),
+            llm_prompt_tokens: self.llm_prompt_tokens.load(Ordering::Relaxed),
+            llm_completion_tokens: self.llm_completion_tokens.load(Ordering::Relaxed),
+            llm_cached_tokens: self.llm_cached_tokens.load(Ordering::Relaxed),
         }
     }
 
@@ -68,12 +85,27 @@ impl RequestStats {
         self.pages_indexed.store(snapshot.pages_indexed, Ordering::Relaxed);
         self.pages_skipped.store(snapshot.pages_skipped, Ordering::Relaxed);
         self.pages_failed.store(snapshot.pages_failed, Ordering::Relaxed);
+        self.llm_prompt_tokens.store(snapshot.llm_prompt_tokens, Ordering::Relaxed);
+        self.llm_completion_tokens
+            .store(snapshot.llm_completion_tokens, Ordering::Relaxed);
+        self.llm_cached_tokens.store(snapshot.llm_cached_tokens, Ordering::Relaxed);
     }
 
     /// Zero every counter - an admin-triggered reset (see
     /// `admin::reset_stats_handler`), not something that happens on its own.
     pub fn reset(&self) {
         self.restore(&RequestStatsSnapshot::default());
+    }
+
+    /// Add one LLM call's token usage to the running totals - a no-op for
+    /// `None` (the call's backend didn't report usage, or the call itself
+    /// failed before any was returned).
+    pub fn record_llm_usage(&self, usage: Option<&crate::llm::TokenUsage>) {
+        let Some(usage) = usage else { return };
+        self.llm_prompt_tokens.fetch_add(usage.prompt_tokens, Ordering::Relaxed);
+        self.llm_completion_tokens
+            .fetch_add(usage.completion_tokens, Ordering::Relaxed);
+        self.llm_cached_tokens.fetch_add(usage.cached_tokens, Ordering::Relaxed);
     }
 }
 
@@ -242,6 +274,34 @@ mod tests {
         assert_eq!(snapshot.analyze_requests, 3);
         assert_eq!(snapshot.pages_indexed, 1);
         assert_eq!(snapshot.search_requests, 0);
+    }
+
+    #[test]
+    fn record_llm_usage_accumulates_across_calls() {
+        let stats = RequestStats::new();
+        stats.record_llm_usage(Some(&crate::llm::TokenUsage {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            cached_tokens: 0,
+        }));
+        stats.record_llm_usage(Some(&crate::llm::TokenUsage {
+            prompt_tokens: 100,
+            completion_tokens: 25,
+            cached_tokens: 90,
+        }));
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.llm_prompt_tokens, 200);
+        assert_eq!(snapshot.llm_completion_tokens, 45);
+        assert_eq!(snapshot.llm_cached_tokens, 90);
+    }
+
+    #[test]
+    fn record_llm_usage_is_a_no_op_for_none() {
+        let stats = RequestStats::new();
+        stats.record_llm_usage(None);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.llm_prompt_tokens, 0);
     }
 
     #[test]

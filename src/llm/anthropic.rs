@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::models::{AnalysisConfig, Document};
 
-use super::{BackendType, BatchRequest, BatchResult, BatchStatus, LlmBackend, LlmError};
+use super::{AnalyzeResult, BackendType, BatchRequest, BatchResult, BatchStatus, LlmBackend, LlmError};
 
 /// A message for the Anthropic API request. `content` is either a plain
 /// string (the uncached path) or an array of content blocks (the cached
@@ -101,6 +101,31 @@ struct AnthropicResponse {
     r#type: String,
     /// The content blocks in the response.
     content: Vec<ContentBlock>,
+    /// Absent on some malformed/error-adjacent responses - kept optional
+    /// rather than failing the whole response over a missing usage block.
+    #[serde(default)]
+    usage: Option<AnthropicUsage>,
+}
+
+/// Anthropic's per-response token accounting - `cache_read_input_tokens`
+/// and `cache_creation_input_tokens` are only ever nonzero when
+/// `Settings.llm_prompt_caching_enabled` was on for this call.
+#[derive(Debug, Deserialize)]
+struct AnthropicUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+}
+
+impl From<AnthropicUsage> for super::TokenUsage {
+    fn from(u: AnthropicUsage) -> Self {
+        super::TokenUsage {
+            prompt_tokens: u.input_tokens,
+            completion_tokens: u.output_tokens,
+            cached_tokens: u.cache_read_input_tokens,
+        }
+    }
 }
 
 /// One request within a batch submission - see
@@ -199,7 +224,7 @@ impl LlmBackend for AnthropicBackend {
         _document: &Document,
         _config: &AnalysisConfig,
         cache_boundary: Option<usize>,
-    ) -> Result<String, LlmError> {
+    ) -> Result<AnalyzeResult, LlmError> {
         let request = AnthropicRequest {
             model: self.model.clone(),
             max_tokens: 4096, // Default to a high value for full analysis
@@ -263,7 +288,10 @@ impl LlmBackend for AnthropicBackend {
             .text
             .clone();
 
-        Ok(text_content)
+        Ok(AnalyzeResult {
+            text: text_content,
+            usage: response_body.usage.map(Into::into),
+        })
     }
 
     fn backend_type(&self) -> BackendType {
@@ -388,24 +416,32 @@ impl LlmBackend for AnthropicBackend {
                     continue;
                 }
             };
-            let response = match parsed.result {
-                BatchResultPayload::Succeeded { message } => message
-                    .content
-                    .iter()
-                    .find(|b| b.r#type == "text")
-                    .map(|b| b.text.clone())
-                    .ok_or_else(|| "No text content in batch result".to_string()),
-                BatchResultPayload::Errored { error } => Err(format!(
-                    "{}: {}",
-                    error.error_type.unwrap_or_else(|| "error".to_string()),
-                    error.message.unwrap_or_default()
-                )),
-                BatchResultPayload::Canceled => Err("Request was canceled".to_string()),
-                BatchResultPayload::Expired => Err("Request expired before processing".to_string()),
+            let (response, usage) = match parsed.result {
+                BatchResultPayload::Succeeded { message } => {
+                    let usage = message.usage.map(Into::into);
+                    let text = message
+                        .content
+                        .iter()
+                        .find(|b| b.r#type == "text")
+                        .map(|b| b.text.clone())
+                        .ok_or_else(|| "No text content in batch result".to_string());
+                    (text, usage)
+                }
+                BatchResultPayload::Errored { error } => (
+                    Err(format!(
+                        "{}: {}",
+                        error.error_type.unwrap_or_else(|| "error".to_string()),
+                        error.message.unwrap_or_default()
+                    )),
+                    None,
+                ),
+                BatchResultPayload::Canceled => (Err("Request was canceled".to_string()), None),
+                BatchResultPayload::Expired => (Err("Request expired before processing".to_string()), None),
             };
             results.push(BatchResult {
                 custom_id: parsed.custom_id,
                 response,
+                usage,
             });
         }
         Ok(results)
@@ -415,6 +451,19 @@ impl LlmBackend for AnthropicBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anthropic_usage_converts_into_token_usage() {
+        let usage = AnthropicUsage {
+            input_tokens: 1000,
+            output_tokens: 50,
+            cache_read_input_tokens: 900,
+        };
+        let converted: super::super::TokenUsage = usage.into();
+        assert_eq!(converted.prompt_tokens, 1000);
+        assert_eq!(converted.completion_tokens, 50);
+        assert_eq!(converted.cached_tokens, 900);
+    }
 
     #[test]
     fn build_message_content_is_plain_text_when_caching_is_disabled() {
