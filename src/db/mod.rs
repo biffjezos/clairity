@@ -235,6 +235,25 @@ pub struct Settings {
     /// keyword-only if semantic search isn't actually configured, so this
     /// setting can never silently produce zero results.
     pub search_mode: String,
+    /// Minimum Qdrant cosine similarity (roughly `-1.0..1.0`, in practice
+    /// almost always positive for text embeddings) a semantic candidate
+    /// must clear to be considered a real match at all, before it's even
+    /// handed to Reciprocal Rank Fusion. Qdrant's nearest-neighbor search
+    /// has no concept of "no good matches" on its own - it always returns
+    /// the closest `limit` vectors, however far away they actually are, so
+    /// without this floor a query with nothing genuinely relevant in the
+    /// corpus still gets confidently-ranked, unrelated results (e.g. a
+    /// query about a sports rule surfacing an article about interpersonal
+    /// boundaries, because both texts touch the abstract concept of a
+    /// "boundary" even though the topics have nothing to do with each
+    /// other). Only applies to the semantic side; keyword matches are
+    /// unaffected. `0.4` is a reasoned starting point, not something
+    /// empirically tuned against any specific corpus or embedding model -
+    /// watch the raw similarity Qdrant returns via
+    /// `Settings.admin_score_display` and adjust from there. `0.0` disables
+    /// filtering entirely (every candidate Qdrant returns is kept, the
+    /// pre-existing behavior).
+    pub semantic_min_similarity: f64,
     /// Whether `pipeline::hybrid_search` applies the LLM-judged quality
     /// multiplier on top of relevance (RRF) at all. `true` (the default):
     /// quality can boost a result's score (see `ranking_quality_influence`
@@ -407,6 +426,7 @@ impl Default for Settings {
             max_content_words: 8000,
             oversized_document_action: "skip".to_string(),
             search_mode: "hybrid".to_string(),
+            semantic_min_similarity: 0.4,
             quality_ranking_enabled: true,
             ranking_quality_influence: 0.5,
             ranking_weight_answer_quality: 1.0,
@@ -553,6 +573,9 @@ impl Store {
                 .get_str("search_mode")
                 .map(|s| s.to_string())
                 .unwrap_or(defaults.search_mode),
+            semantic_min_similarity: doc
+                .get_f64("semantic_min_similarity")
+                .unwrap_or(defaults.semantic_min_similarity),
             quality_ranking_enabled: doc
                 .get_bool("quality_ranking_enabled")
                 .unwrap_or(defaults.quality_ranking_enabled),
@@ -609,6 +632,7 @@ impl Store {
                     "max_content_words": settings.max_content_words as i64,
                     "oversized_document_action": &settings.oversized_document_action,
                     "search_mode": &settings.search_mode,
+                    "semantic_min_similarity": settings.semantic_min_similarity,
                     "quality_ranking_enabled": settings.quality_ranking_enabled,
                     "ranking_quality_influence": settings.ranking_quality_influence,
                     "ranking_weight_answer_quality": settings.ranking_weight_answer_quality,

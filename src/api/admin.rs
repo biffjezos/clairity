@@ -807,6 +807,7 @@ pub async fn admin_search_handler(State(state): State<SharedState>) -> impl Into
         "search_mode_is_hybrid": settings.search_mode != "keyword_only" && settings.search_mode != "semantic_only",
         "search_mode_is_keyword_only": settings.search_mode == "keyword_only",
         "search_mode_is_semantic_only": settings.search_mode == "semantic_only",
+        "semantic_min_similarity": settings.semantic_min_similarity,
         "quality_ranking_enabled": settings.quality_ranking_enabled,
         "ranking_quality_influence": settings.ranking_quality_influence,
         "ranking_weight_answer_quality": settings.ranking_weight_answer_quality,
@@ -929,6 +930,7 @@ pub async fn update_crawler_settings_handler(
 pub struct SearchSettingsForm {
     #[serde(default)]
     pub search_mode: String,
+    pub semantic_min_similarity: f64,
     #[serde(default)]
     pub quality_ranking_enabled: bool,
     pub ranking_quality_influence: f64,
@@ -963,6 +965,7 @@ pub async fn update_search_settings_handler(
             _ => "hybrid",
         }
         .to_string();
+        settings.semantic_min_similarity = form.semantic_min_similarity.clamp(-1.0, 1.0);
         settings.quality_ranking_enabled = form.quality_ranking_enabled;
         settings.ranking_quality_influence = form.ranking_quality_influence.max(0.0);
         settings.ranking_weight_answer_quality = form.ranking_weight_answer_quality.max(0.0);
@@ -999,8 +1002,9 @@ pub async fn update_search_settings_handler(
                 "(admin)",
                 "search settings updated",
                 Some(format!(
-                    "search_mode={}, quality_ranking_enabled={}, ranking_quality_influence={}, ranking_weights=[answer={}, evidence={}, solving={}, unanswered={}, unsupported={}, limitations={}, warnings={}], search_focus_types={:?}, search_focus_topics={:?}, admin_score_display={}",
+                    "search_mode={}, semantic_min_similarity={}, quality_ranking_enabled={}, ranking_quality_influence={}, ranking_weights=[answer={}, evidence={}, solving={}, unanswered={}, unsupported={}, limitations={}, warnings={}], search_focus_types={:?}, search_focus_topics={:?}, admin_score_display={}",
                     settings.search_mode,
+                    settings.semantic_min_similarity,
                     settings.quality_ranking_enabled,
                     settings.ranking_quality_influence,
                     settings.ranking_weight_answer_quality,

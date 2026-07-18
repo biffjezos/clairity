@@ -510,6 +510,12 @@ pub struct ScoredPage {
     /// quality multiplier - equal to `relevance_score` when that's off.
     /// This is what results are actually sorted by.
     pub final_score: f64,
+    /// Raw Qdrant cosine similarity between the query and this page, if it
+    /// came back from semantic search (already cleared
+    /// `settings.semantic_min_similarity`, since anything below that was
+    /// dropped before RRF ever saw it). `None` if this result only matched
+    /// on keyword search, or semantic search isn't configured/enabled.
+    pub semantic_similarity: Option<f32>,
 }
 
 pub async fn hybrid_search(
@@ -538,15 +544,26 @@ pub async fn hybrid_search(
             None
         }
     };
-    let (keyword_result, semantic_urls) = tokio::join!(keyword_future, semantic_future);
+    let (keyword_result, semantic_candidates_result) = tokio::join!(keyword_future, semantic_future);
     let keyword_pages = keyword_result?;
 
-    let keyword_urls: Vec<String> = keyword_pages.iter().map(|p| p.url.clone()).collect();
-    let semantic_urls: Vec<String> = semantic_urls
+    // Qdrant's nearest-neighbor search has no concept of "no good match" -
+    // it always returns the closest `limit` vectors, however distant. This
+    // floor is what turns "closest available junk" back into "no semantic
+    // match" for a query with nothing genuinely relevant in the corpus -
+    // see Settings::semantic_min_similarity's doc comment for why that
+    // matters and how the default was chosen.
+    let min_similarity = settings.semantic_min_similarity as f32;
+    let semantic_candidates: Vec<(String, f32)> = semantic_candidates_result
         .unwrap_or_default()
         .into_iter()
-        .map(|(url, _similarity)| url)
+        .filter(|(_, similarity)| *similarity >= min_similarity)
         .collect();
+    let semantic_similarity_by_url: std::collections::HashMap<String, f32> =
+        semantic_candidates.iter().cloned().collect();
+
+    let keyword_urls: Vec<String> = keyword_pages.iter().map(|p| p.url.clone()).collect();
+    let semantic_urls: Vec<String> = semantic_candidates.into_iter().map(|(url, _)| url).collect();
     let rrf_scores = reciprocal_rank_fusion([keyword_urls.as_slice(), semantic_urls.as_slice()]);
 
     // Pages already fetched via the keyword search are reused directly; any
@@ -579,10 +596,12 @@ pub async fn hybrid_search(
             } else {
                 rrf_score
             };
+            let semantic_similarity = semantic_similarity_by_url.get(&url).copied();
             Some(ScoredPage {
                 page,
                 relevance_score: rrf_score,
                 final_score,
+                semantic_similarity,
             })
         })
         .collect();

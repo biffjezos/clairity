@@ -84,6 +84,12 @@ fn detail_sections(analysis: &DocumentAnalysis) -> Vec<DetailSection> {
 #[derive(Debug, Clone, Serialize)]
 struct AdminScoreDisplay {
     relevance_score: String,
+    /// Raw Qdrant cosine similarity, if this result came from semantic
+    /// search (see `pipeline::ScoredPage::semantic_similarity`) - shown
+    /// regardless of `"combined"` vs `"per_dimension"`, since it's a
+    /// relevance signal, not a quality one. `None` (nothing rendered) for a
+    /// keyword-only match, not to be confused with a real `0.0` score.
+    semantic_similarity: Option<String>,
     quality_combined: Option<String>,
     quality_dimensions: Option<QualityDimensionsView>,
 }
@@ -116,11 +122,13 @@ fn build_admin_score(
     settings: &crate::db::Settings,
 ) -> Option<AdminScoreDisplay> {
     let relevance_score = format!("{:.4}", scored.relevance_score);
+    let semantic_similarity = scored.semantic_similarity.map(|s| format!("{:.3}", s));
     match mode {
         "combined" => {
             let weighted = crate::pipeline::weighted_quality_score(&scored.page.analysis, settings);
             Some(AdminScoreDisplay {
                 relevance_score,
+                semantic_similarity,
                 quality_combined: Some(format!("{:.2}", weighted)),
                 quality_dimensions: None,
             })
@@ -130,6 +138,7 @@ fn build_admin_score(
             let q = &analysis.quality;
             Some(AdminScoreDisplay {
                 relevance_score,
+                semantic_similarity,
                 quality_combined: None,
                 quality_dimensions: Some(QualityDimensionsView {
                     answer_quality: format!("{:.2}", q.answer_quality.unwrap_or(0.0)),
@@ -418,6 +427,7 @@ mod tests {
             },
             relevance_score: 0.0164,
             final_score: 0.0201,
+            semantic_similarity: Some(0.62),
         }
     }
 
