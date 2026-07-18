@@ -211,6 +211,23 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         return Ok(());
     }
 
+    // Sitemap discovery, triggered once per domain (see
+    // `SitemapCache::discover` - `None` on every call after the first for a
+    // given domain). Runs whenever `crawl_link_mode` isn't "off", for all
+    // three non-off modes - even `"sitemap_only"` needs this to actually
+    // find anything, since that mode never scrapes page links at all (see
+    // `distribute_links`).
+    if settings.crawl_link_mode != "off" {
+        if let Some(sitemap_urls) = state.sitemap.discover(&url).await {
+            let added = state.crawl_queue.seed(&sitemap_urls);
+            state.events.push(
+                url.as_str(),
+                "sitemap discovered",
+                Some(format!("{} URL(s) found, {} newly queued", sitemap_urls.len(), added)),
+            );
+        }
+    }
+
     // Check the DB directly, not just the in-memory seen-list: the queue
     // and seen-list don't survive a restart, so a URL can end up queued
     // again (e.g. rediscovered as a link, or re-seeded) while it's already
@@ -347,7 +364,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
             &fetched.links.internal,
             &fetched.links.external,
             from_priority,
-            &settings.priority_seed_mode,
+            &settings,
         );
         return Ok(());
     }
@@ -395,7 +412,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
                 &fetched.links.internal,
                 &fetched.links.external,
                 from_priority,
-                &settings.priority_seed_mode,
+                &settings,
             );
             return Ok(());
         }
@@ -458,7 +475,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         &fetched.links.internal,
         &fetched.links.external,
         from_priority,
-        &settings.priority_seed_mode,
+        &settings,
     );
 
     Ok(())
@@ -466,20 +483,30 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
 
 /// Feed a crawled page's discovered links into the appropriate queue(s).
 ///
-/// If this page itself came from the priority queue (`from_priority`) and
-/// `priority_seed_mode` calls for propagating its links too, matching
-/// links go into the priority queue *instead of* the regular one - never
-/// both, since duplicating them into the regular queue as well would
-/// violate the promise that the regular queue's contents and order are
-/// never touched by a priority crawl in progress. Everything else goes
-/// into the regular queue exactly as it always has.
+/// If `Settings::crawl_link_mode` is `"sitemap_only"`, this is a no-op -
+/// that mode never queues links scraped from a page, full stop, regardless
+/// of whether a sitemap was found for this domain (see
+/// `Settings::crawl_link_mode`'s doc comment - deliberately no fallback).
+///
+/// Otherwise: if this page itself came from the priority queue
+/// (`from_priority`) and `priority_seed_mode` calls for propagating its
+/// links too, matching links go into the priority queue *instead of* the
+/// regular one - never both, since duplicating them into the regular queue
+/// as well would violate the promise that the regular queue's contents and
+/// order are never touched by a priority crawl in progress. Everything
+/// else goes into the regular queue exactly as it always has.
 fn distribute_links(
     state: &SharedState,
     internal: &[String],
     external: &[String],
     from_priority: bool,
-    priority_seed_mode: &str,
+    settings: &crate::db::Settings,
 ) {
+    if settings.crawl_link_mode == "sitemap_only" {
+        return;
+    }
+
+    let priority_seed_mode = settings.priority_seed_mode.as_str();
     let scope = state.config.crawler.scope;
     let propagate_internal =
         from_priority && matches!(priority_seed_mode, "seed_and_internal" | "seed_and_all_links");

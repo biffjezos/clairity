@@ -23,6 +23,7 @@
             <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawler</a></li>
             <li class="nav-item"><a href="/admin/search" class="nav-link hero-tagline">search</a></li>
             <li class="nav-item"><a href="/admin/corpus" class="nav-link hero-tagline">corpus</a></li>
+            <li class="nav-item"><a href="/admin/settings/ui" class="nav-link hero-tagline">ui</a></li>
             <li class="nav-item"><a href="/admin/handbook" class="nav-link hero-tagline">handbook</a></li>
             <li class="nav-item"><a href="/admin/logout" class="nav-link hero-tagline">log out</a></li>
           </ul>
@@ -151,7 +152,7 @@
                 <input type="checkbox" class="btn-check" id="focus-type-{{@index}}"
                        name="search_focus_types" value="{{this.name}}" autocomplete="off"
                        {{#if this.checked}}checked{{/if}}>
-                <label class="btn btn-outline-info btn-sm" for="focus-type-{{@index}}">
+                <label class="btn badge-toggle-type btn-sm" for="focus-type-{{@index}}">
                   {{this.name}} ({{this.count}})
                 </label>
               {{/each}}
@@ -169,7 +170,7 @@
                 <input type="checkbox" class="btn-check" id="focus-topic-{{@index}}"
                        name="search_focus_topics" value="{{this.name}}" autocomplete="off"
                        {{#if this.checked}}checked{{/if}}>
-                <label class="btn btn-outline-info btn-sm" for="focus-topic-{{@index}}">
+                <label class="btn badge-toggle-topic btn-sm" for="focus-topic-{{@index}}">
                   {{this.name}} ({{this.count}})
                 </label>
               {{/each}}
@@ -177,30 +178,6 @@
           {{else}}
             <p class="hero-tagline small mb-3">No indexed pages with a topic yet.</p>
           {{/if}}
-
-          <hr class="my-3">
-
-          <label class="form-label hero-tagline small mb-1 d-block">
-            Score display <span class="text-muted">(admin only, never shown to a regular visitor)</span>
-          </label>
-          <div class="form-check">
-            <input type="radio" class="form-check-input" id="admin-score-display-off"
-                   name="admin_score_display" value="off"
-                   {{#if admin_score_display_is_off}}checked{{/if}}>
-            <label class="form-check-label hero-tagline small" for="admin-score-display-off">Off (default)</label>
-          </div>
-          <div class="form-check">
-            <input type="radio" class="form-check-input" id="admin-score-display-combined"
-                   name="admin_score_display" value="combined"
-                   {{#if admin_score_display_is_combined}}checked{{/if}}>
-            <label class="form-check-label hero-tagline small" for="admin-score-display-combined">Combined</label>
-          </div>
-          <div class="form-check mb-3">
-            <input type="radio" class="form-check-input" id="admin-score-display-per-dimension"
-                   name="admin_score_display" value="per_dimension"
-                   {{#if admin_score_display_is_per_dimension}}checked{{/if}}>
-            <label class="form-check-label hero-tagline small" for="admin-score-display-per-dimension">Per-dimension</label>
-          </div>
 
           <button class="btn btn-search btn-sm" type="submit">Save search settings</button>
         </form>

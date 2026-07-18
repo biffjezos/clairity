@@ -399,6 +399,26 @@ pub struct Settings {
     /// stops the regular queue picking back up once the priority queue
     /// empties.
     pub priority_seed_mode: String,
+    /// How the crawler discovers new URLs to queue from a page it's just
+    /// crawled. `"off"` (the default): today's original behavior -
+    /// internal/external links scraped from the page are queued exactly as
+    /// they always have been, `crawl_link_mode` plays no part at all.
+    /// `"sitemap_only"`: the crawler queues URLs **only** from each
+    /// domain's `/sitemap.xml` (fetched and cached once per domain - see
+    /// `crawler::sitemap::SitemapCache`) - scraped page links are never
+    /// queued in this mode, full stop. If a domain has no sitemap (missing,
+    /// empty, or unfetchable), **zero** URLs are discovered from it via
+    /// crawling; there is deliberately no fallback to page-link-scraping -
+    /// that would defeat the point of choosing this mode to save crawl
+    /// time on sites that already publish a complete URL list.
+    /// `"sitemap_and_internal"`: sitemap URLs are queued as additional
+    /// seeds, and normal internal-link scraping also continues
+    /// unconditionally - its own permanent behavior in this mode, present
+    /// whether or not a sitemap exists for a given domain, not a fallback
+    /// triggered by sitemap absence. `"sitemap_and_all_links"`: same, plus
+    /// external links are scraped and queued too (mirrors
+    /// `priority_seed_mode`'s `"seed_and_all_links"` naming).
+    pub crawl_link_mode: String,
     /// If non-empty, `pipeline::hybrid_search` only returns pages whose
     /// `type` is in this list (compared case-insensitively) - e.g. narrow
     /// search results to just `"blog"` while the corpus keeps everything
@@ -479,6 +499,7 @@ impl Default for Settings {
             ranking_weight_warnings: 0.0,
             crawler_paused: false,
             priority_seed_mode: "off".to_string(),
+            crawl_link_mode: "off".to_string(),
             search_focus_types: Vec::new(),
             search_focus_topics: Vec::new(),
             admin_score_display: "off".to_string(),
@@ -649,6 +670,10 @@ impl Store {
                 .get_str("priority_seed_mode")
                 .map(|s| s.to_string())
                 .unwrap_or(defaults.priority_seed_mode),
+            crawl_link_mode: doc
+                .get_str("crawl_link_mode")
+                .map(|s| s.to_string())
+                .unwrap_or(defaults.crawl_link_mode),
             search_focus_types,
             search_focus_topics,
             admin_score_display: doc
@@ -685,6 +710,7 @@ impl Store {
                     "ranking_weight_warnings": settings.ranking_weight_warnings,
                     "crawler_paused": settings.crawler_paused,
                     "priority_seed_mode": &settings.priority_seed_mode,
+                    "crawl_link_mode": &settings.crawl_link_mode,
                     "search_focus_types": settings.search_focus_types.join(", "),
                     "search_focus_topics": settings.search_focus_topics.join(", "),
                     "admin_score_display": &settings.admin_score_display,
