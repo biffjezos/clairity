@@ -8,8 +8,15 @@ use crate::llm::{BackendType, LlmConfig};
 /// Application configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
-    /// LLM backend configuration.
+    /// LLM backend configuration, used for on-demand `/api/analyze` calls.
     pub llm: LlmConfig,
+    /// Optional separate, typically cheaper, LLM backend for the background
+    /// crawler's bulk indexing calls (e.g. Mistral instead of Anthropic) -
+    /// `None` (the default) means the crawler reuses `llm`, same as before
+    /// this setting existed. Set via `LLM_INDEX_API_KEY` (and friends) -
+    /// see `AppConfig::load`. Only the crawler bot uses this; `/api/analyze`
+    /// always uses `llm`, since that's an interactive, on-demand call.
+    pub llm_index: Option<LlmConfig>,
     /// Server port.
     #[serde(default = "default_port")]
     pub port: u16,
@@ -196,6 +203,14 @@ fn default_log_level() -> String {
     "info".to_string()
 }
 
+fn default_model_for(backend_type: BackendType) -> String {
+    match backend_type {
+        BackendType::OpenAI => "gpt-4".to_string(),
+        BackendType::Anthropic => "claude-3-sonnet-20240229".to_string(),
+        BackendType::Mistral => "mistral-small-latest".to_string(),
+    }
+}
+
 impl AppConfig {
     /// Load configuration from environment variables.
     pub fn load() -> Result<Self, String> {
@@ -210,13 +225,7 @@ impl AppConfig {
         let api_key = env::var("LLM_API_KEY")
             .map_err(|_| "LLM_API_KEY environment variable not set".to_string())?;
 
-        let model = env::var("LLM_MODEL")
-            .unwrap_or_else(|_| {
-                match backend_type {
-                    BackendType::OpenAI => "gpt-4".to_string(),
-                    BackendType::Anthropic => "claude-3-sonnet-20240229".to_string(),
-                }
-            });
+        let model = env::var("LLM_MODEL").unwrap_or_else(|_| default_model_for(backend_type));
 
         let timeout = env::var("LLM_TIMEOUT")
             .unwrap_or_else(|_| "30".to_string())
@@ -303,6 +312,32 @@ impl AppConfig {
                 .map_err(|_| "Invalid MAX_TOKENS_PER_IP value".to_string())?,
         };
 
+        // Optional separate backend for the crawler's bulk indexing calls,
+        // e.g. a cheaper model than the one used for interactive
+        // /api/analyze calls. All-or-nothing on LLM_INDEX_API_KEY, same
+        // pattern as `db`/`semantic` above - unset means the crawler just
+        // reuses `llm`, identical to behavior before this setting existed.
+        let llm_index = match env::var("LLM_INDEX_API_KEY").ok() {
+            Some(api_key) => {
+                let backend_type = env::var("LLM_INDEX_BACKEND")
+                    .unwrap_or_else(|_| "mistral".to_string())
+                    .parse::<BackendType>()
+                    .map_err(|_| "Invalid LLM_INDEX_BACKEND value".to_string())?;
+                let model = env::var("LLM_INDEX_MODEL").unwrap_or_else(|_| default_model_for(backend_type));
+                let timeout = env::var("LLM_INDEX_TIMEOUT")
+                    .unwrap_or_else(|_| "30".to_string())
+                    .parse::<u64>()
+                    .map_err(|_| "Invalid LLM_INDEX_TIMEOUT value".to_string())?;
+                Some(LlmConfig {
+                    backend_type,
+                    api_key,
+                    model,
+                    timeout,
+                })
+            }
+            None => None,
+        };
+
         // Admin area is only enabled when BOTH credentials are set.
         let admin = match (env::var("ADMIN_EMAIL").ok(), env::var("ADMIN_TOKEN").ok()) {
             (Some(email), Some(token)) => Some(AdminConfig { email, token }),
@@ -322,6 +357,7 @@ impl AppConfig {
                 model,
                 timeout,
             },
+            llm_index,
             port,
             log_level,
             db,
@@ -343,6 +379,7 @@ impl Default for AppConfig {
                 model: "gpt-4".to_string(),
                 timeout: 30,
             },
+            llm_index: None,
             port: 3000,
             log_level: "info".to_string(),
             db: None,

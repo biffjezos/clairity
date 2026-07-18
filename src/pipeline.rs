@@ -337,19 +337,89 @@ pub async fn embed_and_index(semantic: &SemanticServices, page: &StoredPage) -> 
 /// without letting rank 1 completely dominate rank 2.
 const RRF_K: f64 = 60.0;
 
-/// How much LLM-judged quality can boost a result's rank: up to this
-/// fraction on top of its relevance score. Bounded and multiplicative so
-/// quality can reorder *within* a relevant cluster, but can never let an
-/// irrelevant-but-excellent page outrank a clearly relevant one - unlike a
-/// plain-addition blend, which mixes an unbounded relevance score with
-/// quality on incommensurate scales.
-const QUALITY_WEIGHT: f64 = 0.5;
+/// Penalty derived from how many limitations the LLM listed for a document
+/// (`DocumentAnalysis::limitations`) - not one of `Quality`'s own five
+/// dimensions (the LLM doesn't score it directly), but a natural additional
+/// ranking signal: more listed limitations plausibly means a shakier
+/// document. -0.1 per limitation, capped at -1.0 (the same range as
+/// `Quality`'s own penalty dimensions), 0.0 when there are none. Excluded
+/// from ranking by default (`Settings::ranking_weight_limitations` is 0.0)
+/// since it wasn't part of the original quality formula - an admin opts in
+/// deliberately, same reasoning as every other off-by-default toggle this
+/// codebase adds.
+pub(crate) fn limitations_penalty(analysis: &DocumentAnalysis) -> f64 {
+    let count = analysis.limitations.len();
+    if count == 0 {
+        // Explicit +0.0, not just whatever `0 * -0.1` produces (IEEE 754
+        // gives -0.0 there) - `{:.2}` would otherwise render the no-op
+        // case as the confusing "-0.00" instead of "0.00".
+        return 0.0;
+    }
+    (count as f64 * -0.1).max(-1.0)
+}
 
-/// Map `Quality::total`'s documented `-2.0..3.0` range to `0.0..1.0`, so it
-/// can be used as a bounded multiplier rather than added to a
-/// differently-scaled relevance score.
-fn quality_norm(total: f64) -> f64 {
-    ((total + 2.0) / 5.0).clamp(0.0, 1.0)
+/// Same idea as `limitations_penalty`, from `DocumentAnalysis::meta.warnings`
+/// - general warnings the LLM raised about the analysis/document itself.
+pub(crate) fn warnings_penalty(analysis: &DocumentAnalysis) -> f64 {
+    let count = analysis.meta.warnings.len();
+    if count == 0 {
+        return 0.0;
+    }
+    (count as f64 * -0.1).max(-1.0)
+}
+
+/// The ranking-relevant quality signal for one document: a weighted sum of
+/// `Quality`'s five dimensions plus `limitations_penalty`/`warnings_penalty`,
+/// using the per-dimension weights in `settings` (see their doc comments on
+/// `Settings`) - a weight of `0.0` excludes that dimension from ranking
+/// entirely without hiding it from the UI (it's still shown as a detail
+/// section/badge either way).
+///
+/// Distinct from `Quality::total()`, which is a fixed, unweighted total used
+/// for corpus-wide quality insight (the `/admin/corpus` histogram, bulk
+/// low-quality cleanup) - that number stays stable no matter how ranking
+/// weights are currently tuned, since it's describing the corpus, not
+/// driving a search. This one is what actually feeds `hybrid_search`'s
+/// ranking multiplier.
+pub(crate) fn weighted_quality_score(analysis: &DocumentAnalysis, settings: &crate::db::Settings) -> f64 {
+    let q = &analysis.quality;
+    settings.ranking_weight_answer_quality * q.answer_quality.unwrap_or(0.0)
+        + settings.ranking_weight_evidence_quality * q.evidence_quality.unwrap_or(0.0)
+        + settings.ranking_weight_solving_quality * q.solving_quality.unwrap_or(0.0)
+        + settings.ranking_weight_unanswered_penalty * q.unanswered_penalty.unwrap_or(0.0)
+        + settings.ranking_weight_unsupported_claims_penalty * q.unsupported_claims_penalty.unwrap_or(0.0)
+        + settings.ranking_weight_limitations * limitations_penalty(analysis)
+        + settings.ranking_weight_warnings * warnings_penalty(analysis)
+}
+
+/// Map a `weighted_quality_score` to `0.0..1.0`, using the min/max that
+/// score could theoretically reach given the *current* weights - a
+/// generalization of the old fixed `-2.0..3.0` mapping this replaces (which
+/// is exactly what this produces under the default weights: the five
+/// original dimensions at `1.0`, the two opt-in ones at `0.0`). The three
+/// positive dimensions (answer/evidence/solving) each range `0.0..1.0`; the
+/// four penalty dimensions (unanswered/unsupported/limitations/warnings)
+/// each range `-1.0..0.0` - so the achievable max is the sum of the
+/// positive-dimension weights (each maxed out, penalties at zero) and the
+/// achievable min is the negative sum of the penalty-dimension weights
+/// (each maxed out, positives at zero). Weights are expected to be `>=
+/// 0.0` (negative weights would invert a dimension's meaning and aren't
+/// supported - `update_search_settings_handler` clamps to that). Returns a neutral
+/// `0.5` if every weight is `0.0`, since quality can't move the score
+/// either way then - equivalent in effect to `quality_ranking_enabled:
+/// false`.
+pub(crate) fn weighted_quality_norm(weighted_score: f64, settings: &crate::db::Settings) -> f64 {
+    let max_possible = settings.ranking_weight_answer_quality
+        + settings.ranking_weight_evidence_quality
+        + settings.ranking_weight_solving_quality;
+    let min_possible = -(settings.ranking_weight_unanswered_penalty
+        + settings.ranking_weight_unsupported_claims_penalty
+        + settings.ranking_weight_limitations
+        + settings.ranking_weight_warnings);
+    if (max_possible - min_possible).abs() < f64::EPSILON {
+        return 0.5;
+    }
+    ((weighted_score - min_possible) / (max_possible - min_possible)).clamp(0.0, 1.0)
 }
 
 /// Reciprocal Rank Fusion: combine any number of ranked URL lists into one
@@ -409,8 +479,9 @@ async fn semantic_candidates(
 /// apart - see this module's own doc comment for why that matters.
 ///
 /// Ranking is Reciprocal Rank Fusion over the two lists' positions, then a
-/// bounded LLM-quality multiplier on top (see `RRF_K`/`QUALITY_WEIGHT`
-/// above for why, not raw score addition). If `semantic` is `None`, this
+/// bounded LLM-quality multiplier on top (see `RRF_K` above, and
+/// `Settings.ranking_quality_influence`/`ranking_weight_*` for why, not raw
+/// score addition). If `semantic` is `None`, this
 /// degenerates to keyword-only RRF - still a strict improvement over
 /// adding an unbounded Mongo textScore to quality, so keyword-only
 /// deployments benefit from this fix too.
@@ -500,8 +571,9 @@ pub async fn hybrid_search(
                 return None;
             }
             let final_score = if settings.quality_ranking_enabled {
-                let quality = quality_norm(page.analysis.quality.total());
-                rrf_score * (1.0 + QUALITY_WEIGHT * quality)
+                let weighted = weighted_quality_score(&page.analysis, settings);
+                let quality = weighted_quality_norm(weighted, settings);
+                rrf_score * (1.0 + settings.ranking_quality_influence * quality)
             } else {
                 rrf_score
             };
@@ -524,27 +596,7 @@ pub async fn hybrid_search(
 /// exclusion. A page missing `type`/`topic` entirely fails a non-empty
 /// filter on that dimension, same as a confidently-known mismatch.
 fn matches_search_focus(page: &StoredPage, settings: &crate::db::Settings) -> bool {
-    if !settings.search_focus_types.is_empty() {
-        let matches = page
-            .r#type
-            .as_ref()
-            .is_some_and(|t| settings.search_focus_types.iter().any(|f| f.eq_ignore_ascii_case(t)));
-        if !matches {
-            return false;
-        }
-    }
-    if !settings.search_focus_topics.is_empty() {
-        let matches = page.topic.as_ref().is_some_and(|topic| {
-            topic
-                .split(',')
-                .map(|part| part.trim())
-                .any(|part| settings.search_focus_topics.iter().any(|f| f.eq_ignore_ascii_case(part)))
-        });
-        if !matches {
-            return false;
-        }
-    }
-    true
+    settings.matches_focus(page.r#type.as_deref(), page.topic.as_deref())
 }
 
 #[cfg(test)]
@@ -578,16 +630,70 @@ mod hybrid_search_tests {
     }
 
     #[test]
-    fn quality_norm_maps_documented_range_to_unit_interval() {
-        assert_eq!(quality_norm(-2.0), 0.0);
-        assert_eq!(quality_norm(3.0), 1.0);
-        assert!((quality_norm(0.5) - 0.5).abs() < 1e-9);
+    fn weighted_quality_norm_maps_default_weights_range_to_unit_interval() {
+        let settings = crate::db::Settings::default();
+        assert_eq!(weighted_quality_norm(-2.0, &settings), 0.0);
+        assert_eq!(weighted_quality_norm(3.0, &settings), 1.0);
+        assert!((weighted_quality_norm(0.5, &settings) - 0.5).abs() < 1e-9);
     }
 
     #[test]
-    fn quality_norm_clamps_outside_the_documented_range() {
-        assert_eq!(quality_norm(-10.0), 0.0);
-        assert_eq!(quality_norm(10.0), 1.0);
+    fn weighted_quality_norm_clamps_outside_the_achievable_range() {
+        let settings = crate::db::Settings::default();
+        assert_eq!(weighted_quality_norm(-10.0, &settings), 0.0);
+        assert_eq!(weighted_quality_norm(10.0, &settings), 1.0);
+    }
+
+    #[test]
+    fn weighted_quality_norm_is_neutral_when_every_weight_is_zero() {
+        let settings = crate::db::Settings {
+            ranking_weight_answer_quality: 0.0,
+            ranking_weight_evidence_quality: 0.0,
+            ranking_weight_solving_quality: 0.0,
+            ranking_weight_unanswered_penalty: 0.0,
+            ranking_weight_unsupported_claims_penalty: 0.0,
+            ranking_weight_limitations: 0.0,
+            ranking_weight_warnings: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(weighted_quality_norm(0.0, &settings), 0.5);
+    }
+
+    #[test]
+    fn weighted_quality_score_excludes_a_zero_weighted_dimension() {
+        use crate::models::{DocumentAnalysis, Quality};
+        let analysis = DocumentAnalysis {
+            quality: Quality {
+                answer_quality: Some(0.8),
+                evidence_quality: Some(0.6),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let settings = crate::db::Settings {
+            ranking_weight_evidence_quality: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(weighted_quality_score(&analysis, &settings), 0.8);
+    }
+
+    #[test]
+    fn limitations_penalty_scales_with_count_and_caps_at_minus_one() {
+        use crate::models::DocumentAnalysis;
+        let none = DocumentAnalysis::default();
+        assert_eq!(limitations_penalty(&none), 0.0);
+
+        let some = DocumentAnalysis {
+            limitations: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            ..Default::default()
+        };
+        assert!((limitations_penalty(&some) - (-0.3)).abs() < 1e-9);
+
+        let many = DocumentAnalysis {
+            limitations: (0..20).map(|i| i.to_string()).collect(),
+            ..Default::default()
+        };
+        assert_eq!(limitations_penalty(&many), -1.0);
     }
 
     #[test]

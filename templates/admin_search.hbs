@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clairity — Admin Search</title>
+  <link href="/static/bootstrap.min.css?v={{git_commit}}" rel="stylesheet">
+  <link href="/static/style.css?v={{git_commit}}" rel="stylesheet">
+</head>
+<body class="d-flex flex-column min-vh-100">
+
+  <header>
+    <nav class="navbar navbar-expand">
+      <div class="container">
+        <a class="navbar-brand" href="/">CLAIRITY</a>
+        <a href="/admin" class="navbar-text hero-tagline d-none d-md-inline">← back to admin</a>
+        <a href="/admin/crawler" class="navbar-text hero-tagline d-none d-md-inline ms-3">crawler</a>
+        <a href="/admin/corpus" class="navbar-text hero-tagline d-none d-md-inline ms-3">corpus</a>
+        <a href="/admin/logout" class="navbar-text hero-tagline d-none d-md-inline ms-auto">log out</a>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container py-4 flex-grow-1">
+
+    <h5 class="mb-4">Search</h5>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <p class="hero-tagline small">
+          All saved together - this is the search-related subset of the persisted settings document, so
+          the form below always submits every field on it, whether or not you changed it. Crawler settings
+          live on <a href="/admin/crawler">the crawler page</a> and aren't affected by this form.
+        </p>
+        <form method="post" action="/api/admin/search-settings">
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Search algorithm
+          </label>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="search-mode-hybrid"
+                   name="search_mode" value="hybrid"
+                   {{#if search_mode_is_hybrid}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="search-mode-hybrid">
+              Both, combined (recommended) - keyword and semantic search run together, fused by rank
+              (Reciprocal Rank Fusion) rather than one replacing the other.
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="search-mode-keyword"
+                   name="search_mode" value="keyword_only"
+                   {{#if search_mode_is_keyword_only}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="search-mode-keyword">
+              Keyword only - ignore semantic search even if configured.
+            </label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="radio" class="form-check-input" id="search-mode-semantic"
+                   name="search_mode" value="semantic_only"
+                   {{#if search_mode_is_semantic_only}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="search-mode-semantic">
+              Semantic only - ignore keyword matching. Falls back to keyword automatically if semantic
+              search isn't configured, so this can't silently return zero results.
+            </label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="checkbox" class="form-check-input" id="quality-ranking-enabled"
+                   name="quality_ranking_enabled" value="true"
+                   {{#if quality_ranking_enabled}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="quality-ranking-enabled">
+              Apply LLM-judged quality as a ranking boost (default on) - lets a well-evidenced result
+              outrank an equally relevant but weak one, but never demotes a result below its raw
+              relevance or lets quality alone beat a more relevant result. Off ranks purely by relevance
+              (keyword/semantic), ignoring quality entirely.
+            </label>
+          </div>
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Ranking weights (only matter while the boost above is on)
+          </label>
+          <p class="hero-tagline small mb-2">
+            Each weight scales that dimension's contribution to the single quality number used in the
+            boost - <code>1.0</code> is its original, unweighted contribution; <code>0.0</code> excludes
+            it from ranking entirely (it's still shown on result cards either way, this only affects
+            ranking). "Overall influence" is how much the whole quality number can move a result's score,
+            as a fraction of its relevance score.
+          </p>
+          <div class="row g-2 mb-2">
+            <div class="col-6 col-md-3">
+              <label for="ranking-quality-influence" class="form-label hero-tagline small mb-1">Overall influence</label>
+              <input type="number" min="0" step="0.05" id="ranking-quality-influence"
+                     name="ranking_quality_influence" class="form-control form-control-sm"
+                     value="{{ranking_quality_influence}}">
+            </div>
+            <div class="col-6 col-md-3">
+              <label for="ranking-weight-answer" class="form-label hero-tagline small mb-1">Answer quality</label>
+              <input type="number" min="0" step="0.05" id="ranking-weight-answer"
+                     name="ranking_weight_answer_quality" class="form-control form-control-sm"
+                     value="{{ranking_weight_answer_quality}}">
+            </div>
+            <div class="col-6 col-md-3">
+              <label for="ranking-weight-evidence" class="form-label hero-tagline small mb-1">Evidence quality</label>
+              <input type="number" min="0" step="0.05" id="ranking-weight-evidence"
+                     name="ranking_weight_evidence_quality" class="form-control form-control-sm"
+                     value="{{ranking_weight_evidence_quality}}">
+            </div>
+            <div class="col-6 col-md-3">
+              <label for="ranking-weight-solving" class="form-label hero-tagline small mb-1">Solving quality</label>
+              <input type="number" min="0" step="0.05" id="ranking-weight-solving"
+                     name="ranking_weight_solving_quality" class="form-control form-control-sm"
+                     value="{{ranking_weight_solving_quality}}">
+            </div>
+          </div>
+          <div class="row g-2 mb-3">
+            <div class="col-6 col-md-3">
+              <label for="ranking-weight-unanswered" class="form-label hero-tagline small mb-1">Unanswered penalty</label>
+              <input type="number" min="0" step="0.05" id="ranking-weight-unanswered"
+                     name="ranking_weight_unanswered_penalty" class="form-control form-control-sm"
+                     value="{{ranking_weight_unanswered_penalty}}">
+            </div>
+            <div class="col-6 col-md-3">
+              <label for="ranking-weight-unsupported" class="form-label hero-tagline small mb-1">Unsupported claims penalty</label>
+              <input type="number" min="0" step="0.05" id="ranking-weight-unsupported"
+                     name="ranking_weight_unsupported_claims_penalty" class="form-control form-control-sm"
+                     value="{{ranking_weight_unsupported_claims_penalty}}">
+            </div>
+            <div class="col-6 col-md-3">
+              <label for="ranking-weight-limitations" class="form-label hero-tagline small mb-1">Limitations penalty</label>
+              <input type="number" min="0" step="0.05" id="ranking-weight-limitations"
+                     name="ranking_weight_limitations" class="form-control form-control-sm"
+                     value="{{ranking_weight_limitations}}">
+            </div>
+            <div class="col-6 col-md-3">
+              <label for="ranking-weight-warnings" class="form-label hero-tagline small mb-1">Warnings penalty</label>
+              <input type="number" min="0" step="0.05" id="ranking-weight-warnings"
+                     name="ranking_weight_warnings" class="form-control form-control-sm"
+                     value="{{ranking_weight_warnings}}">
+            </div>
+          </div>
+          <p class="hero-tagline small mb-0 mt-n2 mb-3">
+            "Limitations" and "warnings" aren't part of the original quality score - they're derived from
+            how many limitations/warnings the LLM listed for a document (-0.1 each, capped at -1.0), and
+            default to <code>0.0</code> (excluded) since they're new. Set either above <code>0.0</code> to
+            include it.
+          </p>
+
+          <hr class="my-3">
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Focus search on types
+          </label>
+          <p class="hero-tagline small mb-2">
+            Click to toggle a type on/off. None selected (default) = no filtering, search draws from the
+            whole corpus. Otherwise, a page's type must be one of the selected ones to appear in search
+            results - this never affects what gets crawled or indexed, so toggling doesn't lose anything
+            from the corpus, and doesn't apply to topic/type browsing (those are already an explicit
+            filter by definition).
+          </p>
+          {{#if type_options}}
+            <div class="d-flex flex-wrap gap-2 mb-3">
+              {{#each type_options}}
+                <input type="checkbox" class="btn-check" id="focus-type-{{@index}}"
+                       name="search_focus_types" value="{{this.name}}" autocomplete="off"
+                       {{#if this.checked}}checked{{/if}}>
+                <label class="btn btn-outline-info btn-sm" for="focus-type-{{@index}}">
+                  {{this.name}} ({{this.count}})
+                </label>
+              {{/each}}
+            </div>
+          {{else}}
+            <p class="hero-tagline small mb-3">No indexed pages with a type yet.</p>
+          {{/if}}
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Focus search on topics
+          </label>
+          <p class="hero-tagline small mb-2">
+            Same idea as types, above - none selected = no filtering; otherwise a page must have at least
+            one of the selected topics to appear in search results.
+          </p>
+          {{#if topic_options}}
+            <div class="d-flex flex-wrap gap-2 mb-3">
+              {{#each topic_options}}
+                <input type="checkbox" class="btn-check" id="focus-topic-{{@index}}"
+                       name="search_focus_topics" value="{{this.name}}" autocomplete="off"
+                       {{#if this.checked}}checked{{/if}}>
+                <label class="btn btn-outline-info btn-sm" for="focus-topic-{{@index}}">
+                  {{this.name}} ({{this.count}})
+                </label>
+              {{/each}}
+            </div>
+          {{else}}
+            <p class="hero-tagline small mb-3">No indexed pages with a topic yet.</p>
+          {{/if}}
+
+          <hr class="my-3">
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Score display (admin only - never shown to a regular visitor)
+          </label>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="admin-score-display-off"
+                   name="admin_score_display" value="off"
+                   {{#if admin_score_display_is_off}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="admin-score-display-off">
+              Off (default) - no score info on result cards.
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="admin-score-display-combined"
+                   name="admin_score_display" value="combined"
+                   {{#if admin_score_display_is_combined}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="admin-score-display-combined">
+              Combined - relevance (RRF) score plus the single weighted quality total.
+            </label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="radio" class="form-check-input" id="admin-score-display-per-dimension"
+                   name="admin_score_display" value="per_dimension"
+                   {{#if admin_score_display_is_per_dimension}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="admin-score-display-per-dimension">
+              Per-dimension - relevance score plus each quality dimension individually.
+            </label>
+          </div>
+          <p class="hero-tagline small mb-0 mt-1 mb-3">
+            Only ever shown when the request carries a valid admin session cookie (i.e. you're logged
+            into <code>/admin</code> in the same browser and viewing the search page) - an anonymous
+            visitor never sees this regardless of this setting. Only applies to free-text search
+            results, not topic/type browsing.
+          </p>
+
+          <button class="btn btn-search btn-sm" type="submit">Save search settings</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <h6 class="card-subtitle mb-3">Semantic search</h6>
+        {{#if env_semantic_search_enabled}}
+          <p class="hero-tagline small">
+            Configured (Voyage embeddings + Qdrant vector search) - search results combine this with
+            keyword matching. New pages are embedded automatically as they're indexed.
+          </p>
+          <form method="post" action="/api/admin/index/backfill-embeddings">
+            <button class="btn btn-outline-secondary btn-sm" type="submit">Backfill embeddings</button>
+          </form>
+          <p class="hero-tagline small mb-0 mt-2">
+            One-time catch-up for pages indexed before semantic search was configured - they have no
+            vector yet, and the crawler never revisits an already-indexed URL on its own. Safe to run
+            more than once; already-embedded pages are simply overwritten with the same vector.
+          </p>
+        {{else if env_semantic_configured}}
+          <p class="hero-tagline small mb-0">
+            <code>VOYAGE_API_KEY</code>/<code>QDRANT_URL</code>/<code>QDRANT_API_KEY</code> are set, but
+            search is keyword-only right now - startup setup failed (bad credentials, wrong URL/port,
+            Qdrant unreachable, etc.). Check the deploy log for a <code>Failed to reach Voyage AI</code> or
+            <code>Failed to set up Qdrant collection</code> line, fix it, and redeploy.
+          </p>
+        {{else}}
+          <p class="hero-tagline small mb-0">
+            Not configured - search is keyword-only. Set <code>VOYAGE_API_KEY</code>,
+            <code>QDRANT_URL</code>, and <code>QDRANT_API_KEY</code> to enable it (requires a redeploy).
+          </p>
+        {{/if}}
+      </div>
+    </div>
+
+  </main>
+
+  <footer class="container py-4 text-center small">
+    <p class="mb-0">Clairity — admin search <span class="text-muted">· {{git_commit}}</span></p>
+  </footer>
+
+  <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
+</body>
+</html>

@@ -41,11 +41,16 @@ where
 }
 
 /// Supported LLM backends.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BackendType {
     OpenAI,
     Anthropic,
+    /// Mistral's chat completions API is OpenAI-compatible (same request/
+    /// response shape), so this reuses `openai::OpenAiBackend` with a
+    /// different base URL rather than a separate implementation - see
+    /// `create_backend`.
+    Mistral,
 }
 
 impl FromStr for BackendType {
@@ -55,6 +60,7 @@ impl FromStr for BackendType {
         match s.to_lowercase().as_str() {
             "openai" => Ok(Self::OpenAI),
             "anthropic" => Ok(Self::Anthropic),
+            "mistral" => Ok(Self::Mistral),
             _ => Err(format!("Unknown backend type: {}", s)),
         }
     }
@@ -65,6 +71,7 @@ impl BackendType {
         match self {
             BackendType::OpenAI => "openai",
             BackendType::Anthropic => "anthropic",
+            BackendType::Mistral => "mistral",
         }
     }
 }
@@ -113,6 +120,16 @@ pub async fn create_backend(config: &LlmConfig) -> Result<Box<dyn LlmBackend>, L
                 config.api_key.clone(),
                 config.model.clone(),
                 config.timeout,
+            );
+            Ok(Box::new(backend))
+        }
+        BackendType::Mistral => {
+            let backend = openai::OpenAiBackend::with_base_url(
+                BackendType::Mistral,
+                config.api_key.clone(),
+                config.model.clone(),
+                config.timeout,
+                "https://api.mistral.ai/v1/chat/completions".to_string(),
             );
             Ok(Box::new(backend))
         }

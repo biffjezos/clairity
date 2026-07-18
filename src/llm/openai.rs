@@ -56,9 +56,13 @@ struct OpenAiMessageResponse {
     content: String,
 }
 
-/// OpenAI backend for LLM analysis.
+/// Backend for any OpenAI-compatible chat completions API - OpenAI itself,
+/// and Mistral, whose API mirrors the same request/response shape closely
+/// enough to share this implementation rather than duplicate it (see
+/// `with_base_url` and `create_backend`).
 pub struct OpenAiBackend {
     client: Client,
+    backend_type: BackendType,
     api_key: String,
     model: String,
     timeout: Duration,
@@ -68,12 +72,33 @@ pub struct OpenAiBackend {
 impl OpenAiBackend {
     /// Create a new OpenAI backend.
     pub fn new(api_key: String, model: String, timeout_secs: u64) -> Self {
+        Self::with_base_url(
+            BackendType::OpenAI,
+            api_key,
+            model,
+            timeout_secs,
+            "https://api.openai.com/v1/chat/completions".to_string(),
+        )
+    }
+
+    /// Create a backend for an OpenAI-compatible API at a different URL
+    /// (e.g. Mistral). `backend_type` is what `backend_type()` reports back
+    /// - it doesn't change request/response handling, which is identical
+    /// across OpenAI-compatible providers.
+    pub fn with_base_url(
+        backend_type: BackendType,
+        api_key: String,
+        model: String,
+        timeout_secs: u64,
+        base_url: String,
+    ) -> Self {
         Self {
             client: Client::new(),
+            backend_type,
             api_key,
             model,
             timeout: Duration::from_secs(timeout_secs),
-            base_url: "https://api.openai.com/v1/chat/completions".to_string(),
+            base_url,
         }
     }
 }
@@ -115,28 +140,28 @@ impl LlmBackend for OpenAiBackend {
         // If the response is not successful, return the error message
         if !status.is_success() {
             return Err(LlmError::api(format!(
-                "OpenAI API returned error (HTTP {}): {}",
-                status, body
+                "{:?} API returned error (HTTP {}): {}",
+                self.backend_type, status, body
             )));
         }
 
         let response_body: OpenAiResponse = serde_json::from_str(&body)
             .map_err(|e| LlmError::parse(format!(
-                "Failed to parse OpenAI response: {}. Response body: {}",
-                e, body
+                "Failed to parse {:?} response: {}. Response body: {}",
+                self.backend_type, e, body
             )))?;
 
         let content = response_body
             .choices
             .first()
             .map(|choice| choice.message.content.clone())
-            .ok_or_else(|| LlmError::backend("No content in OpenAI response"))?;
+            .ok_or_else(|| LlmError::backend(format!("No content in {:?} response", self.backend_type)))?;
 
         Ok(content)
     }
 
     fn backend_type(&self) -> BackendType {
-        BackendType::OpenAI
+        self.backend_type
     }
 
     fn model(&self) -> &str {

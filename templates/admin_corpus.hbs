@@ -104,6 +104,46 @@
         </div>
       </div>
 
+      <div class="row g-3 mb-4">
+        <div class="col-md-6">
+          <div class="card h-100">
+            <div class="card-body">
+              <h6 class="card-subtitle mb-3">Types (indexed pages)</h6>
+              {{#if by_type}}
+                <ul class="list-unstyled admin-kv">
+                  {{#each by_type}}
+                    <li><span>{{this.name}}</span><span>{{this.count}}</span></li>
+                  {{/each}}
+                </ul>
+              {{else}}
+                <p class="hero-tagline small mb-0">No type data yet.</p>
+              {{/if}}
+            </div>
+          </div>
+        </div>
+        <div class="col-md-6">
+          <div class="card h-100">
+            <div class="card-body">
+              <h6 class="card-subtitle mb-3">Topics (indexed pages)</h6>
+              {{#if by_topic}}
+                <ul class="list-unstyled admin-kv">
+                  {{#each by_topic}}
+                    <li><span>{{this.name}}</span><span>{{this.count}}</span></li>
+                  {{/each}}
+                </ul>
+              {{else}}
+                <p class="hero-tagline small mb-0">No topic data yet.</p>
+              {{/if}}
+            </div>
+          </div>
+        </div>
+      </div>
+      <p class="hero-tagline small mb-4 mt-n3">
+        Always shows the whole corpus, regardless of any <code>search_focus_types</code>/
+        <code>search_focus_topics</code> currently set on <a href="/admin/search">the search settings page</a> -
+        this page is for seeing what's actually indexed, not what a currently-focused search returns.
+      </p>
+
       <div class="card mb-4">
         <div class="card-body">
           <h6 class="card-subtitle mb-3">Top domains</h6>

@@ -95,21 +95,39 @@ struct QualityDimensionsView {
     solving_quality: String,
     unanswered_penalty: String,
     unsupported_claims_penalty: String,
+    limitations_penalty: String,
+    warnings_penalty: String,
 }
 
 /// Builds the admin score badges for one result, per
 /// `Settings.admin_score_display`. Returns `None` for `"off"` (or any other
-/// unrecognized value).
-fn build_admin_score(scored: &crate::pipeline::ScoredPage, mode: &str) -> Option<AdminScoreDisplay> {
+/// unrecognized value). `"combined"` shows the actual *weighted* quality
+/// total that drove ranking (`pipeline::weighted_quality_score`, using
+/// `settings`'s current `ranking_weight_*` fields) - not `Quality::total()`,
+/// which is the fixed unweighted number used for corpus-wide insight
+/// instead of ranking. `"per_dimension"` shows each raw (unweighted)
+/// dimension value, including the two derived ones
+/// (`limitations_penalty`/`warnings_penalty`) - an admin reads those
+/// alongside the weights on the settings page, rather than this view
+/// pre-multiplying them.
+fn build_admin_score(
+    scored: &crate::pipeline::ScoredPage,
+    mode: &str,
+    settings: &crate::db::Settings,
+) -> Option<AdminScoreDisplay> {
     let relevance_score = format!("{:.4}", scored.relevance_score);
     match mode {
-        "combined" => Some(AdminScoreDisplay {
-            relevance_score,
-            quality_combined: Some(format!("{:.2}", scored.page.analysis.quality.total())),
-            quality_dimensions: None,
-        }),
+        "combined" => {
+            let weighted = crate::pipeline::weighted_quality_score(&scored.page.analysis, settings);
+            Some(AdminScoreDisplay {
+                relevance_score,
+                quality_combined: Some(format!("{:.2}", weighted)),
+                quality_dimensions: None,
+            })
+        }
         "per_dimension" => {
-            let q = &scored.page.analysis.quality;
+            let analysis = &scored.page.analysis;
+            let q = &analysis.quality;
             Some(AdminScoreDisplay {
                 relevance_score,
                 quality_combined: None,
@@ -122,6 +140,8 @@ fn build_admin_score(scored: &crate::pipeline::ScoredPage, mode: &str) -> Option
                         "{:.2}",
                         q.unsupported_claims_penalty.unwrap_or(0.0)
                     ),
+                    limitations_penalty: format!("{:.2}", crate::pipeline::limitations_penalty(analysis)),
+                    warnings_penalty: format!("{:.2}", crate::pipeline::warnings_penalty(analysis)),
                 }),
             })
         }
@@ -273,18 +293,18 @@ pub async fn ui_handler(
     let mut type_badges: Vec<Badge> = Vec::new();
 
     if let Some(db) = &state.db {
+        let settings = db.load_settings().await.unwrap_or_default();
         if let Some(topic) = &active_topic {
-            match db.find_by_topic(topic, MAX_DISPLAYED_RESULTS as i64).await {
+            match db.find_by_topic(topic, MAX_DISPLAYED_RESULTS as i64, &settings).await {
                 Ok(pages) => results = pages.into_iter().map(UiResult::from).collect(),
                 Err(e) => eprintln!("UI topic browse failed: {}", e),
             }
         } else if let Some(r#type) = &active_type {
-            match db.find_by_type(r#type, MAX_DISPLAYED_RESULTS as i64).await {
+            match db.find_by_type(r#type, MAX_DISPLAYED_RESULTS as i64, &settings).await {
                 Ok(pages) => results = pages.into_iter().map(UiResult::from).collect(),
                 Err(e) => eprintln!("UI type browse failed: {}", e),
             }
         } else if !trimmed.is_empty() {
-            let settings = db.load_settings().await.unwrap_or_default();
             let is_admin = is_admin_request(&state, &headers);
             match crate::pipeline::hybrid_search(
                 db,
@@ -300,7 +320,7 @@ pub async fn ui_handler(
                         .into_iter()
                         .map(|scored| {
                             let admin_score = is_admin
-                                .then(|| build_admin_score(&scored, &settings.admin_score_display))
+                                .then(|| build_admin_score(&scored, &settings.admin_score_display, &settings))
                                 .flatten();
                             let mut result = UiResult::from(scored.page);
                             result.admin_score = admin_score;
@@ -311,7 +331,7 @@ pub async fn ui_handler(
                 Err(e) => eprintln!("UI search failed: {}", e),
             }
         } else {
-            match db.type_counts(MAX_TYPE_BADGES).await {
+            match db.type_counts(MAX_TYPE_BADGES, &settings).await {
                 Ok(counts) => {
                     type_badges = counts
                         .into_iter()
@@ -320,7 +340,7 @@ pub async fn ui_handler(
                 }
                 Err(e) => eprintln!("UI type_counts failed: {}", e),
             }
-            match db.topic_counts(MAX_TOPIC_BADGES).await {
+            match db.topic_counts(MAX_TOPIC_BADGES, &settings).await {
                 Ok(counts) => {
                     topic_badges = counts
                         .into_iter()
@@ -403,21 +423,38 @@ mod tests {
 
     #[test]
     fn build_admin_score_is_none_when_display_is_off() {
-        assert!(build_admin_score(&scored_page(Default::default()), "off").is_none());
-        assert!(build_admin_score(&scored_page(Default::default()), "unrecognized").is_none());
+        let settings = crate::db::Settings::default();
+        assert!(build_admin_score(&scored_page(Default::default()), "off", &settings).is_none());
+        assert!(build_admin_score(&scored_page(Default::default()), "unrecognized", &settings).is_none());
     }
 
     #[test]
-    fn build_admin_score_combined_shows_relevance_and_quality_total_only() {
+    fn build_admin_score_combined_shows_relevance_and_weighted_quality_total() {
         let quality = crate::models::Quality {
             answer_quality: Some(0.5),
             evidence_quality: Some(0.5),
             ..Default::default()
         };
-        let score = build_admin_score(&scored_page(quality), "combined").unwrap();
+        let settings = crate::db::Settings::default();
+        let score = build_admin_score(&scored_page(quality), "combined", &settings).unwrap();
         assert_eq!(score.relevance_score, "0.0164");
         assert_eq!(score.quality_combined, Some("1.00".to_string()));
         assert!(score.quality_dimensions.is_none());
+    }
+
+    #[test]
+    fn build_admin_score_combined_reflects_ranking_weights_not_the_flat_total() {
+        let quality = crate::models::Quality {
+            answer_quality: Some(0.5),
+            evidence_quality: Some(0.5),
+            ..Default::default()
+        };
+        let settings = crate::db::Settings {
+            ranking_weight_evidence_quality: 0.0,
+            ..Default::default()
+        };
+        let score = build_admin_score(&scored_page(quality), "combined", &settings).unwrap();
+        assert_eq!(score.quality_combined, Some("0.50".to_string()));
     }
 
     #[test]
@@ -427,12 +464,15 @@ mod tests {
             unsupported_claims_penalty: Some(-0.25),
             ..Default::default()
         };
-        let score = build_admin_score(&scored_page(quality), "per_dimension").unwrap();
+        let settings = crate::db::Settings::default();
+        let score = build_admin_score(&scored_page(quality), "per_dimension", &settings).unwrap();
         assert!(score.quality_combined.is_none());
         let dims = score.quality_dimensions.unwrap();
         assert_eq!(dims.answer_quality, "0.50");
         assert_eq!(dims.unsupported_claims_penalty, "-0.25");
         assert_eq!(dims.evidence_quality, "0.00");
+        assert_eq!(dims.limitations_penalty, "0.00");
+        assert_eq!(dims.warnings_penalty, "0.00");
     }
 
     #[test]

@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clairity — Admin Crawler</title>
+  <link href="/static/bootstrap.min.css?v={{git_commit}}" rel="stylesheet">
+  <link href="/static/style.css?v={{git_commit}}" rel="stylesheet">
+</head>
+<body class="d-flex flex-column min-vh-100">
+
+  <header>
+    <nav class="navbar navbar-expand">
+      <div class="container">
+        <a class="navbar-brand" href="/">CLAIRITY</a>
+        <a href="/admin" class="navbar-text hero-tagline d-none d-md-inline">← back to admin</a>
+        <a href="/admin/search" class="navbar-text hero-tagline d-none d-md-inline ms-3">search</a>
+        <a href="/admin/corpus" class="navbar-text hero-tagline d-none d-md-inline ms-3">corpus</a>
+        <a href="/admin/logout" class="navbar-text hero-tagline d-none d-md-inline ms-auto">log out</a>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container py-4 flex-grow-1">
+
+    <h5 class="mb-4">Crawler</h5>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <h6 class="card-subtitle mb-3">Seed new URLs to crawl</h6>
+        <form method="post" action="/api/admin/seed">
+          <label for="seed-urls" class="form-label hero-tagline small mb-1">URLs</label>
+          <textarea id="seed-urls" name="urls" class="form-control form-control-sm mb-2" rows="4"
+                    placeholder="https://example.com/article-one&#10;https://example.com/article-two"></textarea>
+          <div class="btn-group" role="group">
+            <button class="btn btn-search btn-sm" type="submit" name="mode" value="skip">Add to queue (skip already indexed)</button>
+            <button class="btn btn-outline-warning btn-sm" type="submit" name="mode" value="force">Add to queue (force re-index)</button>
+          </div>
+        </form>
+        <p class="hero-tagline small mb-0 mt-2">
+          One URL per line (or comma-separated). Excluded URLs are always skipped. "Skip already
+          indexed" leaves existing pages alone; "force re-index" deletes and re-crawls <em>only the
+          URLs listed above</em> from scratch - it never touches the rest of the index. Either way
+          this only queues them - the crawler bot picks them up on its own schedule, no separate
+          "start" needed.
+          {{#unless priority_seed_mode_is_off}}
+            <strong>Priority indexing is on</strong> (see below) - these will jump ahead of the regular
+            queue.
+          {{/unless}}
+        </p>
+      </div>
+    </div>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <h6 class="card-subtitle mb-3">Crawler settings</h6>
+        <p class="hero-tagline small">
+          All saved together - this is the crawler-related subset of the persisted settings document, so
+          the form below always submits every field on it, whether or not you changed it. Search-related
+          settings live on <a href="/admin/search">the search page</a> and aren't affected by this form.
+        </p>
+        <form method="post" action="/api/admin/crawler-settings">
+          <div class="row g-3">
+            <div class="col-md-6">
+              <label for="max-concurrent-domains" class="form-label hero-tagline small mb-1">
+                Domains crawled at the same time
+              </label>
+              <input type="number" min="1" step="1" id="max-concurrent-domains"
+                     name="max_concurrent_domains" class="form-control form-control-sm"
+                     value="{{max_concurrent_domains}}">
+              <p class="hero-tagline small mb-0 mt-1">
+                1 (default) = one URL per tick, original behavior. Higher = that many different domains
+                crawled concurrently each tick, each still touched at most once per tick (every
+                {{interval_secs}}s).
+              </p>
+            </div>
+            <div class="col-md-6">
+              <label for="allowed-languages" class="form-label hero-tagline small mb-1">
+                Allowed languages (comma-separated ISO codes)
+              </label>
+              <input type="text" id="allowed-languages" name="allowed_languages"
+                     class="form-control form-control-sm" placeholder="e.g. en, de"
+                     value="{{allowed_languages}}">
+              <p class="hero-tagline small mb-0 mt-1">
+                Empty (default) = no filtering, every language is indexed. Otherwise, a page whose
+                detected language isn't in this list is stored as <code>link_only</code> - kept for its
+                links, excluded from search. A page whose language couldn't be determined is never
+                filtered out by this.
+              </p>
+            </div>
+          </div>
+
+          <hr class="my-3">
+
+          <div class="row g-3">
+            <div class="col-md-6">
+              <label for="max-content-words" class="form-label hero-tagline small mb-1">
+                Max words in an extracted document
+              </label>
+              <input type="number" min="0" step="1" id="max-content-words"
+                     name="max_content_words" class="form-control form-control-sm"
+                     value="{{max_content_words}}">
+              <p class="hero-tagline small mb-0 mt-1">
+                0 = unlimited. Otherwise, a document whose cleaned text exceeds this many words is
+                handled per the choice on the right instead of being analyzed as-is.
+              </p>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label hero-tagline small mb-1 d-block">
+                When a document is over the limit
+              </label>
+              <div class="form-check">
+                <input type="radio" class="form-check-input" id="oversized-skip"
+                       name="oversized_document_action" value="skip"
+                       {{#unless oversized_action_is_truncate}}checked{{/unless}}>
+                <label class="form-check-label hero-tagline small" for="oversized-skip">
+                  Skip analysis (recommended) - store as <code>link_only</code>, keep its links, spend no
+                  LLM call on a document too big to judge reliably.
+                </label>
+              </div>
+              <div class="form-check">
+                <input type="radio" class="form-check-input" id="oversized-truncate"
+                       name="oversized_document_action" value="truncate"
+                       {{#if oversized_action_is_truncate}}checked{{/if}}>
+                <label class="form-check-label hero-tagline small" for="oversized-truncate">
+                  Truncate to the word limit and analyze the partial document anyway.
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <hr class="my-3">
+
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="random-order" name="random_order"
+                   value="true" {{#if random_order}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="random-order">
+              Pick the next URL(s) to crawl at random (per domain) instead of strict queue order. The
+              queue's own order is never changed either way - only which entry gets picked next.
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="require-title" name="require_title"
+                   value="true" {{#if require_title}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="require-title">
+              Require a title to index a page (default on). Off allows titleless pages to be indexed,
+              displayed as "Untitled".
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="count-usable-only" name="count_usable_only"
+                   value="true" {{#if count_usable_only}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="count-usable-only">
+              MAX_INDEXED_PAGES counts only usable (indexed, searchable) documents, not
+              <code>link_only</code> ones kept solely for their links. Off (default) counts every stored
+              document.
+            </label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="checkbox" class="form-check-input" id="respect-robots-txt" name="respect_robots_txt"
+                   value="true" {{#if respect_robots_txt}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="respect-robots-txt">
+              Respect each domain's robots.txt (default on). Off crawls without checking it.
+            </label>
+          </div>
+
+          <hr class="my-3">
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Priority indexing for new seeds
+          </label>
+          <p class="hero-tagline small mb-2">
+            Controls what happens when URLs are submitted above ("Seed new URLs to crawl"). The regular
+            queue's own contents and order are never touched by this - a prioritized seed (and, depending
+            on the choice below, its links) lives in a separate queue that's always drained completely
+            before the regular queue is touched at all, currently
+            <strong>{{priority_queue_len}} URL(s) pending</strong>. Switching back to "Off" only stops
+            <em>new</em> URLs from being added to it - anything already pending still finishes first. This
+            also ignores the crawler's pause state entirely: a prioritized seed still gets crawled even
+            while the crawler is paused on <a href="/admin">the overview page</a>, and once its backlog is
+            empty the bot goes right back to sitting idle - it never falls through into the regular queue
+            on its own.
+          </p>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="priority-seed-off"
+                   name="priority_seed_mode" value="off"
+                   {{#if priority_seed_mode_is_off}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="priority-seed-off">
+              Off (default) - seeds go into the regular queue like any other URL, no special treatment.
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="priority-seed-only"
+                   name="priority_seed_mode" value="seed_only"
+                   {{#if priority_seed_mode_is_seed_only}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="priority-seed-only">
+              Prioritize seed only - just the submitted URL(s) jump the queue; links found while crawling
+              them go into the regular queue as usual.
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="priority-seed-internal"
+                   name="priority_seed_mode" value="seed_and_internal"
+                   {{#if priority_seed_mode_is_seed_and_internal}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="priority-seed-internal">
+              Prioritize seed + internal links - every internal link discovered while crawling a
+              prioritized page is prioritized too, recursively. Seeding one page effectively finishes
+              indexing that whole site before the regular queue resumes.
+            </label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="radio" class="form-check-input" id="priority-seed-all"
+                   name="priority_seed_mode" value="seed_and_all_links"
+                   {{#if priority_seed_mode_is_seed_and_all_links}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="priority-seed-all">
+              Prioritize seed + internal and external links - same as above, but links to other domains
+              discovered along the way are prioritized as well.
+            </label>
+          </div>
+
+          <button class="btn btn-search btn-sm" type="submit">Save crawler settings</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <h6 class="card-subtitle mb-3">Crawl exclusions</h6>
+        <p class="hero-tagline small">
+          Any candidate URL containing one of these (case-insensitive) is never queued for crawling.
+          Domains, path segments, anything - e.g. <code>cdn-cgi</code>, <code>wp-admin</code>, <code>otherdomain.com</code>.
+        </p>
+        <form class="search-form mb-3" action="/api/admin/exclusions" method="post">
+          <div class="input-group">
+            <input type="text" class="form-control" name="pattern" placeholder="e.g. /wp-admin/" required>
+            <button class="btn btn-search" type="submit">Add</button>
+          </div>
+        </form>
+        {{#if exclusions}}
+          <input type="text" id="exclusion-filter" class="form-control form-control-sm mb-2"
+                 placeholder="Filter {{exclusion_count}} pattern(s)…" autocomplete="off">
+          <ul class="list-unstyled admin-exclusion-list" id="exclusion-list">
+            {{#each exclusions}}
+              <li>
+                <span>{{this}}</span>
+                <form action="/api/admin/exclusions/delete" method="post">
+                  <input type="hidden" name="pattern" value="{{this}}">
+                  <button class="btn btn-sm btn-outline-danger" type="submit">Remove</button>
+                </form>
+              </li>
+            {{/each}}
+          </ul>
+          <p class="hero-tagline small mb-0" id="exclusion-filter-empty" style="display: none;">
+            No patterns match that filter.
+          </p>
+        {{else}}
+          <p class="hero-tagline">No exclusion patterns configured yet.</p>
+        {{/if}}
+      </div>
+    </div>
+
+  </main>
+
+  <footer class="container py-4 text-center small">
+    <p class="mb-0">Clairity — admin crawler <span class="text-muted">· {{git_commit}}</span></p>
+  </footer>
+
+  <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
+  <script>
+    (function () {
+      var filterInput = document.getElementById('exclusion-filter');
+      if (!filterInput) return;
+      var list = document.getElementById('exclusion-list');
+      var items = list.querySelectorAll('li');
+      var empty = document.getElementById('exclusion-filter-empty');
+
+      filterInput.addEventListener('input', function () {
+        var term = filterInput.value.trim().toLowerCase();
+        var visible = 0;
+        items.forEach(function (item) {
+          var match = item.textContent.toLowerCase().indexOf(term) !== -1;
+          item.style.display = match ? '' : 'none';
+          if (match) visible++;
+        });
+        empty.style.display = visible === 0 ? '' : 'none';
+      });
+    })();
+  </script>
+</body>
+</html>

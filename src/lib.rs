@@ -2,6 +2,10 @@
 //
 // This module exports all public interfaces for the Clairity service.
 
+// Several admin-settings `serde_json::json!` object literals (src/api/admin.rs)
+// have grown past the default macro recursion limit as settings were added.
+#![recursion_limit = "256"]
+
 pub mod admin;
 pub mod api;
 pub mod auth;

@@ -402,7 +402,11 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     }
 
     state.events.push(url.as_str(), "analyzing", None);
-    let outcome = match pipeline::run_analysis(&state.config.llm, &cleaned_document, &AnalysisConfig::default())
+    // Bulk background indexing uses the optional cheaper LLM_INDEX_*
+    // backend when configured, falling back to the same backend
+    // /api/analyze uses when it isn't - see `AppConfig.llm_index`.
+    let llm_config = state.config.llm_index.as_ref().unwrap_or(&state.config.llm);
+    let outcome = match pipeline::run_analysis(llm_config, &cleaned_document, &AnalysisConfig::default())
         .await
     {
         Ok(o) => o,

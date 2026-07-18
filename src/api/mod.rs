@@ -17,12 +17,13 @@ use crate::crawler::robots::RobotsCache;
 use crate::crawler::{CrawlQueue, PriorityQueue, VerifyQueue};
 use crate::db::Store;
 use admin::{
-    add_exclusion_handler, admin_corpus_handler, admin_events_stream_handler,
-    admin_login_handler, admin_login_page_handler, admin_logout_handler,
-    admin_overview_handler, admin_settings_handler, backfill_embeddings_handler,
-    delete_all_pages_handler, delete_domain_handler, delete_low_quality_handler,
-    delete_stale_handler, pause_crawler_handler, rebuild_queue_handler,
-    remove_exclusion_handler, resume_crawler_handler, seed_handler, update_settings_handler,
+    add_exclusion_handler, admin_corpus_handler, admin_crawler_handler,
+    admin_events_stream_handler, admin_login_handler, admin_login_page_handler,
+    admin_logout_handler, admin_overview_handler, admin_search_handler, admin_settings_handler,
+    backfill_embeddings_handler, delete_all_pages_handler, delete_domain_handler,
+    delete_low_quality_handler, delete_stale_handler, pause_crawler_handler,
+    rebuild_queue_handler, remove_exclusion_handler, resume_crawler_handler, seed_handler,
+    update_crawler_settings_handler, update_search_settings_handler,
 };
 use handlers::{
     analyze_handler, crawler_status_handler, delete_page_handler, health_handler,
@@ -98,6 +99,18 @@ pub fn build_state(
             include_str!("../../templates/admin_corpus.hbs"),
         )
         .expect("Failed to register admin_corpus.hbs template");
+    templates
+        .register_template_string(
+            "admin_crawler",
+            include_str!("../../templates/admin_crawler.hbs"),
+        )
+        .expect("Failed to register admin_crawler.hbs template");
+    templates
+        .register_template_string(
+            "admin_search",
+            include_str!("../../templates/admin_search.hbs"),
+        )
+        .expect("Failed to register admin_search.hbs template");
 
     Arc::new(AppState {
         config,
@@ -156,6 +169,8 @@ pub fn create_router(state: SharedState) -> Router {
     let admin_ui = Router::new()
         .route("/admin", axum::routing::get(admin_overview_handler))
         .route("/admin/settings", axum::routing::get(admin_settings_handler))
+        .route("/admin/crawler", axum::routing::get(admin_crawler_handler))
+        .route("/admin/search", axum::routing::get(admin_search_handler))
         .route("/admin/corpus", axum::routing::get(admin_corpus_handler))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -164,8 +179,12 @@ pub fn create_router(state: SharedState) -> Router {
 
     let admin_actions = Router::new()
         .route(
-            "/api/admin/settings",
-            axum::routing::post(update_settings_handler),
+            "/api/admin/crawler-settings",
+            axum::routing::post(update_crawler_settings_handler),
+        )
+        .route(
+            "/api/admin/search-settings",
+            axum::routing::post(update_search_settings_handler),
         )
         .route(
             "/api/admin/events/stream",
