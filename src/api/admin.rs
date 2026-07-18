@@ -516,6 +516,54 @@ pub async fn delete_domain_handler(
     Redirect::to("/admin/corpus")
 }
 
+/// Form body for `POST /api/admin/corpus/delete-url-pattern`.
+#[derive(Debug, Deserialize)]
+pub struct DeleteUrlPatternForm {
+    pub pattern: String,
+}
+
+/// `POST /api/admin/corpus/delete-url-pattern`: delete every page (indexed
+/// or link-only) whose URL contains `pattern` as a substring - a narrower
+/// tool than delete-by-domain, for pruning a specific path/section (e.g.
+/// an aggregator/listicle path that keeps producing near-duplicate,
+/// low-value entries) without touching the rest of that domain. Also adds
+/// `pattern` to the crawl exclusions, so the same junk can't come right
+/// back on the next tick - a bare delete without this would only be
+/// final until the crawler rediscovered the same path again.
+pub async fn delete_url_pattern_handler(
+    State(state): State<SharedState>,
+    Form(form): Form<DeleteUrlPatternForm>,
+) -> impl IntoResponse {
+    let pattern = form.pattern.trim();
+    if let (Some(db), false) = (&state.db, pattern.is_empty()) {
+        match db.delete_by_url_pattern(pattern).await {
+            Ok(urls) => {
+                let purged = state.crawl_queue.remove_matching(pattern);
+                if let Err(e) = db.add_exclusion(pattern).await {
+                    eprintln!("Failed to add exclusion pattern {}: {}", pattern, e);
+                }
+                state.events.push(
+                    "(admin)",
+                    "corpus: URL pattern deleted",
+                    Some(format!(
+                        "{} — {} pages, {} pending queue entr{} purged, added as a crawl exclusion",
+                        pattern,
+                        urls.len(),
+                        purged,
+                        if purged == 1 { "y" } else { "ies" }
+                    )),
+                );
+                scrub_qdrant(&state, &urls).await;
+            }
+            Err(e) => {
+                eprintln!("Failed to delete URL pattern {}: {}", pattern, e);
+                state.events.push("(admin)", "corpus: URL pattern delete failed", Some(e));
+            }
+        }
+    }
+    Redirect::to("/admin/corpus")
+}
+
 /// Form body for `POST /api/admin/corpus/delete-low-quality`.
 #[derive(Debug, Deserialize)]
 pub struct DeleteLowQualityForm {

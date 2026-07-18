@@ -152,6 +152,17 @@
           shows structure instead of piling into one or two buckets. Use this alongside the "delete
           low-quality pages" action to gauge where a threshold would land.
         </p>
+
+        <h6 id="corpus-delete-url-pattern" class="mt-3">Delete by URL pattern</h6>
+        <p class="hero-tagline small mb-0">
+          Narrower than "delete by domain" - matches any URL containing this text as a case-insensitive
+          substring (the same matching crawl exclusions use), so you can prune a specific low-value
+          path/section (e.g. a listicle or "best books in X" aggregator path that keeps producing
+          near-duplicate, low-signal entries) without touching the rest of that domain's otherwise-good
+          pages. Also adds the pattern as a crawl exclusion automatically, so the same URLs can't come
+          back on the next tick - a bare delete without that would only be final until the crawler
+          rediscovered the same path again.
+        </p>
       </div>
     </div>
 
