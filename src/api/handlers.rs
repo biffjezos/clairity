@@ -416,7 +416,7 @@ pub async fn analyze_handler(
             )),
         );
 
-        match pipeline::process_html(&fetched_html) {
+        match pipeline::process_html_blocking(fetched_html).await {
             Ok(fetched) => {
                 state.events.push(
                     event_subject.as_str(),
@@ -466,10 +466,11 @@ pub async fn analyze_handler(
         );
     }
 
-    let mut cleaned_document = pipeline::preprocess_document(
-        &request.document,
+    let mut cleaned_document = pipeline::preprocess_document_blocking(
+        request.document.clone(),
         Some(request.processing.strip_markup.clone()),
-    );
+    )
+    .await;
 
     let mut settings = if let Some(db) = &state.db {
         db.load_settings().await.unwrap_or_default()

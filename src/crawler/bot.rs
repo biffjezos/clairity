@@ -260,7 +260,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         )),
     );
 
-    let mut fetched = match pipeline::process_html(&fetched_html) {
+    let mut fetched = match pipeline::process_html_blocking(fetched_html).await {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!("Failed to process {}: {}", url, e);
@@ -316,7 +316,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         format: Some("html".to_string()),
         metadata: Default::default(),
     };
-    let mut cleaned_document = pipeline::preprocess_document(&document, None);
+    let mut cleaned_document = pipeline::preprocess_document_blocking(document, None).await;
 
     // Pages with too little extracted content (after stripping HTML) are
     // usually overview/listing/category pages rather than real articles -
