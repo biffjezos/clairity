@@ -227,6 +227,48 @@ pub fn exceeds_word_limit(word_count: usize, max_words: usize) -> bool {
     max_words > 0 && word_count > max_words
 }
 
+/// Minimum number of already-indexed pages required before `"adaptive"`
+/// mode's pooled budget kicks in (see `Settings::max_content_words_mode`) -
+/// below this, adaptive mode is indistinguishable from a fixed cap at
+/// `Settings::max_content_words`. Without a floor like this, a corpus that
+/// happens to start with one huge page could hand out an enormous budget to
+/// everything that follows, based on essentially no data.
+pub const ADAPTIVE_MIN_INDEXED_PAGES: u64 = 100;
+
+/// Ceiling on how large `Settings::adaptive_word_pool` may grow, expressed
+/// as a multiple of the nominal per-page allowance
+/// (`Settings::max_content_words`) - without this, a long run of naturally
+/// short pages could let a single subsequent page balloon far past
+/// anything reasonable to send to the LLM in one call.
+pub const ADAPTIVE_POOL_CEILING_MULTIPLE: f64 = 10.0;
+
+/// The word-count allowance available to a page under `"adaptive"` mode:
+/// `nominal` (`Settings::max_content_words`, the target per-page average)
+/// plus whatever unused allowance has rolled over from previous pages
+/// (`pool` - see `Settings::adaptive_word_pool`) - but only once at least
+/// `ADAPTIVE_MIN_INDEXED_PAGES` pages are already indexed; below that the
+/// pool contributes nothing and this is just `nominal`.
+pub fn adaptive_allowance(nominal: usize, pool: f64, indexed_page_count: u64) -> usize {
+    if indexed_page_count < ADAPTIVE_MIN_INDEXED_PAGES {
+        return nominal;
+    }
+    nominal.saturating_add(pool.max(0.0) as usize)
+}
+
+/// How `Settings::adaptive_word_pool` changes after a page of `word_count`
+/// words is actually processed under a `nominal` allowance: unused
+/// allowance rolls over (a short page leaves a surplus for a future long
+/// one), clamped to `ADAPTIVE_POOL_CEILING_MULTIPLE * nominal` so it can't
+/// grow unbounded, and never below zero. A page that didn't fit even
+/// `nominal` plus the existing pool is deferred rather than processed (see
+/// `crawler::bot::crawl_one`), so this never needs to represent a page that
+/// overdrew the pool.
+pub fn update_adaptive_pool(pool: f64, nominal: usize, word_count: usize) -> f64 {
+    let delta = nominal as f64 - word_count as f64;
+    let ceiling = (nominal as f64 * ADAPTIVE_POOL_CEILING_MULTIPLE).max(0.0);
+    (pool + delta).clamp(0.0, ceiling)
+}
+
 /// Truncate `text` to at most `max_words` words, word-boundary safe (unlike
 /// the byte-slicing this replaces, which could panic mid-UTF-8-character).
 /// Appends a note so the LLM doesn't treat a partial document as complete -
@@ -900,6 +942,7 @@ mod hybrid_search_tests {
             questions: vec![],
             answers: vec![],
             claims: vec![],
+            word_count: None,
             analysis: DocumentAnalysis {
                 quality: Quality {
                     answer_quality: Some((quality_total).clamp(0.0, 1.0)),
@@ -1243,5 +1286,49 @@ mod word_limit_tests {
         let text = "café münchen 日本語 emoji🎉 word ".repeat(50);
         let truncated = truncate_to_word_limit(&text, 10);
         assert!(truncated.split_whitespace().count() >= 10);
+    }
+
+    #[test]
+    fn adaptive_allowance_is_nominal_only_below_the_minimum_indexed_pages() {
+        assert_eq!(adaptive_allowance(5000, 4900.0, ADAPTIVE_MIN_INDEXED_PAGES - 1), 5000);
+    }
+
+    #[test]
+    fn adaptive_allowance_adds_the_pool_once_the_minimum_is_met() {
+        assert_eq!(adaptive_allowance(5000, 4900.0, ADAPTIVE_MIN_INDEXED_PAGES), 9900);
+    }
+
+    #[test]
+    fn adaptive_allowance_ignores_a_negative_pool() {
+        assert_eq!(adaptive_allowance(5000, -100.0, ADAPTIVE_MIN_INDEXED_PAGES), 5000);
+    }
+
+    #[test]
+    fn update_adaptive_pool_grows_when_a_page_uses_less_than_nominal() {
+        // The user's own example: a 100-word page against a 5000-word
+        // nominal allowance leaves 4900 words of surplus for later pages.
+        assert_eq!(update_adaptive_pool(0.0, 5000, 100), 4900.0);
+    }
+
+    #[test]
+    fn update_adaptive_pool_shrinks_when_a_page_uses_more_than_nominal() {
+        assert_eq!(update_adaptive_pool(4900.0, 5000, 9900), 0.0);
+    }
+
+    #[test]
+    fn update_adaptive_pool_never_goes_negative() {
+        assert_eq!(update_adaptive_pool(100.0, 5000, 5050), 50.0);
+        assert_eq!(update_adaptive_pool(100.0, 5000, 5200), 0.0);
+    }
+
+    #[test]
+    fn update_adaptive_pool_is_capped_at_the_ceiling_multiple() {
+        let ceiling = 5000.0 * ADAPTIVE_POOL_CEILING_MULTIPLE;
+        // Already near the ceiling - a further zero-word page's surplus
+        // pushes past it and should be clamped, not allowed to keep growing.
+        let pool = update_adaptive_pool(ceiling - 1000.0, 5000, 0);
+        assert_eq!(pool, ceiling);
+        // Another zero-word page shouldn't push it any higher.
+        assert_eq!(update_adaptive_pool(pool, 5000, 0), pool);
     }
 }

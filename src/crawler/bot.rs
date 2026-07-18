@@ -204,7 +204,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         return Ok(());
     }
 
-    let settings = db.load_settings().await.unwrap_or_default();
+    let mut settings = db.load_settings().await.unwrap_or_default();
     if settings.respect_robots_txt && !state.robots.is_allowed(&url).await {
         tracing::info!("Skipping {} (disallowed by robots.txt)", url);
         state.events.push(url.as_str(), "skipped: robots.txt disallows", None);
@@ -369,27 +369,64 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         return Ok(());
     }
 
-    if pipeline::exceeds_word_limit(word_count, settings.max_content_words) {
-        if settings.oversized_document_action == "truncate" {
+    // See `Settings::max_content_words_mode` - "off" always passes (0 means
+    // unlimited, same convention `exceeds_word_limit` already used),
+    // "fixed" reproduces the original single-cap behavior exactly, and
+    // "adaptive" computes a pooled allowance that can exceed
+    // `max_content_words` once enough of the corpus is already indexed.
+    let max_words_mode = settings.max_content_words_mode.clone();
+    let effective_allowance = match max_words_mode.as_str() {
+        "off" => 0,
+        "adaptive" => {
+            let indexed_count = db.count_usable().await.unwrap_or(0);
+            pipeline::adaptive_allowance(settings.max_content_words, settings.adaptive_word_pool, indexed_count)
+        }
+        _ => settings.max_content_words,
+    };
+
+    if pipeline::exceeds_word_limit(word_count, effective_allowance) {
+        if max_words_mode == "adaptive" {
+            // Pooled budget exhausted for now, not permanently oversized -
+            // requeue instead of skipping/truncating, so a future tick
+            // (once the pool has recovered from shorter pages in between)
+            // can retry this exact URL from scratch. Undo both seen-marks
+            // set above so it's actually eligible to be dequeued again.
+            tracing::info!(
+                "Deferring {} ({} words, over current adaptive allowance={}) - requeued for a later crawl tick",
+                url,
+                word_count,
+                effective_allowance
+            );
+            state.events.push(
+                url.as_str(),
+                "deferred: over adaptive word budget",
+                Some(format!("{} words > current allowance {} - will retry later", word_count, effective_allowance)),
+            );
+            state.crawl_queue.force_seed(&[canonical_url.clone()]);
+            if canonical_url != url {
+                state.crawl_queue.force_seed(&[url.clone()]);
+            }
+            return Ok(());
+        } else if settings.oversized_document_action == "truncate" {
             state.events.push(
                 url.as_str(),
                 "truncated for size",
-                Some(format!("{} words -> {}", word_count, settings.max_content_words)),
+                Some(format!("{} words -> {}", word_count, effective_allowance)),
             );
             cleaned_document.text =
-                pipeline::truncate_to_word_limit(&cleaned_document.text, settings.max_content_words);
+                pipeline::truncate_to_word_limit(&cleaned_document.text, effective_allowance);
         } else {
             tracing::info!(
                 "Skipping {} ({} words, over max_content_words={}) - storing as link_only, queuing its links",
                 url,
                 word_count,
-                settings.max_content_words
+                effective_allowance
             );
             state.stats.pages_skipped.fetch_add(1, Ordering::Relaxed);
             state.events.push(
                 url.as_str(),
                 "skipped: oversized document",
-                Some(format!("{} words > max {}", word_count, settings.max_content_words)),
+                Some(format!("{} words > max {}", word_count, effective_allowance)),
             );
 
             let page = StoredPage::from_analysis(
@@ -415,6 +452,14 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
                 &settings,
             );
             return Ok(());
+        }
+    }
+
+    if max_words_mode == "adaptive" {
+        settings.adaptive_word_pool =
+            pipeline::update_adaptive_pool(settings.adaptive_word_pool, settings.max_content_words, word_count);
+        if let Err(e) = db.save_settings(&settings).await {
+            tracing::warn!("Failed to persist adaptive word pool: {}", e);
         }
     }
 
@@ -457,6 +502,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         fetched.links.external.clone(),
         &settings,
     );
+    page.word_count = Some(word_count);
     if let Some(reason) = pipeline::near_duplicate_reason(state.semantic.as_ref(), &page, &settings).await {
         state.events.push(url.as_str(), "downgraded: near-duplicate", Some(reason));
         page.status = crate::db::STATUS_LINK_ONLY.to_string();

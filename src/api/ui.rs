@@ -518,6 +518,7 @@ mod tests {
                 questions: vec![],
                 answers: vec![],
                 claims: vec![],
+                word_count: None,
                 analysis: DocumentAnalysis {
                     quality,
                     ..Default::default()

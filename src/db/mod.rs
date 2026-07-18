@@ -37,6 +37,13 @@ pub struct StoredPage {
     pub answers: Vec<String>,
     #[serde(default)]
     pub claims: Vec<String>,
+    /// Word count of the cleaned document text sent to the LLM, set at
+    /// storage time (`StoredPage::from_analysis`'s callers set this after
+    /// construction) - `None` for pages stored before this field existed.
+    /// Powers the word-count statistics on `/admin/corpus` and `"adaptive"`
+    /// mode's pool bookkeeping (see `Settings::max_content_words_mode`).
+    #[serde(default)]
+    pub word_count: Option<usize>,
     pub analysis: DocumentAnalysis,
     /// Links to other pages on the same host, discovered on this page.
     #[serde(default)]
@@ -93,6 +100,24 @@ pub struct CorpusStats {
     pub quality_buckets: Vec<(String, u64)>,
     /// Indexed pages not re-fetched in over the requested staleness window.
     pub stale_count: u64,
+    /// Word-count statistics over indexed pages that have `word_count` set
+    /// (see `StoredPage::word_count`) - `None` if none do yet, e.g. a
+    /// corpus indexed entirely before this field existed.
+    pub word_count_stats: Option<WordCountStats>,
+}
+
+/// Word-count distribution across indexed pages with `word_count` set - see
+/// `Store::corpus_stats`. Informational: helps an admin pick a sensible
+/// `Settings::max_content_words`, it doesn't drive anything automatically.
+#[derive(Debug, Clone, Serialize)]
+pub struct WordCountStats {
+    /// How many indexed pages have `word_count` set - may be smaller than
+    /// `CorpusStats::indexed` if some pages predate this field.
+    pub sample_size: u64,
+    pub average: f64,
+    pub median: f64,
+    pub min: usize,
+    pub max: usize,
 }
 
 /// Split `values` into five quintile buckets (each holding roughly a fifth
@@ -184,6 +209,7 @@ impl StoredPage {
             questions: analysis.questions.clone(),
             answers: analysis.answers.clone(),
             claims: analysis.claims.clone(),
+            word_count: None,
             analysis,
             internal_links,
             external_links,
@@ -266,8 +292,34 @@ pub struct Settings {
     /// without spending an LLM call - a partial-document analysis can be
     /// confidently wrong (e.g. reporting no evidence when the evidence was
     /// just past the cutoff), which is worse than no analysis. `"truncate"`
-    /// analyzes only the first `max_content_words` words anyway.
+    /// analyzes only the first `max_content_words` words anyway. Only
+    /// consulted when `max_content_words_mode` is `"fixed"` - `"adaptive"`
+    /// always defers instead (see below), and `"off"` never triggers this
+    /// at all.
     pub oversized_document_action: String,
+    /// How `max_content_words` is applied. `"fixed"` (the default and
+    /// original behavior): a hard per-page cap, governed by
+    /// `oversized_document_action` above. `"off"`: no cap at all -
+    /// `max_content_words`'s value is ignored. `"adaptive"`: a *pooled*
+    /// budget (see `adaptive_word_pool`) - a shorter-than-average page's
+    /// unused allowance carries over to a later, longer one, so the
+    /// corpus's long-run average stays near `max_content_words` without
+    /// rejecting every individually-long article outright. Only takes
+    /// effect once at least `pipeline::ADAPTIVE_MIN_INDEXED_PAGES` pages
+    /// are already indexed - before that there's too little data to safely
+    /// hand out a bonus, so it behaves exactly like `"fixed"`. A page that
+    /// doesn't fit even the pooled allowance is deferred (requeued so a
+    /// future crawl tick can retry it once the pool has recovered) rather
+    /// than permanently skipped or truncated.
+    pub max_content_words_mode: String,
+    /// Rolling surplus/deficit for `"adaptive"` mode - see
+    /// `pipeline::update_adaptive_pool`. `0.0` until adaptive mode has
+    /// actually processed a page. Persisted so it survives a restart; not
+    /// perfectly race-safe under concurrent crawls
+    /// (`max_concurrent_domains > 1`, each crawl reads and writes the whole
+    /// settings document independently) - an accepted imprecision, same as
+    /// every other admin-configurable setting here.
+    pub adaptive_word_pool: f64,
     /// Which relevance signal(s) `pipeline::hybrid_search` uses to rank
     /// search results. `"hybrid"` (the default) combines keyword (MongoDB
     /// `$text`) and semantic (Qdrant) search via Reciprocal Rank Fusion.
@@ -634,6 +686,8 @@ impl Default for Settings {
             allowed_languages: Vec::new(),
             max_content_words: 8000,
             oversized_document_action: "skip".to_string(),
+            max_content_words_mode: "fixed".to_string(),
+            adaptive_word_pool: 0.0,
             search_mode: "hybrid".to_string(),
             semantic_min_similarity: 0.4,
             keyword_min_score: 5.0,
@@ -826,6 +880,14 @@ impl Store {
                 .get_str("oversized_document_action")
                 .map(|s| s.to_string())
                 .unwrap_or(defaults.oversized_document_action),
+            max_content_words_mode: doc
+                .get_str("max_content_words_mode")
+                .map(|s| s.to_string())
+                .unwrap_or(defaults.max_content_words_mode),
+            adaptive_word_pool: doc
+                .get_f64("adaptive_word_pool")
+                .unwrap_or(defaults.adaptive_word_pool)
+                .max(0.0),
             search_mode: doc
                 .get_str("search_mode")
                 .map(|s| s.to_string())
@@ -932,6 +994,8 @@ impl Store {
                     "allowed_languages": settings.allowed_languages.join(", "),
                     "max_content_words": settings.max_content_words as i64,
                     "oversized_document_action": &settings.oversized_document_action,
+                    "max_content_words_mode": &settings.max_content_words_mode,
+                    "adaptive_word_pool": settings.adaptive_word_pool,
                     "search_mode": &settings.search_mode,
                     "semantic_min_similarity": settings.semantic_min_similarity,
                     "keyword_min_score": settings.keyword_min_score,
@@ -1543,6 +1607,8 @@ impl Store {
             #[serde(default)]
             topic: Option<String>,
             #[serde(default)]
+            word_count: Option<usize>,
+            #[serde(default)]
             analysis: Option<AnalysisFields>,
         }
         #[derive(Deserialize, Default)]
@@ -1564,6 +1630,7 @@ impl Store {
                 "topic": 1,
                 "analysis.language": 1,
                 "analysis.quality": 1,
+                "word_count": 1,
                 "_id": 0,
             })
             .await
@@ -1588,6 +1655,7 @@ impl Store {
         // split the *actual* observed pages into five even groups, wherever
         // they happen to sit.
         let mut quality_totals: Vec<f64> = Vec::new();
+        let mut word_counts: Vec<usize> = Vec::new();
         let stale_cutoff = Utc::now() - chrono::Duration::days(stale_days);
 
         while let Some(doc) = cursor
@@ -1650,6 +1718,12 @@ impl Store {
                     }
                 }
             }
+
+            if is_indexed {
+                if let Some(word_count) = row.word_count {
+                    word_counts.push(word_count);
+                }
+            }
         }
 
         let mut by_domain: Vec<DomainStat> = domain_counts
@@ -1674,6 +1748,28 @@ impl Store {
         let mut by_topic: Vec<(String, u64)> = topic_counts.into_iter().collect();
         by_topic.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+        let word_count_stats = if word_counts.is_empty() {
+            None
+        } else {
+            word_counts.sort_unstable();
+            let sample_size = word_counts.len() as u64;
+            let sum: u64 = word_counts.iter().map(|&w| w as u64).sum();
+            let average = sum as f64 / sample_size as f64;
+            let mid = word_counts.len() / 2;
+            let median = if word_counts.len() % 2 == 0 {
+                (word_counts[mid - 1] + word_counts[mid]) as f64 / 2.0
+            } else {
+                word_counts[mid] as f64
+            };
+            Some(WordCountStats {
+                sample_size,
+                average,
+                median,
+                min: word_counts[0],
+                max: word_counts[word_counts.len() - 1],
+            })
+        };
+
         Ok(CorpusStats {
             total,
             indexed,
@@ -1684,6 +1780,7 @@ impl Store {
             by_topic,
             quality_buckets: quintile_buckets(quality_totals),
             stale_count,
+            word_count_stats,
         })
     }
 

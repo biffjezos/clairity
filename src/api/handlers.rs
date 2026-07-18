@@ -471,27 +471,47 @@ pub async fn analyze_handler(
         Some(request.processing.strip_markup.clone()),
     );
 
-    let settings = if let Some(db) = &state.db {
+    let mut settings = if let Some(db) = &state.db {
         db.load_settings().await.unwrap_or_default()
     } else {
         crate::db::Settings::default()
     };
 
     let word_count = cleaned_document.text.split_whitespace().count();
-    if pipeline::exceeds_word_limit(word_count, settings.max_content_words) {
-        if settings.oversized_document_action == "truncate" {
+    // See `Settings::max_content_words_mode` - "adaptive" has no meaningful
+    // "defer and retry" here (unlike the crawler, there's no queue to
+    // requeue an on-demand request into), so exceeding the pooled
+    // allowance is treated the same as a rejection under "fixed": reject
+    // with 413 rather than truncating, since `oversized_document_action`
+    // doesn't apply in adaptive mode.
+    let max_words_mode = settings.max_content_words_mode.clone();
+    let effective_allowance = match max_words_mode.as_str() {
+        "off" => 0,
+        "adaptive" => {
+            let indexed_count = if let Some(db) = &state.db {
+                db.count_usable().await.unwrap_or(0)
+            } else {
+                0
+            };
+            pipeline::adaptive_allowance(settings.max_content_words, settings.adaptive_word_pool, indexed_count)
+        }
+        _ => settings.max_content_words,
+    };
+
+    if pipeline::exceeds_word_limit(word_count, effective_allowance) {
+        if max_words_mode != "adaptive" && settings.oversized_document_action == "truncate" {
             state.events.push(
                 event_subject.as_str(),
                 "truncated for size",
-                Some(format!("{} words -> {}", word_count, settings.max_content_words)),
+                Some(format!("{} words -> {}", word_count, effective_allowance)),
             );
             cleaned_document.text =
-                pipeline::truncate_to_word_limit(&cleaned_document.text, settings.max_content_words);
+                pipeline::truncate_to_word_limit(&cleaned_document.text, effective_allowance);
         } else {
             state.events.push(
                 event_subject.as_str(),
                 "rejected: oversized document",
-                Some(format!("{} words > max {}", word_count, settings.max_content_words)),
+                Some(format!("{} words > max {}", word_count, effective_allowance)),
             );
 
             // Still store a link_only stub keyed by URL (if there is one),
@@ -519,12 +539,22 @@ pub async fn analyze_handler(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 Json(AnalysisResponse::Error(AnalysisError::new(
                     format!(
-                        "Document has {} words, exceeding the configured limit of {}. Analysis was skipped rather than run on a partial document - configure this in /admin/settings.",
-                        word_count, settings.max_content_words
+                        "Document has {} words, exceeding the current limit of {}. Analysis was skipped rather than run on a partial document - configure this in /admin/crawler.",
+                        word_count, effective_allowance
                     ),
                     None,
                 ))),
             );
+        }
+    }
+
+    if max_words_mode == "adaptive" {
+        if let Some(db) = &state.db {
+            settings.adaptive_word_pool =
+                pipeline::update_adaptive_pool(settings.adaptive_word_pool, settings.max_content_words, word_count);
+            if let Err(e) = db.save_settings(&settings).await {
+                eprintln!("Failed to persist adaptive word pool: {}", e);
+            }
         }
     }
 
@@ -583,6 +613,7 @@ pub async fn analyze_handler(
                 external_links.clone(),
                 &settings,
             );
+            page.word_count = Some(word_count);
             if let Some(reason) = pipeline::near_duplicate_reason(state.semantic.as_ref(), &page, &settings).await
             {
                 state.events.push(event_subject.as_str(), "downgraded: near-duplicate", Some(reason));
