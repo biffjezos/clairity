@@ -850,8 +850,7 @@ async fn semantic_candidates(
 /// A search result alongside the score components that produced its rank -
 /// kept separate from `StoredPage` since these are query-time, not a
 /// property of the page itself. Callers that don't care about the
-/// breakdown (e.g. the JSON API) just use `.page`; the admin-only score
-/// display (see `Settings.admin_score_display`) uses the rest.
+/// breakdown (e.g. the JSON API) just use `.page`.
 #[derive(Debug, Clone)]
 pub struct ScoredPage {
     pub page: StoredPage,

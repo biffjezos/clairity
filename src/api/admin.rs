@@ -780,6 +780,21 @@ pub async fn rebuild_queue_handler(State(state): State<SharedState>) -> impl Int
     Redirect::to("/admin")
 }
 
+/// `POST /api/admin/stats/reset`: zero every request counter (analyze/search
+/// requests, tokens issued, pages indexed/skipped/failed). Immediately
+/// persisted rather than waiting for the periodic flush (`run_stats_flush_loop`),
+/// so a reset can't be undone by a stale in-memory value flushing right after.
+pub async fn reset_stats_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    state.stats.reset();
+    if let Some(db) = &state.db {
+        if let Err(e) = db.save_stats(&state.stats.snapshot()).await {
+            eprintln!("Failed to persist reset stats: {}", e);
+        }
+    }
+    state.events.push("(admin)", "request counters reset", None);
+    Redirect::to("/admin")
+}
+
 /// `POST /api/admin/crawler/pause`: stop the crawler bot from processing any
 /// more of the queue. The queue itself is untouched - resuming picks up
 /// exactly where it left off.
@@ -1343,13 +1358,8 @@ pub async fn update_search_settings_handler(
     Redirect::to("/admin/search").into_response()
 }
 
-/// Form body for `POST /api/admin/ui-settings`. Two genuinely different
-/// kinds of setting live on this one page/form: `show_badge_*` controls
-/// what **every visitor** sees on a result card (content), while
-/// `admin_score_display` is a raw-number debug view gated by an admin
-/// session cookie and never shown to anyone else. Grouped together only
-/// because both are "how does a result card look," not because they share
-/// an audience - see the template for the visible section split.
+/// Form body for `POST /api/admin/ui-settings` - which result-card badges
+/// `Settings.show_badge_*` shows to **every visitor**.
 #[derive(Debug, Deserialize)]
 pub struct UiSettingsForm {
     #[serde(default)]
@@ -1372,14 +1382,12 @@ pub struct UiSettingsForm {
     pub show_badge_citations: bool,
     pub max_displayed_types: usize,
     pub max_displayed_topics: usize,
-    #[serde(default)]
-    pub admin_score_display: String,
 }
 
 /// `GET /admin/settings/ui`: result-card badge visibility (shown to every
-/// visitor - see `Settings.show_badge_*`) plus the admin-only raw-score
-/// debug display. Split out from `/admin/search` since neither of these
-/// governs search *behavior* - only how a result card is drawn.
+/// visitor - see `Settings.show_badge_*`). Split out from `/admin/search`
+/// since neither of these governs search *behavior* - only how a result
+/// card is drawn.
 pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl IntoResponse {
     let settings = if let Some(db) = &state.db {
         db.load_settings().await.unwrap_or_default()
@@ -1400,9 +1408,6 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
         "show_badge_citations": settings.show_badge_citations,
         "max_displayed_types": settings.max_displayed_types,
         "max_displayed_topics": settings.max_displayed_topics,
-        "admin_score_display_is_off": settings.admin_score_display != "combined" && settings.admin_score_display != "per_dimension",
-        "admin_score_display_is_combined": settings.admin_score_display == "combined",
-        "admin_score_display_is_per_dimension": settings.admin_score_display == "per_dimension",
         "git_commit": state.config.git_commit,
     });
 
@@ -1436,12 +1441,6 @@ pub async fn update_ui_settings_handler(
         settings.show_badge_citations = form.show_badge_citations;
         settings.max_displayed_types = form.max_displayed_types;
         settings.max_displayed_topics = form.max_displayed_topics;
-        settings.admin_score_display = match form.admin_score_display.as_str() {
-            "combined" => "combined",
-            "per_dimension" => "per_dimension",
-            _ => "off",
-        }
-        .to_string();
 
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save UI settings: {}", e);
@@ -1450,7 +1449,7 @@ pub async fn update_ui_settings_handler(
                 "(admin)",
                 "UI settings updated",
                 Some(format!(
-                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}, paywall={}, citations={}], max_displayed_types={}, max_displayed_topics={}, admin_score_display={}",
+                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}, paywall={}, citations={}], max_displayed_types={}, max_displayed_topics={}",
                     settings.show_badge_type,
                     settings.show_badge_topic,
                     settings.show_badge_confidence,
@@ -1462,7 +1461,6 @@ pub async fn update_ui_settings_handler(
                     settings.show_badge_citations,
                     settings.max_displayed_types,
                     settings.max_displayed_topics,
-                    settings.admin_score_display,
                 )),
             );
         }

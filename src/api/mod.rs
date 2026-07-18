@@ -26,7 +26,7 @@ use admin::{
     backfill_embeddings_handler, delete_all_pages_handler, delete_domain_handler,
     delete_low_quality_handler, delete_stale_handler, delete_url_pattern_handler,
     pause_crawler_handler, rebuild_queue_handler, remove_exclusion_handler,
-    resume_crawler_handler, seed_handler, update_crawler_settings_handler,
+    reset_stats_handler, resume_crawler_handler, seed_handler, update_crawler_settings_handler,
     update_search_settings_handler, update_ui_settings_handler,
 };
 use handlers::{
@@ -238,6 +238,10 @@ pub fn create_router(state: SharedState) -> Router {
         .route(
             "/api/admin/crawler/rebuild-queue",
             axum::routing::post(rebuild_queue_handler),
+        )
+        .route(
+            "/api/admin/stats/reset",
+            axum::routing::post(reset_stats_handler),
         )
         .route(
             "/api/admin/crawler/pause",

@@ -37,9 +37,41 @@
     <h5 class="mb-1">Handbook</h5>
     <p class="hero-tagline small mb-4">
       Full explanations for every setting on <a href="/admin/crawler">Crawl + Index</a> and
-      <a href="/admin/search">Search</a> - those pages keep just labels and inputs; the reasoning lives
-      here so they stay usable at a glance.
+      <a href="/admin/search">Search</a>, plus the <a href="/admin">Overview</a> dashboard - those pages
+      keep just labels and inputs; the reasoning lives here so they stay usable at a glance.
     </p>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <h6 class="card-subtitle mb-3">Overview</h6>
+
+        <h6 id="admin-overview-database" class="mt-3">Database</h6>
+        <p class="hero-tagline small">
+          "Total documents" includes every stored page, including <code>link_only</code> ones (kept only
+          for their links - overview/list pages, titleless pages, or a filtered-out language). "Usable"
+          is what search actually draws from. MAX_INDEXED_PAGES counts only usable documents when "count
+          usable only" is on (see <a href="/admin/crawler">Crawl + Index</a>), otherwise every stored
+          document.
+        </p>
+
+        <h6 id="admin-overview-crawler" class="mt-3">Crawler controls</h6>
+        <p class="hero-tagline small">
+          Pausing freezes the <em>regular</em> queue in place - nothing is lost, the bot just stops
+          dequeuing from it until resumed. The priority queue is unaffected either way: an
+          admin-prioritized seed still gets crawled even while paused, and once it's done the bot goes
+          back to doing nothing - it never spills into the regular queue on its own. "Rebuild queue from
+          index" re-seeds the queue from links already found on indexed pages - use after a restart
+          instead of manually re-running /analyze.
+        </p>
+
+        <h6 id="admin-overview-danger-zone" class="mt-3">Danger zone</h6>
+        <p class="hero-tagline small">
+          Permanently deletes every indexed page, resets the crawl queue, and (if semantic search is
+          configured) wipes its vector index too. There is no undo - the crawler will start
+          re-discovering pages from scratch on its next tick.
+        </p>
+      </div>
+    </div>
 
     <div class="card mb-4">
       <div class="card-body">
@@ -54,10 +86,14 @@
           priority indexing is on, these jump ahead of the regular queue.
         </p>
 
-        <h6 id="crawler-concurrency" class="mt-3">Domains crawled at the same time</h6>
+        <h6 id="crawler-concurrency" class="mt-3">Concurrent indexing threads</h6>
         <p class="hero-tagline small">
-          1 (default) = one URL per tick, original behavior. Higher = that many different domains
-          crawled concurrently each tick, each still touched at most once per tick.
+          1 (default) = one URL per tick, original behavior. Higher = that many pages (each from a
+          different domain) fetched and processed concurrently each tick, each still touched at most
+          once per tick. Each concurrent thread independently checks batch processing below: if it's
+          enabled, the thread hands its page to the shared batch buffer instead of calling the LLM
+          directly; if disabled, it analyzes immediately after pre-processing, same as before this
+          setting existed.
         </p>
 
         <h6 id="crawler-languages" class="mt-3">Allowed languages</h6>
@@ -403,8 +439,7 @@
         <h6 id="ui-result-badges" class="mt-3">Result card badges</h6>
         <p class="hero-tagline small mb-0">
           Lives on <a href="/admin/settings/ui">the UI settings page</a> - which badges a search result
-          card shows to every visitor, not just admins (distinct from "Debug score display" below, which
-          is admin-only). Type/topic/confidence default on, everything else defaults off. Qualities/
+          card shows to every visitor. Type/topic/confidence default on, everything else defaults off. Qualities/
           penalties/limitations/warnings/paywall/citations, when any is enabled, are tucked behind a
           small expand/collapse arrow next to the confidence badge rather than always shown, so a card
           stays scannable with the detail still one click away. Paywall only ever renders when a page is
@@ -421,17 +456,6 @@
           can never occupy one of these slots and silently push the true next-most-common one out - the
           badges always show the top N of what focus actually allows, never the corpus-wide top N
           filtered down afterward.
-        </p>
-
-        <h6 id="search-score-display" class="mt-3">Score display</h6>
-        <p class="hero-tagline small mb-0">
-          Lives on <a href="/admin/settings/ui">the UI settings page</a>, not here - it governs how this
-          admin's own browser sees results, not search behavior itself. Admin-only - only ever shown when
-          the request carries a valid admin session cookie (i.e. you're logged into <code>/admin</code> in
-          the same browser); an anonymous visitor never sees this regardless of this setting. Only applies
-          to free-text search results, not topic/type browsing. "Combined" shows relevance (RRF) score
-          plus the single weighted quality total; "per-dimension" shows relevance plus each quality
-          dimension individually.
         </p>
 
         <h6 id="search-semantic-status" class="mt-3">Semantic search status / backfill</h6>
