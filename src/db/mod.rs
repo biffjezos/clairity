@@ -79,6 +79,13 @@ pub struct CorpusStats {
     pub link_only: u64,
     pub by_domain: Vec<DomainStat>,
     pub by_language: Vec<(String, u64)>,
+    /// Indexed-page counts by document type, unfiltered by any current
+    /// `search_focus_types` setting - this reflects the true corpus, not
+    /// what a currently-focused search would return.
+    pub by_type: Vec<(String, u64)>,
+    /// Same as `by_type`, by topic (comma-split, same convention as
+    /// `Store::topic_counts`).
+    pub by_topic: Vec<(String, u64)>,
     /// `(range label, count)` pairs across the five buckets `Store::corpus_stats`
     /// splits `Quality::total`'s documented `-2.0..3.0` range into.
     pub quality_buckets: Vec<(String, u64)>,
@@ -229,14 +236,54 @@ pub struct Settings {
     /// setting can never silently produce zero results.
     pub search_mode: String,
     /// Whether `pipeline::hybrid_search` applies the LLM-judged quality
-    /// multiplier on top of relevance (RRF). `true` (the default): quality
-    /// can boost a result's score by up to 50% (`final = rrf_score * (1.0
-    /// + 0.5 * quality_norm)`), but can never demote a result below its raw
-    /// relevance ranking, and can never let an irrelevant-but-excellent
-    /// page beat a clearly relevant one - it only ever scales, never
-    /// inverts, relevance order. `false`: rank purely by relevance,
-    /// ignoring `Quality::total()` entirely.
+    /// multiplier on top of relevance (RRF) at all. `true` (the default):
+    /// quality can boost a result's score (see `ranking_quality_influence`
+    /// and the `ranking_weight_*` fields below), but can never demote a
+    /// result below its raw relevance ranking, and can never let an
+    /// irrelevant-but-excellent page beat a clearly relevant one - it only
+    /// ever scales, never inverts, relevance order. `false`: rank purely by
+    /// relevance, ignoring quality entirely (equivalent to every
+    /// `ranking_weight_*` field being `0.0`, but cheaper to check).
     pub quality_ranking_enabled: bool,
+    /// How much `pipeline::hybrid_search`'s quality multiplier can move a
+    /// result's score, as a fraction of its relevance score - e.g. `0.5`
+    /// (the default, and the value this setting replaces as a hardcoded
+    /// constant) means quality can boost a score by up to 50%. Higher
+    /// values let quality matter more relative to relevance; `0.0` is
+    /// equivalent to `quality_ranking_enabled: false`.
+    pub ranking_quality_influence: f64,
+    /// Per-dimension weight on `Quality::answer_quality` when computing the
+    /// weighted quality score `pipeline::hybrid_search` actually ranks
+    /// with (see `pipeline::weighted_quality_score`) - distinct from
+    /// `Quality::total()`, the fixed unweighted sum used for corpus-wide
+    /// insight (`/admin/corpus`). Default `1.0` reproduces the original
+    /// unweighted formula; `0.0` excludes this dimension from ranking
+    /// entirely (it's still shown on result cards either way - this only
+    /// controls ranking influence).
+    pub ranking_weight_answer_quality: f64,
+    /// Same idea as `ranking_weight_answer_quality`, for
+    /// `Quality::evidence_quality`.
+    pub ranking_weight_evidence_quality: f64,
+    /// Same idea as `ranking_weight_answer_quality`, for
+    /// `Quality::solving_quality`.
+    pub ranking_weight_solving_quality: f64,
+    /// Same idea as `ranking_weight_answer_quality`, for
+    /// `Quality::unanswered_penalty`.
+    pub ranking_weight_unanswered_penalty: f64,
+    /// Same idea as `ranking_weight_answer_quality`, for
+    /// `Quality::unsupported_claims_penalty`.
+    pub ranking_weight_unsupported_claims_penalty: f64,
+    /// Weight on a penalty derived from how many limitations the LLM
+    /// listed for a document (`DocumentAnalysis::limitations`, see
+    /// `pipeline::limitations_penalty`) - not one of `Quality`'s own five
+    /// dimensions. Default `0.0`: excluded from ranking, since it wasn't
+    /// part of the original quality formula - an admin opts in
+    /// deliberately.
+    pub ranking_weight_limitations: f64,
+    /// Same idea as `ranking_weight_limitations`, for a penalty derived
+    /// from `DocumentAnalysis::meta.warnings` (see
+    /// `pipeline::warnings_penalty`). Default `0.0`, same reasoning.
+    pub ranking_weight_warnings: f64,
     /// Whether the crawler bot's *regular* queue is paused. Mirrors
     /// `CrawlQueue::is_paused`, which is otherwise in-memory only and would
     /// silently reset to "running" on every restart/redeploy regardless of
@@ -297,6 +344,41 @@ pub struct Settings {
     pub admin_score_display: String,
 }
 
+impl Settings {
+    /// Whether a page with the given `type`/`topic` passes
+    /// `search_focus_types`/`search_focus_topics` (empty lists mean no
+    /// filtering on that dimension - see their doc comments above). Shared
+    /// by `pipeline::hybrid_search` and every other way a visitor can reach
+    /// pages - landing-page type/topic badges (`Store::type_counts`/
+    /// `topic_counts`) and clicking one to browse
+    /// (`Store::find_by_type`/`find_by_topic`) - so a search focus narrows
+    /// the whole browsable corpus consistently, not just free-text search.
+    pub fn matches_focus(&self, r#type: Option<&str>, topic: Option<&str>) -> bool {
+        if !self.search_focus_types.is_empty() {
+            let matches = r#type
+                .map(|t| self.search_focus_types.iter().any(|f| f.eq_ignore_ascii_case(t)))
+                .unwrap_or(false);
+            if !matches {
+                return false;
+            }
+        }
+        if !self.search_focus_topics.is_empty() {
+            let matches = topic
+                .map(|topic| {
+                    topic
+                        .split(',')
+                        .map(|part| part.trim())
+                        .any(|part| self.search_focus_topics.iter().any(|f| f.eq_ignore_ascii_case(part)))
+                })
+                .unwrap_or(false);
+            if !matches {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -310,6 +392,14 @@ impl Default for Settings {
             oversized_document_action: "skip".to_string(),
             search_mode: "hybrid".to_string(),
             quality_ranking_enabled: true,
+            ranking_quality_influence: 0.5,
+            ranking_weight_answer_quality: 1.0,
+            ranking_weight_evidence_quality: 1.0,
+            ranking_weight_solving_quality: 1.0,
+            ranking_weight_unanswered_penalty: 1.0,
+            ranking_weight_unsupported_claims_penalty: 1.0,
+            ranking_weight_limitations: 0.0,
+            ranking_weight_warnings: 0.0,
             crawler_paused: false,
             priority_seed_mode: "off".to_string(),
             search_focus_types: Vec::new(),
@@ -450,6 +540,30 @@ impl Store {
             quality_ranking_enabled: doc
                 .get_bool("quality_ranking_enabled")
                 .unwrap_or(defaults.quality_ranking_enabled),
+            ranking_quality_influence: doc
+                .get_f64("ranking_quality_influence")
+                .unwrap_or(defaults.ranking_quality_influence),
+            ranking_weight_answer_quality: doc
+                .get_f64("ranking_weight_answer_quality")
+                .unwrap_or(defaults.ranking_weight_answer_quality),
+            ranking_weight_evidence_quality: doc
+                .get_f64("ranking_weight_evidence_quality")
+                .unwrap_or(defaults.ranking_weight_evidence_quality),
+            ranking_weight_solving_quality: doc
+                .get_f64("ranking_weight_solving_quality")
+                .unwrap_or(defaults.ranking_weight_solving_quality),
+            ranking_weight_unanswered_penalty: doc
+                .get_f64("ranking_weight_unanswered_penalty")
+                .unwrap_or(defaults.ranking_weight_unanswered_penalty),
+            ranking_weight_unsupported_claims_penalty: doc
+                .get_f64("ranking_weight_unsupported_claims_penalty")
+                .unwrap_or(defaults.ranking_weight_unsupported_claims_penalty),
+            ranking_weight_limitations: doc
+                .get_f64("ranking_weight_limitations")
+                .unwrap_or(defaults.ranking_weight_limitations),
+            ranking_weight_warnings: doc
+                .get_f64("ranking_weight_warnings")
+                .unwrap_or(defaults.ranking_weight_warnings),
             crawler_paused: doc.get_bool("crawler_paused").unwrap_or(defaults.crawler_paused),
             priority_seed_mode: doc
                 .get_str("priority_seed_mode")
@@ -480,6 +594,14 @@ impl Store {
                     "oversized_document_action": &settings.oversized_document_action,
                     "search_mode": &settings.search_mode,
                     "quality_ranking_enabled": settings.quality_ranking_enabled,
+                    "ranking_quality_influence": settings.ranking_quality_influence,
+                    "ranking_weight_answer_quality": settings.ranking_weight_answer_quality,
+                    "ranking_weight_evidence_quality": settings.ranking_weight_evidence_quality,
+                    "ranking_weight_solving_quality": settings.ranking_weight_solving_quality,
+                    "ranking_weight_unanswered_penalty": settings.ranking_weight_unanswered_penalty,
+                    "ranking_weight_unsupported_claims_penalty": settings.ranking_weight_unsupported_claims_penalty,
+                    "ranking_weight_limitations": settings.ranking_weight_limitations,
+                    "ranking_weight_warnings": settings.ranking_weight_warnings,
                     "crawler_paused": settings.crawler_paused,
                     "priority_seed_mode": &settings.priority_seed_mode,
                     "search_focus_types": settings.search_focus_types.join(", "),
@@ -801,6 +923,9 @@ impl Store {
     }
 
     /// Most common topics across indexed pages, for landing-page badges.
+    /// Restricted by `settings.search_focus_types`/`search_focus_topics`
+    /// (see `Settings::matches_focus`), same as search results - a badge
+    /// never advertises a topic that a search focus would then hide.
     ///
     /// `topic` is free text and often a comma-separated list (e.g.
     /// "economics, capitalism"), not a clean single category - this splits
@@ -813,14 +938,18 @@ impl Store {
     /// `analysis` - deserializing that into `StoredPage` would fail on
     /// every row (most of its fields aren't `#[serde(default)]`), silently
     /// leaving this always empty.
-    pub async fn topic_counts(&self, limit: usize) -> Result<Vec<(String, u64)>, String> {
+    pub async fn topic_counts(
+        &self,
+        limit: usize,
+        settings: &Settings,
+    ) -> Result<Vec<(String, u64)>, String> {
         let raw: Collection<mongodb::bson::Document> = self.pages.clone_with_type();
         let mut cursor = raw
             .find(doc! {
                 "topic": { "$ne": mongodb::bson::Bson::Null },
                 "status": STATUS_INDEXED,
             })
-            .projection(doc! { "topic": 1, "_id": 0 })
+            .projection(doc! { "topic": 1, "type": 1, "_id": 0 })
             .await
             .map_err(|e| format!("Failed to fetch topics: {}", e))?;
 
@@ -833,6 +962,9 @@ impl Store {
             let Some(topic) = doc.get_str("topic").ok() else {
                 continue;
             };
+            if !settings.matches_focus(doc.get_str("type").ok(), Some(topic)) {
+                continue;
+            }
             for part in topic.split(',') {
                 let part = part.trim().to_lowercase();
                 if !part.is_empty() {
@@ -850,15 +982,21 @@ impl Store {
     /// Most common document types across indexed pages (e.g. "blog",
     /// "research", "faq"), for landing-page badges. Unlike `topic`, `type`
     /// is a single value from a small fixed vocabulary (see the prompt
-    /// schema), so no comma-splitting is needed.
-    pub async fn type_counts(&self, limit: usize) -> Result<Vec<(String, u64)>, String> {
+    /// schema), so no comma-splitting is needed. Restricted by
+    /// `settings.search_focus_types`/`search_focus_topics` - see
+    /// `topic_counts`.
+    pub async fn type_counts(
+        &self,
+        limit: usize,
+        settings: &Settings,
+    ) -> Result<Vec<(String, u64)>, String> {
         let raw: Collection<mongodb::bson::Document> = self.pages.clone_with_type();
         let mut cursor = raw
             .find(doc! {
                 "type": { "$ne": mongodb::bson::Bson::Null },
                 "status": STATUS_INDEXED,
             })
-            .projection(doc! { "type": 1, "_id": 0 })
+            .projection(doc! { "type": 1, "topic": 1, "_id": 0 })
             .await
             .map_err(|e| format!("Failed to fetch types: {}", e))?;
 
@@ -871,6 +1009,9 @@ impl Store {
             let Some(r#type) = doc.get_str("type").ok() else {
                 continue;
             };
+            if !settings.matches_focus(Some(r#type), doc.get_str("topic").ok()) {
+                continue;
+            }
             let r#type = r#type.trim().to_lowercase();
             if !r#type.is_empty() {
                 *counts.entry(r#type).or_insert(0) += 1;
@@ -884,8 +1025,16 @@ impl Store {
     }
 
     /// Pages whose `type` matches `type` (case-insensitive), best
-    /// (highest self-reported confidence) first.
-    pub async fn find_by_type(&self, r#type: &str, limit: i64) -> Result<Vec<StoredPage>, String> {
+    /// (highest self-reported confidence) first. Also restricted by
+    /// `settings.search_focus_topics` (the type is already pinned by the
+    /// `type` argument, but a topic focus still applies) - clicking a type
+    /// badge shouldn't escape the current search focus.
+    pub async fn find_by_type(
+        &self,
+        r#type: &str,
+        limit: i64,
+        settings: &Settings,
+    ) -> Result<Vec<StoredPage>, String> {
         let pattern = regex::escape(r#type);
         let filter = doc! {
             "type": { "$regex": format!("^{}$", pattern), "$options": "i" },
@@ -907,6 +1056,7 @@ impl Store {
         {
             results.push(page);
         }
+        results.retain(|page| settings.matches_focus(page.r#type.as_deref(), page.topic.as_deref()));
 
         results.sort_by(|a, b| {
             let confidence_a = a.analysis.confidence.unwrap_or(0.0);
@@ -921,8 +1071,14 @@ impl Store {
 
     /// Pages whose `topic` field contains `topic` (case-insensitive
     /// substring, since `topic` is often a comma-separated multi-value
-    /// string), best (highest self-reported confidence) first.
-    pub async fn find_by_topic(&self, topic: &str, limit: i64) -> Result<Vec<StoredPage>, String> {
+    /// string), best (highest self-reported confidence) first. Also
+    /// restricted by `settings.search_focus_types` - see `find_by_type`.
+    pub async fn find_by_topic(
+        &self,
+        topic: &str,
+        limit: i64,
+        settings: &Settings,
+    ) -> Result<Vec<StoredPage>, String> {
         let pattern = regex::escape(topic);
         let filter = doc! {
             "topic": { "$regex": &pattern, "$options": "i" },
@@ -944,6 +1100,7 @@ impl Store {
         {
             results.push(page);
         }
+        results.retain(|page| settings.matches_focus(page.r#type.as_deref(), page.topic.as_deref()));
 
         results.sort_by(|a, b| {
             let confidence_a = a.analysis.confidence.unwrap_or(0.0);
@@ -990,6 +1147,10 @@ impl Store {
             status: String,
             fetched_at: DateTime<Utc>,
             #[serde(default)]
+            r#type: Option<String>,
+            #[serde(default)]
+            topic: Option<String>,
+            #[serde(default)]
             analysis: Option<AnalysisFields>,
         }
         #[derive(Deserialize, Default)]
@@ -1007,6 +1168,8 @@ impl Store {
                 "url": 1,
                 "status": 1,
                 "fetched_at": 1,
+                "type": 1,
+                "topic": 1,
                 "analysis.language": 1,
                 "analysis.quality": 1,
                 "_id": 0,
@@ -1022,6 +1185,8 @@ impl Store {
             std::collections::HashMap::new();
         let mut language_counts: std::collections::HashMap<String, u64> =
             std::collections::HashMap::new();
+        let mut type_counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let mut topic_counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         let mut quality_buckets = [0u64; 5];
         let stale_cutoff = Utc::now() - chrono::Duration::days(stale_days);
 
@@ -1053,6 +1218,23 @@ impl Store {
                     entry.1 += 1;
                 } else {
                     entry.2 += 1;
+                }
+            }
+
+            if is_indexed {
+                if let Some(r#type) = &row.r#type {
+                    let r#type = r#type.trim().to_lowercase();
+                    if !r#type.is_empty() {
+                        *type_counts.entry(r#type).or_insert(0) += 1;
+                    }
+                }
+                if let Some(topic) = &row.topic {
+                    for part in topic.split(',') {
+                        let part = part.trim().to_lowercase();
+                        if !part.is_empty() {
+                            *topic_counts.entry(part).or_insert(0) += 1;
+                        }
+                    }
                 }
             }
 
@@ -1093,12 +1275,20 @@ impl Store {
         by_language.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         by_language.truncate(top_languages);
 
+        let mut by_type: Vec<(String, u64)> = type_counts.into_iter().collect();
+        by_type.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut by_topic: Vec<(String, u64)> = topic_counts.into_iter().collect();
+        by_topic.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
         Ok(CorpusStats {
             total,
             indexed,
             link_only,
             by_domain,
             by_language,
+            by_type,
+            by_topic,
             quality_buckets: vec![
                 ("below -1".to_string(), quality_buckets[0]),
                 ("-1 to 0".to_string(), quality_buckets[1]),

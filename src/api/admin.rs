@@ -412,6 +412,8 @@ pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl Into
             link_only: 0,
             by_domain: Vec::new(),
             by_language: Vec::new(),
+            by_type: Vec::new(),
+            by_topic: Vec::new(),
             quality_buckets: Vec::new(),
             stale_count: 0,
         });
@@ -424,6 +426,14 @@ pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl Into
         "by_domain": stats.by_domain,
         "by_language": stats.by_language.iter().map(|(lang, count)| serde_json::json!({
             "language": lang,
+            "count": count,
+        })).collect::<Vec<_>>(),
+        "by_type": stats.by_type.iter().map(|(name, count)| serde_json::json!({
+            "name": name,
+            "count": count,
+        })).collect::<Vec<_>>(),
+        "by_topic": stats.by_topic.iter().map(|(name, count)| serde_json::json!({
+            "name": name,
             "count": count,
         })).collect::<Vec<_>>(),
         "quality_buckets": stats.quality_buckets.iter().map(|(range, count)| serde_json::json!({
@@ -666,11 +676,46 @@ async fn persist_crawler_paused(state: &SharedState, paused: bool) {
     }
 }
 
-/// `GET /admin/settings`: seeding controls (with the force-reindex/
-/// skip-already-indexed choice), admin-configurable runtime settings, and a
-/// read-only display of the env-var-sourced crawler configuration (which
-/// requires a redeploy to change, so it isn't editable here).
+/// `GET /admin/settings`: a hub linking to `/admin/crawler` and
+/// `/admin/search`, plus a read-only display of env-var-sourced
+/// configuration (requires a redeploy to change, so it isn't editable
+/// anywhere) that doesn't belong to either of those two pages specifically.
 pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let data = serde_json::json!({
+        "db_configured": state.db.is_some(),
+        "interval_secs": state.config.crawler.interval_secs,
+        "env_crawler_enabled": state.config.crawler.enabled,
+        "env_crawl_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
+        "env_max_indexed_pages": state.config.crawler.max_indexed_pages,
+        "env_min_content_words": state.config.crawler.min_content_words,
+        "env_api_auth_enabled": state.config.auth.enabled,
+        "env_semantic_search_enabled": state.semantic.is_some(),
+        // Distinct from the above: env vars can be set (this true) while
+        // semantic search still isn't active (that false) if startup setup
+        // itself failed (bad credentials, Qdrant unreachable, etc.) - worth
+        // telling apart, since "not configured" reads as "you forgot to set
+        // something" when the real story is "something else went wrong,
+        // check the deploy log."
+        "env_semantic_configured": state.config.semantic.is_some(),
+        "env_llm_model": &state.config.llm.model,
+        "env_llm_index_configured": state.config.llm_index.is_some(),
+        "env_llm_index_model": state.config.llm_index.as_ref().map(|c| c.model.clone()),
+        "git_commit": state.config.git_commit,
+    });
+
+    match state.templates.render("admin_settings", &data) {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            eprintln!("Admin settings template render failed: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+        }
+    }
+}
+
+/// `GET /admin/crawler`: seeding controls (with the force-reindex/
+/// skip-already-indexed choice), crawler-behavior settings, priority
+/// indexing, and crawl exclusions.
+pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl IntoResponse {
     let settings = if let Some(db) = &state.db {
         db.load_settings().await.unwrap_or_default()
     } else {
@@ -693,15 +738,6 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
         "allowed_languages": settings.allowed_languages.join(", "),
         "max_content_words": settings.max_content_words,
         "oversized_action_is_truncate": settings.oversized_document_action == "truncate",
-        "search_mode_is_hybrid": settings.search_mode != "keyword_only" && settings.search_mode != "semantic_only",
-        "search_mode_is_keyword_only": settings.search_mode == "keyword_only",
-        "search_mode_is_semantic_only": settings.search_mode == "semantic_only",
-        "quality_ranking_enabled": settings.quality_ranking_enabled,
-        "search_focus_types": settings.search_focus_types.join(", "),
-        "search_focus_topics": settings.search_focus_topics.join(", "),
-        "admin_score_display_is_off": settings.admin_score_display != "combined" && settings.admin_score_display != "per_dimension",
-        "admin_score_display_is_combined": settings.admin_score_display == "combined",
-        "admin_score_display_is_per_dimension": settings.admin_score_display == "per_dimension",
         "priority_seed_mode_is_off": settings.priority_seed_mode == "off",
         "priority_seed_mode_is_seed_only": settings.priority_seed_mode == "seed_only",
         "priority_seed_mode_is_seed_and_internal": settings.priority_seed_mode == "seed_and_internal",
@@ -710,36 +746,100 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
         "exclusion_count": exclusions.len(),
         "exclusions": exclusions,
         "interval_secs": state.config.crawler.interval_secs,
-        "env_crawler_enabled": state.config.crawler.enabled,
-        "env_crawl_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
-        "env_max_indexed_pages": state.config.crawler.max_indexed_pages,
-        "env_min_content_words": state.config.crawler.min_content_words,
-        "env_api_auth_enabled": state.config.auth.enabled,
-        "env_semantic_search_enabled": state.semantic.is_some(),
-        // Distinct from the above: env vars can be set (this true) while
-        // semantic search still isn't active (that false) if startup setup
-        // itself failed (bad credentials, Qdrant unreachable, etc.) - worth
-        // telling apart, since "not configured" reads as "you forgot to set
-        // something" when the real story is "something else went wrong,
-        // check the deploy log."
-        "env_semantic_configured": state.config.semantic.is_some(),
         "git_commit": state.config.git_commit,
     });
 
-    match state.templates.render("admin_settings", &data) {
+    match state.templates.render("admin_crawler", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin settings template render failed: {}", e);
+            eprintln!("Admin crawler template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
 }
 
-/// Form body for updating runtime settings. Checkbox fields use
+/// `GET /admin/search`: search algorithm, ranking weights, search focus
+/// (toggleable badges over every currently-indexed type/topic), admin score
+/// display, and semantic-search status/backfill.
+pub async fn admin_search_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let settings = if let Some(db) = &state.db {
+        db.load_settings().await.unwrap_or_default()
+    } else {
+        crate::db::Settings::default()
+    };
+
+    // Every distinct type/topic that exists anywhere in the corpus,
+    // regardless of the *current* focus - an admin needs to see (and be
+    // able to re-enable) options that are currently excluded, not just the
+    // ones a focus filter would currently let through.
+    const MAX_BADGE_OPTIONS: usize = 300;
+    let (type_options, topic_options) = if let Some(db) = &state.db {
+        let unfiltered = crate::db::Settings::default();
+        let types = db
+            .type_counts(MAX_BADGE_OPTIONS, &unfiltered)
+            .await
+            .unwrap_or_default();
+        let topics = db
+            .topic_counts(MAX_BADGE_OPTIONS, &unfiltered)
+            .await
+            .unwrap_or_default();
+        let type_options: Vec<serde_json::Value> = types
+            .into_iter()
+            .map(|(name, count)| {
+                let checked = settings.search_focus_types.iter().any(|f| f.eq_ignore_ascii_case(&name));
+                serde_json::json!({ "name": name, "count": count, "checked": checked })
+            })
+            .collect();
+        let topic_options: Vec<serde_json::Value> = topics
+            .into_iter()
+            .map(|(name, count)| {
+                let checked = settings.search_focus_topics.iter().any(|f| f.eq_ignore_ascii_case(&name));
+                serde_json::json!({ "name": name, "count": count, "checked": checked })
+            })
+            .collect();
+        (type_options, topic_options)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let data = serde_json::json!({
+        "db_configured": state.db.is_some(),
+        "search_mode_is_hybrid": settings.search_mode != "keyword_only" && settings.search_mode != "semantic_only",
+        "search_mode_is_keyword_only": settings.search_mode == "keyword_only",
+        "search_mode_is_semantic_only": settings.search_mode == "semantic_only",
+        "quality_ranking_enabled": settings.quality_ranking_enabled,
+        "ranking_quality_influence": settings.ranking_quality_influence,
+        "ranking_weight_answer_quality": settings.ranking_weight_answer_quality,
+        "ranking_weight_evidence_quality": settings.ranking_weight_evidence_quality,
+        "ranking_weight_solving_quality": settings.ranking_weight_solving_quality,
+        "ranking_weight_unanswered_penalty": settings.ranking_weight_unanswered_penalty,
+        "ranking_weight_unsupported_claims_penalty": settings.ranking_weight_unsupported_claims_penalty,
+        "ranking_weight_limitations": settings.ranking_weight_limitations,
+        "ranking_weight_warnings": settings.ranking_weight_warnings,
+        "type_options": type_options,
+        "topic_options": topic_options,
+        "admin_score_display_is_off": settings.admin_score_display != "combined" && settings.admin_score_display != "per_dimension",
+        "admin_score_display_is_combined": settings.admin_score_display == "combined",
+        "admin_score_display_is_per_dimension": settings.admin_score_display == "per_dimension",
+        "env_semantic_search_enabled": state.semantic.is_some(),
+        "env_semantic_configured": state.config.semantic.is_some(),
+        "git_commit": state.config.git_commit,
+    });
+
+    match state.templates.render("admin_search", &data) {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            eprintln!("Admin search template render failed: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+        }
+    }
+}
+
+/// Form body for `POST /api/admin/crawler-settings`. Checkbox fields use
 /// `#[serde(default)]` because an unchecked HTML checkbox simply isn't
 /// submitted at all - its absence must mean `false`, not a parse error.
 #[derive(Debug, Deserialize)]
-pub struct SettingsForm {
+pub struct CrawlerSettingsForm {
     pub max_concurrent_domains: usize,
     #[serde(default)]
     pub random_order: bool,
@@ -755,98 +855,55 @@ pub struct SettingsForm {
     #[serde(default)]
     pub oversized_document_action: String,
     #[serde(default)]
-    pub search_mode: String,
-    #[serde(default)]
-    pub quality_ranking_enabled: bool,
-    #[serde(default)]
     pub priority_seed_mode: String,
-    #[serde(default)]
-    pub search_focus_types: String,
-    #[serde(default)]
-    pub search_focus_topics: String,
-    #[serde(default)]
-    pub admin_score_display: String,
 }
 
-/// `POST /api/admin/settings`: persist updated runtime settings.
-pub async fn update_settings_handler(
+/// `POST /api/admin/crawler-settings`: persist the crawler-related subset
+/// of runtime settings. Loads the existing document first and overlays
+/// just these fields, so search-related settings (and `crawler_paused`,
+/// set separately via the pause/resume buttons) are preserved untouched -
+/// same reasoning as the old single-form handler's `crawler_paused`
+/// preservation, generalized now that settings are split across two forms.
+pub async fn update_crawler_settings_handler(
     State(state): State<SharedState>,
-    Form(form): Form<SettingsForm>,
+    Form(form): Form<CrawlerSettingsForm>,
 ) -> impl IntoResponse {
     if let Some(db) = &state.db {
-        // Preserve crawler_paused as-is - it's not a field on this form
-        // (it's set via the separate pause/resume admin buttons), so a
-        // fresh Settings literal built purely from form fields would
-        // otherwise silently reset it to false on every settings save.
-        let crawler_paused = db.load_settings().await.unwrap_or_default().crawler_paused;
+        let mut settings = db.load_settings().await.unwrap_or_default();
 
-        let allowed_languages = form
+        settings.max_concurrent_domains = form.max_concurrent_domains.max(1);
+        settings.random_order = form.random_order;
+        settings.require_title = form.require_title;
+        settings.count_usable_only = form.count_usable_only;
+        settings.respect_robots_txt = form.respect_robots_txt;
+        settings.allowed_languages = form
             .allowed_languages
             .split(',')
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
-        let oversized_document_action = if form.oversized_document_action == "truncate" {
+        settings.max_content_words = form.max_content_words;
+        settings.oversized_document_action = if form.oversized_document_action == "truncate" {
             "truncate".to_string()
         } else {
             "skip".to_string()
         };
-        let search_mode = match form.search_mode.as_str() {
-            "keyword_only" => "keyword_only",
-            "semantic_only" => "semantic_only",
-            _ => "hybrid",
-        }
-        .to_string();
-        let priority_seed_mode = match form.priority_seed_mode.as_str() {
+        settings.priority_seed_mode = match form.priority_seed_mode.as_str() {
             "seed_only" => "seed_only",
             "seed_and_internal" => "seed_and_internal",
             "seed_and_all_links" => "seed_and_all_links",
             _ => "off",
         }
         .to_string();
-        let search_focus_types = form
-            .search_focus_types
-            .split(',')
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let search_focus_topics = form
-            .search_focus_topics
-            .split(',')
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let admin_score_display = match form.admin_score_display.as_str() {
-            "combined" => "combined",
-            "per_dimension" => "per_dimension",
-            _ => "off",
-        }
-        .to_string();
-        let settings = crate::db::Settings {
-            max_concurrent_domains: form.max_concurrent_domains.max(1),
-            random_order: form.random_order,
-            require_title: form.require_title,
-            count_usable_only: form.count_usable_only,
-            respect_robots_txt: form.respect_robots_txt,
-            allowed_languages,
-            max_content_words: form.max_content_words,
-            oversized_document_action,
-            search_mode,
-            quality_ranking_enabled: form.quality_ranking_enabled,
-            crawler_paused,
-            priority_seed_mode,
-            search_focus_types,
-            search_focus_topics,
-            admin_score_display,
-        };
+
         if let Err(e) = db.save_settings(&settings).await {
-            eprintln!("Failed to save settings: {}", e);
+            eprintln!("Failed to save crawler settings: {}", e);
         } else {
             state.events.push(
                 "(admin)",
-                "settings updated",
+                "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, search_mode={}, quality_ranking_enabled={}, priority_seed_mode={}, search_focus_types={:?}, search_focus_topics={:?}, admin_score_display={}",
+                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, priority_seed_mode={}",
                     settings.max_concurrent_domains,
                     settings.random_order,
                     settings.require_title,
@@ -855,9 +912,104 @@ pub async fn update_settings_handler(
                     settings.allowed_languages,
                     settings.max_content_words,
                     settings.oversized_document_action,
+                    settings.priority_seed_mode,
+                )),
+            );
+        }
+    }
+    Redirect::to("/admin/crawler")
+}
+
+/// Form body for `POST /api/admin/search-settings`. `search_focus_types`/
+/// `search_focus_topics` are `Vec<String>` because they come from a group
+/// of same-named checkboxes (the toggleable type/topic badges) rather than
+/// a single text field - `axum::Form` (via `serde_urlencoded`) collects
+/// repeated form keys into a sequence field automatically.
+#[derive(Debug, Deserialize)]
+pub struct SearchSettingsForm {
+    #[serde(default)]
+    pub search_mode: String,
+    #[serde(default)]
+    pub quality_ranking_enabled: bool,
+    pub ranking_quality_influence: f64,
+    pub ranking_weight_answer_quality: f64,
+    pub ranking_weight_evidence_quality: f64,
+    pub ranking_weight_solving_quality: f64,
+    pub ranking_weight_unanswered_penalty: f64,
+    pub ranking_weight_unsupported_claims_penalty: f64,
+    pub ranking_weight_limitations: f64,
+    pub ranking_weight_warnings: f64,
+    #[serde(default)]
+    pub search_focus_types: Vec<String>,
+    #[serde(default)]
+    pub search_focus_topics: Vec<String>,
+    #[serde(default)]
+    pub admin_score_display: String,
+}
+
+/// `POST /api/admin/search-settings`: persist the search-related subset of
+/// runtime settings - see `update_crawler_settings_handler` on why this
+/// loads-then-overlays instead of building a fresh `Settings` literal.
+pub async fn update_search_settings_handler(
+    State(state): State<SharedState>,
+    Form(form): Form<SearchSettingsForm>,
+) -> impl IntoResponse {
+    if let Some(db) = &state.db {
+        let mut settings = db.load_settings().await.unwrap_or_default();
+
+        settings.search_mode = match form.search_mode.as_str() {
+            "keyword_only" => "keyword_only",
+            "semantic_only" => "semantic_only",
+            _ => "hybrid",
+        }
+        .to_string();
+        settings.quality_ranking_enabled = form.quality_ranking_enabled;
+        settings.ranking_quality_influence = form.ranking_quality_influence.max(0.0);
+        settings.ranking_weight_answer_quality = form.ranking_weight_answer_quality.max(0.0);
+        settings.ranking_weight_evidence_quality = form.ranking_weight_evidence_quality.max(0.0);
+        settings.ranking_weight_solving_quality = form.ranking_weight_solving_quality.max(0.0);
+        settings.ranking_weight_unanswered_penalty = form.ranking_weight_unanswered_penalty.max(0.0);
+        settings.ranking_weight_unsupported_claims_penalty =
+            form.ranking_weight_unsupported_claims_penalty.max(0.0);
+        settings.ranking_weight_limitations = form.ranking_weight_limitations.max(0.0);
+        settings.ranking_weight_warnings = form.ranking_weight_warnings.max(0.0);
+        settings.search_focus_types = form
+            .search_focus_types
+            .into_iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        settings.search_focus_topics = form
+            .search_focus_topics
+            .into_iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        settings.admin_score_display = match form.admin_score_display.as_str() {
+            "combined" => "combined",
+            "per_dimension" => "per_dimension",
+            _ => "off",
+        }
+        .to_string();
+
+        if let Err(e) = db.save_settings(&settings).await {
+            eprintln!("Failed to save search settings: {}", e);
+        } else {
+            state.events.push(
+                "(admin)",
+                "search settings updated",
+                Some(format!(
+                    "search_mode={}, quality_ranking_enabled={}, ranking_quality_influence={}, ranking_weights=[answer={}, evidence={}, solving={}, unanswered={}, unsupported={}, limitations={}, warnings={}], search_focus_types={:?}, search_focus_topics={:?}, admin_score_display={}",
                     settings.search_mode,
                     settings.quality_ranking_enabled,
-                    settings.priority_seed_mode,
+                    settings.ranking_quality_influence,
+                    settings.ranking_weight_answer_quality,
+                    settings.ranking_weight_evidence_quality,
+                    settings.ranking_weight_solving_quality,
+                    settings.ranking_weight_unanswered_penalty,
+                    settings.ranking_weight_unsupported_claims_penalty,
+                    settings.ranking_weight_limitations,
+                    settings.ranking_weight_warnings,
                     settings.search_focus_types,
                     settings.search_focus_topics,
                     settings.admin_score_display,
@@ -865,7 +1017,7 @@ pub async fn update_settings_handler(
             );
         }
     }
-    Redirect::to("/admin/settings")
+    Redirect::to("/admin/search")
 }
 
 #[cfg(test)]

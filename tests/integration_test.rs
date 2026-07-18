@@ -131,6 +131,7 @@ fn test_config_loading() {
             model: "gpt-4".to_string(),
             timeout: 30,
         },
+        llm_index: None,
         port: 3000,
         log_level: "info".to_string(),
         db: None,
