@@ -23,6 +23,7 @@
             <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawler</a></li>
             <li class="nav-item"><a href="/admin/search" class="nav-link hero-tagline">search</a></li>
             <li class="nav-item"><a href="/admin/corpus" class="nav-link hero-tagline">corpus</a></li>
+            <li class="nav-item"><a href="/admin/settings/ui" class="nav-link hero-tagline">ui</a></li>
             <li class="nav-item"><a href="/admin/handbook" class="nav-link hero-tagline">handbook</a></li>
             <li class="nav-item"><a href="/admin/logout" class="nav-link hero-tagline">log out</a></li>
           </ul>
@@ -109,11 +110,47 @@
             discovered along the way are prioritized as well.</li>
         </ul>
 
+        <h6 id="crawler-links" class="mt-3">Link discovery</h6>
+        <p class="hero-tagline small">
+          Controls how the crawler finds new URLs from a page it's just crawled.
+          <strong>Off</strong> (default) - today's original behavior: internal/external links scraped
+          from the page are queued exactly as they always have been; this setting plays no part.
+        </p>
+        <ul class="hero-tagline small">
+          <li><strong>Sitemap only</strong> - the crawler queues URLs <em>only</em> from each domain's
+            <code>/sitemap.xml</code> (fetched and cached once per domain, following one level of
+            <code>&lt;sitemapindex&gt;</code> nesting if present) - page links are <em>never</em> scraped
+            or queued in this mode, full stop. If a domain has no sitemap (missing, empty, or
+            unfetchable), <strong>zero</strong> URLs are discovered from it via crawling - there is
+            deliberately no fallback to page-link-scraping. Choose this only for domains you know publish
+            a complete sitemap; otherwise you'll get little to nothing from them.</li>
+          <li><strong>Sitemap + internal links</strong> - sitemap URLs are queued as additional seeds,
+            and normal internal-link scraping also continues unconditionally - its own permanent behavior
+            in this mode, present whether or not a sitemap exists for a given domain, not a fallback
+            triggered by sitemap absence.</li>
+          <li><strong>Sitemap + internal and external links</strong> - same, but external links are
+            scraped and queued too.</li>
+        </ul>
+
         <h6 id="crawler-exclusions" class="mt-3">Crawl exclusions</h6>
         <p class="hero-tagline small mb-0">
           Any candidate URL containing one of these (case-insensitive) is never queued for crawling -
           domains, path segments, anything, e.g. <code>cdn-cgi</code>, <code>wp-admin</code>,
           <code>otherdomain.com</code>.
+        </p>
+      </div>
+    </div>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <h6 class="card-subtitle mb-3">Corpus</h6>
+
+        <h6 id="corpus-quality-buckets" class="mt-3">Quality distribution buckets</h6>
+        <p class="hero-tagline small mb-0">
+          Quintiles - each bucket holds roughly a fifth of your indexed pages, labeled by its actual
+          <code>Quality::total()</code> range (not fixed cutoffs), so a tightly-clustered corpus still
+          shows structure instead of piling into one or two buckets. Use this alongside the "delete
+          low-quality pages" action to gauge where a threshold would land.
         </p>
       </div>
     </div>
@@ -197,11 +234,13 @@
 
         <h6 id="search-score-display" class="mt-3">Score display</h6>
         <p class="hero-tagline small mb-0">
-          Admin-only - only ever shown when the request carries a valid admin session cookie (i.e. you're
-          logged into <code>/admin</code> in the same browser and viewing the search page); an anonymous
-          visitor never sees this regardless of this setting. Only applies to free-text search results,
-          not topic/type browsing. "Combined" shows relevance (RRF) score plus the single weighted
-          quality total; "per-dimension" shows relevance plus each quality dimension individually.
+          Lives on <a href="/admin/settings/ui">the UI settings page</a>, not here - it governs how this
+          admin's own browser sees results, not search behavior itself. Admin-only - only ever shown when
+          the request carries a valid admin session cookie (i.e. you're logged into <code>/admin</code> in
+          the same browser); an anonymous visitor never sees this regardless of this setting. Only applies
+          to free-text search results, not topic/type browsing. "Combined" shows relevance (RRF) score
+          plus the single weighted quality total; "per-dimension" shows relevance plus each quality
+          dimension individually.
         </p>
 
         <h6 id="search-semantic-status" class="mt-3">Semantic search status / backfill</h6>

@@ -6,6 +6,7 @@
 
 pub mod bot;
 pub mod robots;
+pub mod sitemap;
 
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -49,6 +50,15 @@ pub fn is_excluded(url: &str, patterns: &[String]) -> bool {
 /// Lets the crawler resume after a restart wipes the in-memory queue,
 /// without needing a fresh `/analyze` call to reseed it - the links were
 /// already captured on each stored page when it was first crawled.
+///
+/// Skips re-enqueuing those stored links entirely when
+/// `Settings::crawl_link_mode` is `"sitemap_only"` - a stored page's
+/// `internal_links`/`external_links` are always captured at crawl time
+/// regardless of this setting (see `crawl_one`), so without this check a
+/// restart would silently reintroduce page-link-scraped URLs that
+/// `"sitemap_only"` promises never to queue. Sitemap URLs themselves aren't
+/// lost by this - they're rediscovered fresh (from `SitemapCache`, which
+/// doesn't survive a restart either) the next time each domain is crawled.
 pub async fn rebuild_queue_from_index(
     state: &crate::api::SharedState,
 ) -> Result<(usize, usize), String> {
@@ -59,28 +69,31 @@ pub async fn rebuild_queue_from_index(
 
     let pages = db.all_pages().await?;
     let exclusions = db.list_exclusions().await.unwrap_or_default();
+    let settings = db.load_settings().await.unwrap_or_default();
 
     for page in &pages {
         state.crawl_queue.mark_seen(&page.url);
     }
 
     let before = state.crawl_queue.queue_len();
-    for page in &pages {
-        let internal: Vec<String> = page
-            .internal_links
-            .iter()
-            .filter(|l| !is_excluded(l, &exclusions))
-            .cloned()
-            .collect();
-        let external: Vec<String> = page
-            .external_links
-            .iter()
-            .filter(|l| !is_excluded(l, &exclusions))
-            .cloned()
-            .collect();
-        state
-            .crawl_queue
-            .enqueue_links(&internal, &external, state.config.crawler.scope);
+    if settings.crawl_link_mode != "sitemap_only" {
+        for page in &pages {
+            let internal: Vec<String> = page
+                .internal_links
+                .iter()
+                .filter(|l| !is_excluded(l, &exclusions))
+                .cloned()
+                .collect();
+            let external: Vec<String> = page
+                .external_links
+                .iter()
+                .filter(|l| !is_excluded(l, &exclusions))
+                .cloned()
+                .collect();
+            state
+                .crawl_queue
+                .enqueue_links(&internal, &external, state.config.crawler.scope);
+        }
     }
     let queued = state.crawl_queue.queue_len().saturating_sub(before);
 
@@ -278,6 +291,39 @@ impl CrawlQueue {
     /// Current queue length.
     pub fn queue_len(&self) -> usize {
         self.todo.lock().unwrap().len()
+    }
+
+    /// Remove any pending entries from the to-do queue whose URL host
+    /// matches `domain` (case-insensitive). Used by admin bulk-delete-by-
+    /// domain so the delete can't be silently undone by other not-yet-
+    /// crawled URLs from that domain, still sitting in the queue, getting
+    /// crawled (and the domain re-indexed) right afterward. Doesn't touch
+    /// the seen-list or already-indexed pages - an already-crawled URL
+    /// isn't in this queue to begin with. Returns how many were removed.
+    pub fn remove_domain(&self, domain: &str) -> usize {
+        let domain_lower = domain.to_lowercase();
+        let mut todo = self.todo.lock().unwrap();
+        let before = todo.len();
+        todo.retain(|url| {
+            url::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+                .is_none_or(|h| h != domain_lower)
+        });
+        before - todo.len()
+    }
+
+    /// Remove specific pending URLs from the to-do queue. Used by admin
+    /// bulk-delete (low-quality/stale) for the same reason as
+    /// `remove_domain` - a just-deleted page's own URL might already be
+    /// sitting in the queue from before the delete. Returns how many were
+    /// removed.
+    pub fn remove_urls(&self, urls: &[String]) -> usize {
+        let set: HashSet<&String> = urls.iter().collect();
+        let mut todo = self.todo.lock().unwrap();
+        let before = todo.len();
+        todo.retain(|url| !set.contains(url));
+        before - todo.len()
     }
 
     /// Number of URLs seen so far.
@@ -784,6 +830,36 @@ mod tests {
         assert!(queue.is_paused());
         queue.resume();
         assert!(!queue.is_paused());
+    }
+
+    #[test]
+    fn remove_domain_purges_only_matching_pending_urls() {
+        let queue = CrawlQueue::new();
+        queue.seed(&strings(&["https://a.com/1", "https://a.com/2", "https://b.com/1"]));
+
+        assert_eq!(queue.remove_domain("a.com"), 2);
+        assert_eq!(queue.queue_len(), 1);
+        assert_eq!(queue.dequeue().as_deref(), Some("https://b.com/1"));
+    }
+
+    #[test]
+    fn remove_domain_is_case_insensitive_and_returns_zero_for_no_match() {
+        let queue = CrawlQueue::new();
+        queue.seed(&strings(&["https://A.com/1"]));
+
+        assert_eq!(queue.remove_domain("a.COM"), 1);
+        assert_eq!(queue.remove_domain("c.com"), 0);
+    }
+
+    #[test]
+    fn remove_urls_purges_only_the_listed_urls() {
+        let queue = CrawlQueue::new();
+        queue.seed(&strings(&["https://a.com/1", "https://a.com/2", "https://b.com/1"]));
+
+        let removed = queue.remove_urls(&strings(&["https://a.com/1", "https://nope.com/x"]));
+        assert_eq!(removed, 1);
+        assert_eq!(queue.queue_len(), 2);
+        assert_eq!(queue.dequeue().as_deref(), Some("https://a.com/2"));
     }
 
     #[test]

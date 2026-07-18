@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clairity — Admin UI Settings</title>
+  <link href="/static/bootstrap.min.css?v={{git_commit}}" rel="stylesheet">
+  <link href="/static/style.css?v={{git_commit}}" rel="stylesheet">
+</head>
+<body class="d-flex flex-column min-vh-100">
+
+  <header>
+    <nav class="navbar navbar-expand-md">
+      <div class="container">
+        <a class="navbar-brand" href="/">CLAIRITY</a>
+        <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#adminNav"
+                aria-controls="adminNav" aria-expanded="false" aria-label="Toggle navigation">
+          <span class="navbar-toggler-icon"></span>
+        </button>
+        <div class="collapse navbar-collapse" id="adminNav">
+          <ul class="navbar-nav ms-md-auto">
+            <li class="nav-item"><a href="/admin" class="nav-link hero-tagline">overview</a></li>
+            <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawler</a></li>
+            <li class="nav-item"><a href="/admin/search" class="nav-link hero-tagline">search</a></li>
+            <li class="nav-item"><a href="/admin/corpus" class="nav-link hero-tagline">corpus</a></li>
+            <li class="nav-item"><a href="/admin/settings/ui" class="nav-link hero-tagline">ui</a></li>
+            <li class="nav-item"><a href="/admin/handbook" class="nav-link hero-tagline">handbook</a></li>
+            <li class="nav-item"><a href="/admin/logout" class="nav-link hero-tagline">log out</a></li>
+          </ul>
+        </div>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container py-4 flex-grow-1">
+
+    <div class="d-flex justify-content-between align-items-center mb-4">
+      <h5 class="mb-0">UI</h5>
+      <a href="/admin/handbook#search-score-display" class="hero-tagline small">full explanations →</a>
+    </div>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <form method="post" action="/api/admin/ui-settings">
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Score display <span class="text-muted">(admin only, never shown to a regular visitor)</span>
+          </label>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="admin-score-display-off"
+                   name="admin_score_display" value="off"
+                   {{#if admin_score_display_is_off}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="admin-score-display-off">Off (default)</label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="admin-score-display-combined"
+                   name="admin_score_display" value="combined"
+                   {{#if admin_score_display_is_combined}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="admin-score-display-combined">Combined</label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="radio" class="form-check-input" id="admin-score-display-per-dimension"
+                   name="admin_score_display" value="per_dimension"
+                   {{#if admin_score_display_is_per_dimension}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="admin-score-display-per-dimension">Per-dimension</label>
+          </div>
+
+          <button class="btn btn-search btn-sm" type="submit">Save UI settings</button>
+        </form>
+      </div>
+    </div>
+
+  </main>
+
+  <footer class="container py-4 text-center small">
+    <p class="mb-0">Clairity — admin ui settings <span class="text-muted">· {{git_commit}}</span></p>
+  </footer>
+
+  <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
+</body>
+</html>

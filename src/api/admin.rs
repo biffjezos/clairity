@@ -493,10 +493,17 @@ pub async fn delete_domain_handler(
     if let (Some(db), false) = (&state.db, domain.is_empty()) {
         match db.delete_by_domain(domain).await {
             Ok(urls) => {
+                let purged = state.crawl_queue.remove_domain(domain);
                 state.events.push(
                     "(admin)",
                     "corpus: domain deleted",
-                    Some(format!("{} — {} pages", domain, urls.len())),
+                    Some(format!(
+                        "{} — {} pages, {} pending queue entr{} purged",
+                        domain,
+                        urls.len(),
+                        purged,
+                        if purged == 1 { "y" } else { "ies" }
+                    )),
                 );
                 scrub_qdrant(&state, &urls).await;
             }
@@ -524,10 +531,17 @@ pub async fn delete_low_quality_handler(
     if let Some(db) = &state.db {
         match db.delete_below_quality(form.threshold).await {
             Ok(urls) => {
+                let purged = state.crawl_queue.remove_urls(&urls);
                 state.events.push(
                     "(admin)",
                     "corpus: low-quality pages deleted",
-                    Some(format!("below {} — {} pages", form.threshold, urls.len())),
+                    Some(format!(
+                        "below {} — {} pages, {} pending queue entr{} purged",
+                        form.threshold,
+                        urls.len(),
+                        purged,
+                        if purged == 1 { "y" } else { "ies" }
+                    )),
                 );
                 scrub_qdrant(&state, &urls).await;
             }
@@ -557,10 +571,17 @@ pub async fn delete_stale_handler(
     if let Some(db) = &state.db {
         match db.delete_stale(form.days).await {
             Ok(urls) => {
+                let purged = state.crawl_queue.remove_urls(&urls);
                 state.events.push(
                     "(admin)",
                     "corpus: stale pages deleted",
-                    Some(format!("older than {}d — {} pages", form.days, urls.len())),
+                    Some(format!(
+                        "older than {}d — {} pages, {} pending queue entr{} purged",
+                        form.days,
+                        urls.len(),
+                        purged,
+                        if purged == 1 { "y" } else { "ies" }
+                    )),
                 );
                 scrub_qdrant(&state, &urls).await;
             }
@@ -758,6 +779,10 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "priority_seed_mode_is_seed_and_internal": settings.priority_seed_mode == "seed_and_internal",
         "priority_seed_mode_is_seed_and_all_links": settings.priority_seed_mode == "seed_and_all_links",
         "priority_queue_len": state.priority_queue.len(),
+        "crawl_link_mode_is_off": settings.crawl_link_mode == "off",
+        "crawl_link_mode_is_sitemap_only": settings.crawl_link_mode == "sitemap_only",
+        "crawl_link_mode_is_sitemap_and_internal": settings.crawl_link_mode == "sitemap_and_internal",
+        "crawl_link_mode_is_sitemap_and_all_links": settings.crawl_link_mode == "sitemap_and_all_links",
         "exclusion_count": exclusions.len(),
         "exclusions": exclusions,
         "interval_secs": state.config.crawler.interval_secs,
@@ -834,9 +859,6 @@ pub async fn admin_search_handler(State(state): State<SharedState>) -> impl Into
         "ranking_weight_warnings": settings.ranking_weight_warnings,
         "type_options": type_options,
         "topic_options": topic_options,
-        "admin_score_display_is_off": settings.admin_score_display != "combined" && settings.admin_score_display != "per_dimension",
-        "admin_score_display_is_combined": settings.admin_score_display == "combined",
-        "admin_score_display_is_per_dimension": settings.admin_score_display == "per_dimension",
         "env_semantic_search_enabled": state.semantic.is_some(),
         "env_semantic_configured": state.config.semantic.is_some(),
         "git_commit": state.config.git_commit,
@@ -872,6 +894,8 @@ pub struct CrawlerSettingsForm {
     pub oversized_document_action: String,
     #[serde(default)]
     pub priority_seed_mode: String,
+    #[serde(default)]
+    pub crawl_link_mode: String,
 }
 
 /// `POST /api/admin/crawler-settings`: persist the crawler-related subset
@@ -911,6 +935,13 @@ pub async fn update_crawler_settings_handler(
             _ => "off",
         }
         .to_string();
+        settings.crawl_link_mode = match form.crawl_link_mode.as_str() {
+            "sitemap_only" => "sitemap_only",
+            "sitemap_and_internal" => "sitemap_and_internal",
+            "sitemap_and_all_links" => "sitemap_and_all_links",
+            _ => "off",
+        }
+        .to_string();
 
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save crawler settings: {}", e);
@@ -919,7 +950,7 @@ pub async fn update_crawler_settings_handler(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, priority_seed_mode={}",
+                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, priority_seed_mode={}, crawl_link_mode={}",
                     settings.max_concurrent_domains,
                     settings.random_order,
                     settings.require_title,
@@ -929,6 +960,7 @@ pub async fn update_crawler_settings_handler(
                     settings.max_content_words,
                     settings.oversized_document_action,
                     settings.priority_seed_mode,
+                    settings.crawl_link_mode,
                 )),
             );
         }
@@ -960,8 +992,6 @@ pub struct SearchSettingsForm {
     pub search_focus_types: Vec<String>,
     #[serde(default)]
     pub search_focus_topics: Vec<String>,
-    #[serde(default)]
-    pub admin_score_display: String,
 }
 
 /// `POST /api/admin/search-settings`: persist the search-related subset of
@@ -1008,12 +1038,6 @@ pub async fn update_search_settings_handler(
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
-        settings.admin_score_display = match form.admin_score_display.as_str() {
-            "combined" => "combined",
-            "per_dimension" => "per_dimension",
-            _ => "off",
-        }
-        .to_string();
 
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save search settings: {}", e);
@@ -1022,7 +1046,7 @@ pub async fn update_search_settings_handler(
                 "(admin)",
                 "search settings updated",
                 Some(format!(
-                    "search_mode={}, semantic_min_similarity={}, quality_ranking_enabled={}, ranking_quality_influence={}, ranking_weights=[answer={}, evidence={}, solving={}, unanswered={}, unsupported={}, limitations={}, warnings={}], search_focus_types={:?}, search_focus_topics={:?}, admin_score_display={}",
+                    "search_mode={}, semantic_min_similarity={}, quality_ranking_enabled={}, ranking_quality_influence={}, ranking_weights=[answer={}, evidence={}, solving={}, unanswered={}, unsupported={}, limitations={}, warnings={}], search_focus_types={:?}, search_focus_topics={:?}",
                     settings.search_mode,
                     settings.semantic_min_similarity,
                     settings.quality_ranking_enabled,
@@ -1036,12 +1060,76 @@ pub async fn update_search_settings_handler(
                     settings.ranking_weight_warnings,
                     settings.search_focus_types,
                     settings.search_focus_topics,
-                    settings.admin_score_display,
                 )),
             );
         }
     }
     Redirect::to("/admin/search")
+}
+
+/// Form body for `POST /api/admin/ui-settings`.
+#[derive(Debug, Deserialize)]
+pub struct UiSettingsForm {
+    #[serde(default)]
+    pub admin_score_display: String,
+}
+
+/// `GET /admin/settings/ui`: admin-only UI settings - currently just score
+/// display on search result cards. Split out from `/admin/search` since it
+/// governs how *this admin's own browser* sees results, not how search
+/// itself behaves for anyone else.
+pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let settings = if let Some(db) = &state.db {
+        db.load_settings().await.unwrap_or_default()
+    } else {
+        crate::db::Settings::default()
+    };
+
+    let data = serde_json::json!({
+        "db_configured": state.db.is_some(),
+        "admin_score_display_is_off": settings.admin_score_display != "combined" && settings.admin_score_display != "per_dimension",
+        "admin_score_display_is_combined": settings.admin_score_display == "combined",
+        "admin_score_display_is_per_dimension": settings.admin_score_display == "per_dimension",
+        "git_commit": state.config.git_commit,
+    });
+
+    match state.templates.render("admin_settings_ui", &data) {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            eprintln!("Admin settings/ui template render failed: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+        }
+    }
+}
+
+/// `POST /api/admin/ui-settings`: persist the admin-UI-only subset of
+/// runtime settings - see `update_crawler_settings_handler` on why this
+/// loads-then-overlays instead of building a fresh `Settings` literal.
+pub async fn update_ui_settings_handler(
+    State(state): State<SharedState>,
+    Form(form): Form<UiSettingsForm>,
+) -> impl IntoResponse {
+    if let Some(db) = &state.db {
+        let mut settings = db.load_settings().await.unwrap_or_default();
+
+        settings.admin_score_display = match form.admin_score_display.as_str() {
+            "combined" => "combined",
+            "per_dimension" => "per_dimension",
+            _ => "off",
+        }
+        .to_string();
+
+        if let Err(e) = db.save_settings(&settings).await {
+            eprintln!("Failed to save UI settings: {}", e);
+        } else {
+            state.events.push(
+                "(admin)",
+                "UI settings updated",
+                Some(format!("admin_score_display={}", settings.admin_score_display)),
+            );
+        }
+    }
+    Redirect::to("/admin/settings/ui")
 }
 
 #[cfg(test)]

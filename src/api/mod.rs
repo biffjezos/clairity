@@ -14,17 +14,18 @@ use crate::admin::{AdminSessions, EventLog, RequestStats};
 use crate::auth::AuthStore;
 use crate::config::AppConfig;
 use crate::crawler::robots::RobotsCache;
+use crate::crawler::sitemap::SitemapCache;
 use crate::crawler::{CrawlQueue, PriorityQueue, VerifyQueue};
 use crate::db::Store;
 use admin::{
     add_exclusion_handler, admin_corpus_handler, admin_crawler_handler,
     admin_events_stream_handler, admin_handbook_handler, admin_login_handler,
     admin_login_page_handler, admin_logout_handler, admin_overview_handler,
-    admin_search_handler, admin_settings_handler,
+    admin_search_handler, admin_settings_handler, admin_settings_ui_handler,
     backfill_embeddings_handler, delete_all_pages_handler, delete_domain_handler,
     delete_low_quality_handler, delete_stale_handler, pause_crawler_handler,
     rebuild_queue_handler, remove_exclusion_handler, resume_crawler_handler, seed_handler,
-    update_crawler_settings_handler, update_search_settings_handler,
+    update_crawler_settings_handler, update_search_settings_handler, update_ui_settings_handler,
 };
 use handlers::{
     analyze_handler, crawler_status_handler, delete_page_handler, health_handler,
@@ -55,6 +56,9 @@ pub struct AppState {
     /// Per-domain robots.txt cache, consulted by the crawler bot when
     /// `Settings::respect_robots_txt` is enabled.
     pub robots: RobotsCache,
+    /// Per-domain sitemap.xml cache, consulted by the crawler bot when
+    /// `Settings::crawl_link_mode` isn't `"off"`.
+    pub sitemap: SitemapCache,
     /// Registered Handlebars templates for the search UI.
     pub templates: handlebars::Handlebars<'static>,
     /// API access token issuance and quota tracking.
@@ -118,6 +122,12 @@ pub fn build_state(
             include_str!("../../templates/admin_handbook.hbs"),
         )
         .expect("Failed to register admin_handbook.hbs template");
+    templates
+        .register_template_string(
+            "admin_settings_ui",
+            include_str!("../../templates/admin_settings_ui.hbs"),
+        )
+        .expect("Failed to register admin_settings_ui.hbs template");
 
     Arc::new(AppState {
         config,
@@ -127,6 +137,7 @@ pub fn build_state(
         verify_queue: VerifyQueue::new(),
         priority_queue: PriorityQueue::new(),
         robots: RobotsCache::new(crate::pipeline::USER_AGENT),
+        sitemap: SitemapCache::new(crate::pipeline::USER_AGENT),
         templates,
         auth: AuthStore::new(),
         stats: RequestStats::new(),
@@ -180,6 +191,7 @@ pub fn create_router(state: SharedState) -> Router {
         .route("/admin/search", axum::routing::get(admin_search_handler))
         .route("/admin/handbook", axum::routing::get(admin_handbook_handler))
         .route("/admin/corpus", axum::routing::get(admin_corpus_handler))
+        .route("/admin/settings/ui", axum::routing::get(admin_settings_ui_handler))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::require_admin_auth,
@@ -193,6 +205,10 @@ pub fn create_router(state: SharedState) -> Router {
         .route(
             "/api/admin/search-settings",
             axum::routing::post(update_search_settings_handler),
+        )
+        .route(
+            "/api/admin/ui-settings",
+            axum::routing::post(update_ui_settings_handler),
         )
         .route(
             "/api/admin/events/stream",

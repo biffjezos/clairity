@@ -145,6 +145,47 @@ a {
   }
 }
 
+// Toggleable focus badges on /admin/search - same color scheme as the
+// customer-facing type/topic badges (badge-type-link / badge-topic-link
+// above), just with a filled "on" state for the checked (btn-check) case.
+.badge-toggle-type {
+  background: rgba(155, 140, 255, 0.10);
+  color: $accent-violet;
+  border: 1px solid rgba(155, 140, 255, 0.35);
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+
+  &:hover {
+    background: rgba(155, 140, 255, 0.2);
+    border-color: rgba(155, 140, 255, 0.65);
+    color: $accent-violet;
+  }
+}
+
+.btn-check:checked + .badge-toggle-type {
+  background: rgba(155, 140, 255, 0.4);
+  border-color: rgba(155, 140, 255, 0.85);
+  color: $text-primary;
+}
+
+.badge-toggle-topic {
+  background: rgba(94, 231, 255, 0.08);
+  color: $accent-cyan;
+  border: 1px solid rgba(94, 231, 255, 0.3);
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+
+  &:hover {
+    background: rgba(94, 231, 255, 0.18);
+    border-color: rgba(94, 231, 255, 0.6);
+    color: $accent-cyan;
+  }
+}
+
+.btn-check:checked + .badge-toggle-topic {
+  background: rgba(94, 231, 255, 0.4);
+  border-color: rgba(94, 231, 255, 0.85);
+  color: $text-primary;
+}
+
 .badge-confidence {
   background: rgba(255, 255, 255, 0.06);
   color: $text-muted;

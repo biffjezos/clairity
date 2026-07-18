@@ -23,6 +23,7 @@
             <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawler</a></li>
             <li class="nav-item"><a href="/admin/search" class="nav-link hero-tagline">search</a></li>
             <li class="nav-item"><a href="/admin/corpus" class="nav-link hero-tagline">corpus</a></li>
+            <li class="nav-item"><a href="/admin/settings/ui" class="nav-link hero-tagline">ui</a></li>
             <li class="nav-item"><a href="/admin/handbook" class="nav-link hero-tagline">handbook</a></li>
             <li class="nav-item"><a href="/admin/logout" class="nav-link hero-tagline">log out</a></li>
           </ul>
@@ -158,6 +159,36 @@
                    name="priority_seed_mode" value="seed_and_all_links"
                    {{#if priority_seed_mode_is_seed_and_all_links}}checked{{/if}}>
             <label class="form-check-label hero-tagline small" for="priority-seed-all">Prioritize seed + internal and external links</label>
+          </div>
+
+          <hr class="my-3">
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Link discovery <a href="/admin/handbook#crawler-links" class="text-muted">(?)</a>
+          </label>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="crawl-link-mode-off"
+                   name="crawl_link_mode" value="off"
+                   {{#if crawl_link_mode_is_off}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="crawl-link-mode-off">Off - scrape page links (default)</label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="crawl-link-mode-sitemap-only"
+                   name="crawl_link_mode" value="sitemap_only"
+                   {{#if crawl_link_mode_is_sitemap_only}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="crawl-link-mode-sitemap-only">Sitemap only - never scrape page links</label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="crawl-link-mode-sitemap-internal"
+                   name="crawl_link_mode" value="sitemap_and_internal"
+                   {{#if crawl_link_mode_is_sitemap_and_internal}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="crawl-link-mode-sitemap-internal">Sitemap + internal links</label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="radio" class="form-check-input" id="crawl-link-mode-sitemap-all"
+                   name="crawl_link_mode" value="sitemap_and_all_links"
+                   {{#if crawl_link_mode_is_sitemap_and_all_links}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="crawl-link-mode-sitemap-all">Sitemap + internal and external links</label>
           </div>
 
           <button class="btn btn-search btn-sm" type="submit">Save crawler settings</button>

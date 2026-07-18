@@ -23,6 +23,7 @@
             <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawler</a></li>
             <li class="nav-item"><a href="/admin/search" class="nav-link hero-tagline">search</a></li>
             <li class="nav-item"><a href="/admin/corpus" class="nav-link hero-tagline">corpus</a></li>
+            <li class="nav-item"><a href="/admin/settings/ui" class="nav-link hero-tagline">ui</a></li>
             <li class="nav-item"><a href="/admin/handbook" class="nav-link hero-tagline">handbook</a></li>
             <li class="nav-item"><a href="/admin/logout" class="nav-link hero-tagline">log out</a></li>
           </ul>
@@ -91,11 +92,7 @@
                 <p class="hero-tagline small mb-0">No indexed pages yet.</p>
               {{/if}}
               <p class="hero-tagline small mb-0 mt-2">
-                Quintiles - each bucket holds roughly a fifth of your indexed pages, labeled by its
-                actual <code>Quality::total()</code> range (not fixed cutoffs), so a tightly-clustered
-                corpus still shows structure instead of piling into one or two buckets. Use this
-                alongside the "delete low-quality pages" action below to gauge where a threshold would
-                land.
+                Quintiles, not fixed cutoffs. <a href="/admin/handbook#corpus-quality-buckets">why →</a>
               </p>
             </div>
           </div>
