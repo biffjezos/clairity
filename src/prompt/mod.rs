@@ -112,7 +112,7 @@ impl PromptBuilder {
 
     /// Build the schema section of the prompt.
     fn build_schema_section(&self, config: &AnalysisConfig) -> String {
-        let schema = templates::schema_json(config.detect_aggregator_pages);
+        let schema = templates::schema_json(config.detect_aggregator_pages, &config.document_types);
         // If specific fields are requested, filter the schema
         if let Some(ref _fields) = config.fields {
             // TODO: Implement field filtering
@@ -127,7 +127,7 @@ impl PromptBuilder {
     #[allow(unused)]
     fn filter_schema_by_fields(&self, fields: &[FieldType]) -> String {
         // TODO: Implement field filtering
-        templates::schema_json(false)
+        templates::schema_json(false, &crate::models::default_document_types())
     }
 
     /// Build the instructions section of the prompt - `INSTRUCTIONS` plus,

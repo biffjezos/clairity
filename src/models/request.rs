@@ -62,6 +62,12 @@ pub struct AnalysisConfig {
     /// calls for it - see `prompt::PromptBuilder`.
     #[serde(default)]
     pub detect_aggregator_pages: bool,
+    /// Allowed values for the schema's `type` field, spliced into the
+    /// prompt via `templates::schema_json` - see `Settings::document_types`,
+    /// the admin-configurable source of truth the crawler/`analyze_handler`
+    /// populate this from.
+    #[serde(default = "default_document_types")]
+    pub document_types: Vec<String>,
 }
 
 impl Default for AnalysisConfig {
@@ -71,12 +77,27 @@ impl Default for AnalysisConfig {
             output_format: default_output_format(),
             filter: None,
             detect_aggregator_pages: false,
+            document_types: default_document_types(),
         }
     }
 }
 
 fn default_output_format() -> String {
     "json".to_string()
+}
+
+/// The original hardcoded document-type list, now the default value for
+/// `Settings::document_types`/`AnalysisConfig::document_types`.
+pub fn default_document_types() -> Vec<String> {
+    vec![
+        "news".to_string(),
+        "blog".to_string(),
+        "tutorial".to_string(),
+        "opinion".to_string(),
+        "research".to_string(),
+        "faq".to_string(),
+        "other".to_string(),
+    ]
 }
 
 /// Configuration for document preprocessing.

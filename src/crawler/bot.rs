@@ -425,6 +425,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     let llm_config = state.config.llm_index.as_ref().unwrap_or(&state.config.llm);
     let analysis_config = AnalysisConfig {
         detect_aggregator_pages: matches!(settings.near_duplicate_detection.as_str(), "llm" | "both"),
+        document_types: settings.document_types.clone(),
         ..Default::default()
     };
     let outcome = match pipeline::run_analysis(llm_config, &cleaned_document, &analysis_config).await {

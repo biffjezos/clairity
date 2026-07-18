@@ -889,6 +889,7 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "near_duplicate_detection_is_llm": settings.near_duplicate_detection == "llm",
         "near_duplicate_detection_is_both": settings.near_duplicate_detection == "both",
         "near_duplicate_similarity_threshold": settings.near_duplicate_similarity_threshold,
+        "document_types": settings.document_types.join(", "),
         "env_semantic_search_enabled": state.semantic.is_some(),
         "exclusion_count": exclusions.len(),
         "exclusions": exclusions,
@@ -1010,6 +1011,8 @@ pub struct CrawlerSettingsForm {
     #[serde(default)]
     pub near_duplicate_detection: String,
     pub near_duplicate_similarity_threshold: f64,
+    #[serde(default)]
+    pub document_types: String,
 }
 
 /// `POST /api/admin/crawler-settings`: persist the crawler-related subset
@@ -1065,6 +1068,15 @@ pub async fn update_crawler_settings_handler(
         .to_string();
         settings.near_duplicate_similarity_threshold =
             form.near_duplicate_similarity_threshold.clamp(-1.0, 1.0);
+        let document_types: Vec<String> = form
+            .document_types
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !document_types.is_empty() {
+            settings.document_types = document_types;
+        }
 
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save crawler settings: {}", e);
@@ -1073,7 +1085,7 @@ pub async fn update_crawler_settings_handler(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}",
+                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}",
                     settings.max_concurrent_domains,
                     settings.random_order,
                     settings.require_title,
@@ -1086,6 +1098,7 @@ pub async fn update_crawler_settings_handler(
                     settings.crawl_link_mode,
                     settings.near_duplicate_detection,
                     settings.near_duplicate_similarity_threshold,
+                    settings.document_types,
                 )),
             );
         }

@@ -168,6 +168,17 @@
           <code>/admin/corpus</code> duplicate scan and adjust.
         </p>
 
+        <h6 id="crawler-document-types" class="mt-3">Document types</h6>
+        <p class="hero-tagline small mb-0">
+          The allowed values for the LLM-assigned <code>type</code> field, sent as part of the analysis
+          schema ("One of: news, blog, tutorial, ... or null"). Defaults to the original hardcoded list
+          (news, blog, tutorial, opinion, research, faq, other). Comma-separated, lowercased on save.
+          Only affects <em>future</em> analyses - a page already indexed keeps whatever type it was
+          assigned under the list in effect at the time; changing this list is a lag for the corpus, not
+          a retroactive relabeling. Leaving the field blank on save keeps the current list rather than
+          saving an empty one, since an empty list would leave the LLM with nothing to choose from.
+        </p>
+
         <h6 id="crawler-exclusions" class="mt-3">Crawl exclusions</h6>
         <p class="hero-tagline small mb-0">
           Any candidate URL containing one of these (case-insensitive) is never queued for crawling -

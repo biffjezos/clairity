@@ -578,6 +578,14 @@ pub struct Settings {
     pub max_displayed_types: usize,
     /// Same idea as `max_displayed_types`, for topic badges.
     pub max_displayed_topics: usize,
+    /// Allowed values for the LLM-assigned document `type` field, spliced
+    /// into the analysis prompt's schema (see `templates::schema_json`,
+    /// `AnalysisConfig::document_types`). Defaults to the original hardcoded
+    /// list (`request::default_document_types`). Changing this only affects
+    /// *future* analyses - pages already indexed keep whatever type they
+    /// were assigned under the list in effect at the time; it's a lag, not
+    /// a retroactive relabeling.
+    pub document_types: Vec<String>,
 }
 
 impl Settings {
@@ -656,6 +664,7 @@ impl Default for Settings {
             show_badge_warnings: false,
             max_displayed_types: 12,
             max_displayed_topics: 12,
+            document_types: crate::models::default_document_types(),
         }
     }
 }
@@ -779,6 +788,22 @@ impl Store {
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
+        let document_types: Vec<String> = doc
+            .get_str("document_types")
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        // Unlike allowed_languages/search_focus_*, empty here isn't a
+        // meaningful "no filter" state - the LLM schema needs at least one
+        // allowed type - so fall back to the default list rather than
+        // sending the LLM an empty `One of: , or null`.
+        let document_types = if document_types.is_empty() {
+            defaults.document_types.clone()
+        } else {
+            document_types
+        };
         Ok(Settings {
             max_concurrent_domains: doc
                 .get_i64("max_concurrent_domains")
@@ -889,6 +914,7 @@ impl Store {
                 .get_i64("max_displayed_topics")
                 .unwrap_or(defaults.max_displayed_topics as i64)
                 .max(0) as usize,
+            document_types,
         })
     }
 
@@ -936,6 +962,7 @@ impl Store {
                     "show_badge_warnings": settings.show_badge_warnings,
                     "max_displayed_types": settings.max_displayed_types as i64,
                     "max_displayed_topics": settings.max_displayed_topics as i64,
+                    "document_types": settings.document_types.join(", "),
                 } },
             )
             .upsert(true)
