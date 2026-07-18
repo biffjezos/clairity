@@ -87,10 +87,16 @@ pub struct DocumentAnalysis {
     pub education_level: Option<String>,
     /// 0.0 (no promotional content) to 1.0 (the document's entire purpose
     /// is to sell/advertise) - how promotional the document is, not just
-    /// whether it is. Was a plain bool before this field existed; pages
-    /// analyzed under the old schema have `Some(0.0)` or `Some(1.0)` here,
-    /// never a value in between.
-    #[serde(default)]
+    /// whether it is. Was a plain bool before this field existed - a page
+    /// analyzed under the old schema has `true`/`false` already stored in
+    /// MongoDB, which `deserialize_promotional` below transparently maps to
+    /// `1.0`/`0.0` rather than erroring. This isn't cosmetic: a hard
+    /// deserialize error on this one field previously failed the *entire*
+    /// query it was read as part of (every typed `StoredPage` read, i.e.
+    /// all of search and topic/type browsing), not just this field, since
+    /// serde has no field-level fallback for "value present but wrong
+    /// type" - only `#[serde(default)]`'s "key absent" case.
+    #[serde(default, deserialize_with = "deserialize_promotional")]
     pub promotional: Option<f64>,
     /// 0.0 (a conventional article/document) to 1.0 (clearly social-media-
     /// style content: a post, thread, short-form caption-style writing,
@@ -197,6 +203,28 @@ pub struct DocumentAnalysis {
     /// trying to do. See `Quality::total` for how this feeds ranking.
     #[serde(default)]
     pub quality: Quality,
+}
+
+/// Accepts either the current `f64` shape or the old plain `bool` one for
+/// `DocumentAnalysis::promotional` (`true` -> `1.0`, `false` -> `0.0`) - see
+/// that field's own doc comment for why this matters well beyond just this
+/// one field's value.
+fn deserialize_promotional<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum PromotionalValue {
+        Bool(bool),
+        Number(f64),
+    }
+    let value: Option<PromotionalValue> = Option::deserialize(deserializer)?;
+    Ok(value.map(|v| match v {
+        PromotionalValue::Bool(true) => 1.0,
+        PromotionalValue::Bool(false) => 0.0,
+        PromotionalValue::Number(n) => n,
+    }))
 }
 
 /// LLM-judged quality dimensions, each scored relative to the document's own
@@ -342,5 +370,31 @@ impl Default for AnalysisError {
             error: "An unknown error occurred".to_string(),
             details: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn promotional_deserializes_old_bool_values() {
+        let true_case: DocumentAnalysis = serde_json::from_str(r#"{"promotional": true}"#).unwrap();
+        assert_eq!(true_case.promotional, Some(1.0));
+
+        let false_case: DocumentAnalysis = serde_json::from_str(r#"{"promotional": false}"#).unwrap();
+        assert_eq!(false_case.promotional, Some(0.0));
+    }
+
+    #[test]
+    fn promotional_deserializes_new_float_values() {
+        let parsed: DocumentAnalysis = serde_json::from_str(r#"{"promotional": 0.4}"#).unwrap();
+        assert_eq!(parsed.promotional, Some(0.4));
+    }
+
+    #[test]
+    fn promotional_defaults_to_none_when_absent() {
+        let parsed: DocumentAnalysis = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.promotional, None);
     }
 }
