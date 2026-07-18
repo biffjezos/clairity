@@ -179,6 +179,29 @@
           saving an empty one, since an empty list would leave the LLM with nothing to choose from.
         </p>
 
+        <h6 id="crawler-llm-providers" class="mt-3">LLM providers</h6>
+        <p class="hero-tagline small">
+          Three backends are supported: <strong>OpenAI</strong>, <strong>Anthropic</strong>, and
+          <strong>Mistral</strong>. Mistral's chat completions API is OpenAI-compatible, so it reuses the
+          OpenAI backend's request/response code with a different base URL rather than a separate
+          implementation - switching <code>LLM_BACKEND</code> to <code>mistral</code> (with a Mistral
+          <code>LLM_API_KEY</code> and a Mistral model name, e.g. <code>mistral-small-latest</code>) works
+          today with no code changes needed. There's no <code>LLM_URL</code> environment variable anywhere
+          in the app - each backend's API base URL is hardcoded, not configurable; only the backend choice
+          (<code>LLM_BACKEND</code>), model (<code>LLM_MODEL</code>), and key (<code>LLM_API_KEY</code>)
+          are.
+        </p>
+        <p class="hero-tagline small mb-0">
+          <code>LLM_*</code> configures the backend used for interactive <code>/api/analyze</code> calls -
+          always required for the app to start. <code>LLM_INDEX_*</code> optionally configures a
+          separate, typically cheaper, backend used only by the background crawler's bulk indexing calls
+          (e.g. a fast/cheap Mistral model for high-volume crawling while keeping a stronger model for
+          on-demand analysis) - unset means the crawler just reuses the interactive backend, identical to
+          behavior before this setting existed. The panel on <code>/admin/crawler</code> shows the current
+          backend/model for each and whether their required environment variables are present, without
+          ever displaying the actual key values.
+        </p>
+
         <h6 id="crawler-exclusions" class="mt-3">Crawl exclusions</h6>
         <p class="hero-tagline small mb-0">
           Any candidate URL containing one of these (case-insensitive) is never queued for crawling -
