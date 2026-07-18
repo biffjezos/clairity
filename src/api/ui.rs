@@ -9,6 +9,7 @@ use axum::{
     response::{Html, IntoResponse},
 };
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
 
 use crate::api::SharedState;
 use crate::db::StoredPage;
@@ -257,6 +258,15 @@ pub async fn ui_handler(
         .filter(|t| !t.is_empty());
     let has_query = !trimmed.is_empty() || active_topic.is_some() || active_type.is_some();
     let search_available = state.db.is_some();
+
+    // The admin "Search requests" counter previously only counted hits to
+    // the JSON API (`search_handler`), so it stayed at 0 for the site's
+    // actual primary usage - a person searching via this page. Free-text
+    // search, topic browsing, and type browsing all count as a search
+    // request here; the empty landing page (`has_query == false`) doesn't.
+    if has_query {
+        state.stats.search_requests.fetch_add(1, Ordering::Relaxed);
+    }
 
     let mut results: Vec<UiResult> = Vec::new();
     let mut topic_badges: Vec<Badge> = Vec::new();
