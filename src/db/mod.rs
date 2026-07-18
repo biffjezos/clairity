@@ -564,6 +564,20 @@ pub struct Settings {
     /// Same idea as `show_badge_limitations`, for the derived
     /// warnings-penalty badge (see `pipeline::warnings_penalty`).
     pub show_badge_warnings: bool,
+    /// How many "Browse by type"/"Browse by topic" badges the landing page
+    /// shows, most-common first - a display cap, not a corpus-wide limit
+    /// (the full corpus is still fully searchable regardless of this
+    /// number). Applied *after* `search_focus_types`/`search_focus_topics`
+    /// filtering, not before: `Store::type_counts`/`topic_counts` already
+    /// drop anything outside a non-empty focus list before counting, so a
+    /// focus-excluded type/topic (e.g. an admin narrowed search to exclude
+    /// "politics") can never occupy one of these slots and silently push
+    /// the true next-most-common one out - the badges always show the top
+    /// N *of what search focus actually allows*, never the corpus-wide top
+    /// N filtered down afterward.
+    pub max_displayed_types: usize,
+    /// Same idea as `max_displayed_types`, for topic badges.
+    pub max_displayed_topics: usize,
 }
 
 impl Settings {
@@ -640,6 +654,8 @@ impl Default for Settings {
             show_badge_penalties: false,
             show_badge_limitations: false,
             show_badge_warnings: false,
+            max_displayed_types: 12,
+            max_displayed_topics: 12,
         }
     }
 }
@@ -865,6 +881,14 @@ impl Store {
             show_badge_warnings: doc
                 .get_bool("show_badge_warnings")
                 .unwrap_or(defaults.show_badge_warnings),
+            max_displayed_types: doc
+                .get_i64("max_displayed_types")
+                .unwrap_or(defaults.max_displayed_types as i64)
+                .max(0) as usize,
+            max_displayed_topics: doc
+                .get_i64("max_displayed_topics")
+                .unwrap_or(defaults.max_displayed_topics as i64)
+                .max(0) as usize,
         })
     }
 
@@ -910,6 +934,8 @@ impl Store {
                     "show_badge_penalties": settings.show_badge_penalties,
                     "show_badge_limitations": settings.show_badge_limitations,
                     "show_badge_warnings": settings.show_badge_warnings,
+                    "max_displayed_types": settings.max_displayed_types as i64,
+                    "max_displayed_topics": settings.max_displayed_topics as i64,
                 } },
             )
             .upsert(true)
