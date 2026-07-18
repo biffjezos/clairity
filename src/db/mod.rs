@@ -598,6 +598,23 @@ impl Default for Settings {
     }
 }
 
+/// Whether one topic `part` (already trimmed/lowercased - a single item out
+/// of a page's possibly comma-separated `topic` field) should count toward
+/// `Store::topic_counts`'s per-badge tally, given `search_focus_topics`.
+///
+/// Empty `search_focus_topics` means no filtering - everything counts.
+/// Otherwise `part` itself must be in the list - `Settings::matches_focus`
+/// (used to decide whether a *page* is in scope at all) only requires that
+/// a page have *at least one* topic in the focus list, which isn't the same
+/// thing: a page tagged `"leadership, finance, entrepreneurship"` passes
+/// that page-level check the moment `"leadership"` alone is selected, but
+/// `"finance"`/`"entrepreneurship"` still shouldn't count toward their own
+/// badges unless they were *also* selected - otherwise a focus list of N
+/// topics can surface more than N badges on the landing page.
+fn topic_part_matches_focus(part: &str, search_focus_topics: &[String]) -> bool {
+    search_focus_topics.is_empty() || search_focus_topics.iter().any(|f| f.eq_ignore_ascii_case(part))
+}
+
 impl Store {
     /// Connect to MongoDB and ensure required indexes exist.
     pub async fn connect(config: &DbConfig) -> Result<Self, String> {
@@ -1198,9 +1215,18 @@ impl Store {
             }
             for part in topic.split(',') {
                 let part = part.trim().to_lowercase();
-                if !part.is_empty() {
-                    *counts.entry(part).or_insert(0) += 1;
+                if part.is_empty() {
+                    continue;
                 }
+                // `matches_focus` above only proves this *page* has at
+                // least one topic in `search_focus_topics` - not that
+                // every one of its (possibly several) comma-separated
+                // topics does. See `topic_part_matches_focus`'s own doc
+                // comment for why that distinction matters.
+                if !topic_part_matches_focus(&part, &settings.search_focus_topics) {
+                    continue;
+                }
+                *counts.entry(part).or_insert(0) += 1;
             }
         }
 
@@ -1710,6 +1736,31 @@ impl Store {
 mod tests {
     use super::*;
     use crate::models::DocumentAnalysis;
+
+    #[test]
+    fn topic_part_matches_focus_passes_everything_when_focus_list_is_empty() {
+        assert!(topic_part_matches_focus("finance", &[]));
+    }
+
+    #[test]
+    fn topic_part_matches_focus_requires_the_specific_part_to_be_selected() {
+        let focus = vec!["leadership".to_string(), "finance".to_string()];
+        // Only these two exact parts should count...
+        assert!(topic_part_matches_focus("leadership", &focus));
+        assert!(topic_part_matches_focus("finance", &focus));
+        // ...not some other topic that merely shared a page with one of
+        // them - this is the regression case: a page tagged "leadership,
+        // entrepreneurship" is in-focus as a *page* (it has "leadership"),
+        // but "entrepreneurship" itself was never selected and shouldn't
+        // get its own badge counted.
+        assert!(!topic_part_matches_focus("entrepreneurship", &focus));
+    }
+
+    #[test]
+    fn topic_part_matches_focus_is_case_insensitive() {
+        let focus = vec!["Leadership".to_string()];
+        assert!(topic_part_matches_focus("leadership", &focus));
+    }
 
     #[test]
     fn quintile_buckets_is_a_single_placeholder_when_empty() {
