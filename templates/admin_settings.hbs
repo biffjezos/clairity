@@ -246,6 +246,13 @@
             vector yet, and the crawler never revisits an already-indexed URL on its own. Safe to run
             more than once; already-embedded pages are simply overwritten with the same vector.
           </p>
+        {{else if env_semantic_configured}}
+          <p class="hero-tagline small mb-0">
+            <code>VOYAGE_API_KEY</code>/<code>QDRANT_URL</code>/<code>QDRANT_API_KEY</code> are set, but
+            search is keyword-only right now - startup setup failed (bad credentials, wrong URL/port,
+            Qdrant unreachable, etc.). Check the deploy log for a <code>Failed to reach Voyage AI</code> or
+            <code>Failed to set up Qdrant collection</code> line, fix it, and redeploy.
+          </p>
         {{else}}
           <p class="hero-tagline small mb-0">
             Not configured - search is keyword-only. Set <code>VOYAGE_API_KEY</code>,

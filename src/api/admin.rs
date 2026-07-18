@@ -495,6 +495,13 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
         "env_min_content_words": state.config.crawler.min_content_words,
         "env_api_auth_enabled": state.config.auth.enabled,
         "env_semantic_search_enabled": state.semantic.is_some(),
+        // Distinct from the above: env vars can be set (this true) while
+        // semantic search still isn't active (that false) if startup setup
+        // itself failed (bad credentials, Qdrant unreachable, etc.) - worth
+        // telling apart, since "not configured" reads as "you forgot to set
+        // something" when the real story is "something else went wrong,
+        // check the deploy log."
+        "env_semantic_configured": state.config.semantic.is_some(),
         "git_commit": state.config.git_commit,
     });
 
