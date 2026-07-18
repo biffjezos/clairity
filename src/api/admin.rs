@@ -680,6 +680,21 @@ async fn persist_crawler_paused(state: &SharedState, paused: bool) {
 /// `/admin/search`, plus a read-only display of env-var-sourced
 /// configuration (requires a redeploy to change, so it isn't editable
 /// anywhere) that doesn't belong to either of those two pages specifically.
+/// `GET /admin/handbook`: static reference page holding the full
+/// explanations for every setting on `/admin/crawler` and `/admin/search` -
+/// those pages keep just labels/inputs and a short hint at most, so they
+/// stay skimmable; the reasoning behind each setting lives here instead.
+pub async fn admin_handbook_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let data = serde_json::json!({ "git_commit": state.config.git_commit });
+    match state.templates.render("admin_handbook", &data) {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            eprintln!("Admin handbook template render failed: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+        }
+    }
+}
+
 pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl IntoResponse {
     let data = serde_json::json!({
         "db_configured": state.db.is_some(),
@@ -967,15 +982,20 @@ pub async fn update_search_settings_handler(
         .to_string();
         settings.semantic_min_similarity = form.semantic_min_similarity.clamp(-1.0, 1.0);
         settings.quality_ranking_enabled = form.quality_ranking_enabled;
+        // Overall influence is a fraction/cap on how much quality can move a
+        // relevance score, not a per-dimension weight - negative doesn't
+        // have a sensible meaning here, so this one alone stays clamped.
         settings.ranking_quality_influence = form.ranking_quality_influence.max(0.0);
-        settings.ranking_weight_answer_quality = form.ranking_weight_answer_quality.max(0.0);
-        settings.ranking_weight_evidence_quality = form.ranking_weight_evidence_quality.max(0.0);
-        settings.ranking_weight_solving_quality = form.ranking_weight_solving_quality.max(0.0);
-        settings.ranking_weight_unanswered_penalty = form.ranking_weight_unanswered_penalty.max(0.0);
+        // Per-dimension weights may be any sign - a negative weight flips
+        // that dimension's effect (see weighted_quality_norm). No clamping.
+        settings.ranking_weight_answer_quality = form.ranking_weight_answer_quality;
+        settings.ranking_weight_evidence_quality = form.ranking_weight_evidence_quality;
+        settings.ranking_weight_solving_quality = form.ranking_weight_solving_quality;
+        settings.ranking_weight_unanswered_penalty = form.ranking_weight_unanswered_penalty;
         settings.ranking_weight_unsupported_claims_penalty =
-            form.ranking_weight_unsupported_claims_penalty.max(0.0);
-        settings.ranking_weight_limitations = form.ranking_weight_limitations.max(0.0);
-        settings.ranking_weight_warnings = form.ranking_weight_warnings.max(0.0);
+            form.ranking_weight_unsupported_claims_penalty;
+        settings.ranking_weight_limitations = form.ranking_weight_limitations;
+        settings.ranking_weight_warnings = form.ranking_weight_warnings;
         settings.search_focus_types = form
             .search_focus_types
             .into_iter()

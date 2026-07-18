@@ -398,26 +398,45 @@ pub(crate) fn weighted_quality_score(analysis: &DocumentAnalysis, settings: &cra
 /// is what this produces when every weight is `1.0`, the flat-sum case).
 /// The default weights aren't flat (see `Settings::ranking_weight_*`), so
 /// the achievable range - and this function's output for the same
-/// `weighted_score` - moves with them. The three positive dimensions
-/// (answer/evidence/solving) each range `0.0..1.0`; the four penalty
-/// dimensions (unanswered/unsupported/limitations/warnings)
-/// each range `-1.0..0.0` - so the achievable max is the sum of the
-/// positive-dimension weights (each maxed out, penalties at zero) and the
-/// achievable min is the negative sum of the penalty-dimension weights
-/// (each maxed out, positives at zero). Weights are expected to be `>=
-/// 0.0` (negative weights would invert a dimension's meaning and aren't
-/// supported - `update_search_settings_handler` clamps to that). Returns a neutral
-/// `0.5` if every weight is `0.0`, since quality can't move the score
+/// `weighted_score` - moves with them.
+///
+/// Weights may be any sign, including negative - a negative weight flips a
+/// dimension's effect (e.g. a negative weight on a penalty rewards it
+/// instead of docking it; a negative weight on `evidence_quality` would
+/// penalize good evidence instead of rewarding it). So the achievable
+/// contribution from each dimension isn't simply "weight applied at its
+/// best case" - it's `weight * dimension_value` at *both* ends of that
+/// dimension's own natural range, whichever end ends up larger/smaller once
+/// the weight's sign is applied. The three positive dimensions
+/// (answer/evidence/solving) each range `0.0..1.0` natively; the four
+/// penalty dimensions (unanswered/unsupported/limitations/warnings) each
+/// range `-1.0..0.0` natively. Summing each dimension's min/max
+/// contribution across all seven gives the true achievable range regardless
+/// of sign. Returns a neutral `0.5` if that range collapses to a point
+/// (typically: every weight is `0.0`), since quality can't move the score
 /// either way then - equivalent in effect to `quality_ranking_enabled:
 /// false`.
 pub(crate) fn weighted_quality_norm(weighted_score: f64, settings: &crate::db::Settings) -> f64 {
-    let max_possible = settings.ranking_weight_answer_quality
-        + settings.ranking_weight_evidence_quality
-        + settings.ranking_weight_solving_quality;
-    let min_possible = -(settings.ranking_weight_unanswered_penalty
-        + settings.ranking_weight_unsupported_claims_penalty
-        + settings.ranking_weight_limitations
-        + settings.ranking_weight_warnings);
+    // (weight, dimension's own native min, dimension's own native max)
+    let dimensions = [
+        (settings.ranking_weight_answer_quality, 0.0, 1.0),
+        (settings.ranking_weight_evidence_quality, 0.0, 1.0),
+        (settings.ranking_weight_solving_quality, 0.0, 1.0),
+        (settings.ranking_weight_unanswered_penalty, -1.0, 0.0),
+        (settings.ranking_weight_unsupported_claims_penalty, -1.0, 0.0),
+        (settings.ranking_weight_limitations, -1.0, 0.0),
+        (settings.ranking_weight_warnings, -1.0, 0.0),
+    ];
+
+    let mut min_possible = 0.0;
+    let mut max_possible = 0.0;
+    for (weight, dim_min, dim_max) in dimensions {
+        let a = weight * dim_min;
+        let b = weight * dim_max;
+        min_possible += a.min(b);
+        max_possible += a.max(b);
+    }
+
     if (max_possible - min_possible).abs() < f64::EPSILON {
         return 0.5;
     }
