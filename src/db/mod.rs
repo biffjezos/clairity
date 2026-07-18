@@ -86,11 +86,52 @@ pub struct CorpusStats {
     /// Same as `by_type`, by topic (comma-split, same convention as
     /// `Store::topic_counts`).
     pub by_topic: Vec<(String, u64)>,
-    /// `(range label, count)` pairs across the five buckets `Store::corpus_stats`
-    /// splits `Quality::total`'s documented `-2.0..3.0` range into.
+    /// `(range label, count)` pairs across five quintile buckets - see
+    /// `quintile_buckets` for why these are data-driven ranges, not fixed
+    /// `-1/0/1/2` cutoffs over `Quality::total`'s documented `-2.0..3.0`
+    /// range.
     pub quality_buckets: Vec<(String, u64)>,
     /// Indexed pages not re-fetched in over the requested staleness window.
     pub stale_count: u64,
+}
+
+/// Split `values` into five quintile buckets (each holding roughly a fifth
+/// of the pages) rather than fixed-width ranges, and label each bucket with
+/// its actual boundaries. A curated or slowly-grown corpus often clusters
+/// tightly (e.g. most pages scoring `1.0..3.0`), and fixed cutoffs would
+/// then dump the vast majority into one or two buckets, hiding any
+/// structure among them - quintiles always spread the pages you actually
+/// have into five even groups, wherever they sit. Returns five buckets of
+/// `0` (labeled "no indexed pages yet") if `values` is empty.
+fn quintile_buckets(mut values: Vec<f64>) -> Vec<(String, u64)> {
+    if values.is_empty() {
+        return vec![("no indexed pages yet".to_string(), 0)];
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+    let n = values.len();
+    // Boundary indices for 5 even groups (e.g. n=103 -> roughly 21 per
+    // group); the last boundary is always n itself, i.e. "up to the max".
+    let boundary = |k: usize| (n * k).div_ceil(5).min(n);
+
+    let mut buckets = Vec::with_capacity(5);
+    let mut start = 0;
+    for k in 1..=5 {
+        let end = boundary(k);
+        if start >= end {
+            continue; // Fewer than 5 distinct groups worth of pages.
+        }
+        let lo = values[start];
+        let hi = values[end - 1];
+        let label = if (hi - lo).abs() < 1e-9 {
+            format!("{:.2}", lo)
+        } else {
+            format!("{:.2} to {:.2}", lo, hi)
+        };
+        buckets.push((label, (end - start) as u64));
+        start = end;
+    }
+    buckets
 }
 
 impl StoredPage {
@@ -1227,7 +1268,15 @@ impl Store {
             std::collections::HashMap::new();
         let mut type_counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         let mut topic_counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-        let mut quality_buckets = [0u64; 5];
+        // Every indexed page's quality total, bucketed into quintiles after
+        // the scan rather than fixed-width ranges (see the loop below and
+        // `quintile_buckets`) - a curated or slowly-grown corpus often
+        // clusters tightly (e.g. mostly scoring 1..3), and fixed `-1/0/1/2`
+        // boundaries would then dump the vast majority of pages into one or
+        // two buckets, hiding any structure among them. Quintiles always
+        // split the *actual* observed pages into five even groups, wherever
+        // they happen to sit.
+        let mut quality_totals: Vec<f64> = Vec::new();
         let stale_cutoff = Utc::now() - chrono::Duration::days(stale_days);
 
         while let Some(doc) = cursor
@@ -1283,14 +1332,7 @@ impl Store {
                     *language_counts.entry(lang.to_lowercase()).or_insert(0) += 1;
                 }
                 if is_indexed {
-                    let bucket = match analysis.quality.total() {
-                        t if t < -1.0 => 0,
-                        t if t < 0.0 => 1,
-                        t if t < 1.0 => 2,
-                        t if t < 2.0 => 3,
-                        _ => 4,
-                    };
-                    quality_buckets[bucket] += 1;
+                    quality_totals.push(analysis.quality.total());
 
                     if row.fetched_at < stale_cutoff {
                         stale_count += 1;
@@ -1329,13 +1371,7 @@ impl Store {
             by_language,
             by_type,
             by_topic,
-            quality_buckets: vec![
-                ("below -1".to_string(), quality_buckets[0]),
-                ("-1 to 0".to_string(), quality_buckets[1]),
-                ("0 to 1".to_string(), quality_buckets[2]),
-                ("1 to 2".to_string(), quality_buckets[3]),
-                ("2 and above".to_string(), quality_buckets[4]),
-            ],
+            quality_buckets: quintile_buckets(quality_totals),
             stale_count,
         })
     }
@@ -1517,6 +1553,46 @@ impl Store {
 mod tests {
     use super::*;
     use crate::models::DocumentAnalysis;
+
+    #[test]
+    fn quintile_buckets_is_a_single_placeholder_when_empty() {
+        let buckets = quintile_buckets(vec![]);
+        assert_eq!(buckets, vec![("no indexed pages yet".to_string(), 0)]);
+    }
+
+    #[test]
+    fn quintile_buckets_splits_twenty_values_into_five_even_groups() {
+        let values: Vec<f64> = (0..20).map(|i| i as f64).collect();
+        let buckets = quintile_buckets(values);
+        assert_eq!(buckets.len(), 5);
+        let total: u64 = buckets.iter().map(|(_, count)| count).sum();
+        assert_eq!(total, 20);
+        for (_, count) in &buckets {
+            assert_eq!(*count, 4);
+        }
+    }
+
+    #[test]
+    fn quintile_buckets_handles_fewer_than_five_values() {
+        let buckets = quintile_buckets(vec![1.0, 2.0]);
+        let total: u64 = buckets.iter().map(|(_, count)| count).sum();
+        assert_eq!(total, 2);
+        assert!(buckets.len() <= 5);
+    }
+
+    #[test]
+    fn quintile_buckets_reflects_a_tightly_clustered_corpus() {
+        // Mimics the reported case: almost everything scores 1.0..3.0, a
+        // couple of outliers below - fixed -1/0/1/2 cutoffs would dump the
+        // vast majority into one or two buckets; quintiles shouldn't.
+        let mut values = vec![-1.5, -0.2];
+        values.extend((0..20).map(|i| 1.0 + (i as f64) * 0.1)); // 1.0..2.9
+        let buckets = quintile_buckets(values);
+        assert_eq!(buckets.len(), 5);
+        for (_, count) in &buckets {
+            assert!(*count >= 3 && *count <= 5, "bucket count {} not roughly even", count);
+        }
+    }
 
     #[test]
     fn from_analysis_is_indexed_when_titled_and_not_an_overview_page() {
