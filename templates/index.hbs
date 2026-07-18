@@ -100,11 +100,11 @@
                                 title="The LLM's confidence in its own reading of this document - not a measure of how well it matches your search.">
                             {{this.confidence_pct}}% analysis confidence
                           </span>
-                          {{#if ../has_expandable_badges}}
-                            <button type="button" class="quality-toggle" data-target="quality-{{@index}}"
-                                    aria-label="Show more detail badges" title="Show more">▾</button>
-                          {{/if}}
                         {{/if}}
+                      {{/if}}
+                      {{#if ../has_expandable_badges}}
+                        <button type="button" class="quality-toggle" data-target="quality-{{@index}}"
+                                aria-label="Show more detail badges" title="Show more">▾</button>
                       {{/if}}
                     </div>
                     {{#if ../has_expandable_badges}}

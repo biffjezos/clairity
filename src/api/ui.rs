@@ -800,6 +800,47 @@ mod tests {
     }
 
     #[test]
+    fn shows_the_expand_arrow_even_when_the_confidence_badge_itself_is_off() {
+        // Regression test: the arrow used to be nested inside
+        // show_badge_confidence's own conditional, so a card with
+        // show_badge_confidence off but show_badge_qualities on rendered
+        // the extra badges into the DOM with no way to actually reveal
+        // them - the arrow must depend only on has_expandable_badges.
+        let mut data = landing_data();
+        data.has_query = true;
+        data.result_count = 1;
+        data.show_badge_confidence = false;
+        data.show_badge_qualities = true;
+        data.has_expandable_badges = true;
+        data.results = vec![UiResult {
+            url: "https://example.com/article".to_string(),
+            title: "Avoiding X".to_string(),
+            summary: "A guide to avoiding X.".to_string(),
+            r#type: None,
+            topic: None,
+            confidence_pct: Some(85),
+            authors: None,
+            detail_sections: vec![],
+            quality_badges: QualityBadges {
+                answer_quality: "0.80".to_string(),
+                evidence_quality: "0.00".to_string(),
+                solving_quality: "0.00".to_string(),
+                unanswered_penalty: "0.00".to_string(),
+                unsupported_claims_penalty: "0.00".to_string(),
+                limitations_penalty: "0.00".to_string(),
+                warnings_penalty: "0.00".to_string(),
+                is_paywalled: false,
+                citation_count: None,
+            },
+            admin_score: None,
+        }];
+
+        let html = registry().render("index", &data).unwrap();
+        assert!(!html.contains("analysis confidence"));
+        assert!(html.contains("class=\"quality-toggle\""));
+    }
+
+    #[test]
     fn renders_no_results_state() {
         let data = UiTemplateData {
             query: "nonexistent topic".to_string(),
