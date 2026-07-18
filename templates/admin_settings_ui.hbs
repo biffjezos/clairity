@@ -90,6 +90,32 @@
           <hr class="my-3">
 
           <label class="form-label hero-tagline small mb-1 d-block">
+            Landing page badges <span class="text-muted">(most-common first; the full corpus is still fully searchable regardless of these numbers)</span>
+          </label>
+          <div class="row g-2 mb-3">
+            <div class="col-6 col-md-3">
+              <label for="max-displayed-types" class="form-label hero-tagline small mb-1">Max types shown</label>
+              <input type="number" min="0" step="1" id="max-displayed-types"
+                     name="max_displayed_types" class="form-control form-control-sm"
+                     value="{{max_displayed_types}}">
+            </div>
+            <div class="col-6 col-md-3">
+              <label for="max-displayed-topics" class="form-label hero-tagline small mb-1">Max topics shown</label>
+              <input type="number" min="0" step="1" id="max-displayed-topics"
+                     name="max_displayed_topics" class="form-control form-control-sm"
+                     value="{{max_displayed_topics}}">
+            </div>
+          </div>
+          <p class="hero-tagline small mb-3">
+            Applied after search focus, not before - if a topic isn't in
+            <a href="/admin/search">search focus</a>'s allow-list, it's dropped before counting starts, so
+            it can never occupy one of these slots and silently push out the topic that actually should
+            have shown.
+          </p>
+
+          <hr class="my-3">
+
+          <label class="form-label hero-tagline small mb-1 d-block">
             Debug score display <span class="text-muted">(admin only - only ever shown when you're logged into /admin in the same browser; a regular visitor never sees this)</span>
           </label>
           <div class="form-check">

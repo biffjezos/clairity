@@ -25,9 +25,6 @@ const BOOTSTRAP_JS: &str = include_str!("../../assets/vendor/bootstrap.bundle.mi
 
 /// Max results shown for either a search query or a topic/type browse.
 const MAX_DISPLAYED_RESULTS: usize = 20;
-/// How many topic/type badges to show on the landing page.
-const MAX_TOPIC_BADGES: usize = 12;
-const MAX_TYPE_BADGES: usize = 12;
 
 /// Query parameters accepted by `GET /`.
 #[derive(Debug, Clone, Deserialize)]
@@ -406,7 +403,7 @@ pub async fn ui_handler(
                 Err(e) => eprintln!("UI search failed: {}", e),
             }
         } else {
-            match db.type_counts(MAX_TYPE_BADGES, &settings).await {
+            match db.type_counts(settings.max_displayed_types, &settings).await {
                 Ok(counts) => {
                     type_badges = counts
                         .into_iter()
@@ -415,7 +412,7 @@ pub async fn ui_handler(
                 }
                 Err(e) => eprintln!("UI type_counts failed: {}", e),
             }
-            match db.topic_counts(MAX_TOPIC_BADGES, &settings).await {
+            match db.topic_counts(settings.max_displayed_topics, &settings).await {
                 Ok(counts) => {
                     topic_badges = counts
                         .into_iter()

@@ -1257,6 +1257,8 @@ pub struct UiSettingsForm {
     pub show_badge_limitations: bool,
     #[serde(default)]
     pub show_badge_warnings: bool,
+    pub max_displayed_types: usize,
+    pub max_displayed_topics: usize,
     #[serde(default)]
     pub admin_score_display: String,
 }
@@ -1281,6 +1283,8 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
         "show_badge_penalties": settings.show_badge_penalties,
         "show_badge_limitations": settings.show_badge_limitations,
         "show_badge_warnings": settings.show_badge_warnings,
+        "max_displayed_types": settings.max_displayed_types,
+        "max_displayed_topics": settings.max_displayed_topics,
         "admin_score_display_is_off": settings.admin_score_display != "combined" && settings.admin_score_display != "per_dimension",
         "admin_score_display_is_combined": settings.admin_score_display == "combined",
         "admin_score_display_is_per_dimension": settings.admin_score_display == "per_dimension",
@@ -1313,6 +1317,8 @@ pub async fn update_ui_settings_handler(
         settings.show_badge_penalties = form.show_badge_penalties;
         settings.show_badge_limitations = form.show_badge_limitations;
         settings.show_badge_warnings = form.show_badge_warnings;
+        settings.max_displayed_types = form.max_displayed_types;
+        settings.max_displayed_topics = form.max_displayed_topics;
         settings.admin_score_display = match form.admin_score_display.as_str() {
             "combined" => "combined",
             "per_dimension" => "per_dimension",
@@ -1327,7 +1333,7 @@ pub async fn update_ui_settings_handler(
                 "(admin)",
                 "UI settings updated",
                 Some(format!(
-                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}], admin_score_display={}",
+                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}], max_displayed_types={}, max_displayed_topics={}, admin_score_display={}",
                     settings.show_badge_type,
                     settings.show_badge_topic,
                     settings.show_badge_confidence,
@@ -1335,6 +1341,8 @@ pub async fn update_ui_settings_handler(
                     settings.show_badge_penalties,
                     settings.show_badge_limitations,
                     settings.show_badge_warnings,
+                    settings.max_displayed_types,
+                    settings.max_displayed_topics,
                     settings.admin_score_display,
                 )),
             );

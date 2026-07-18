@@ -323,6 +323,18 @@
           explicit filter by definition).
         </p>
 
+        <h6 id="ui-landing-badges" class="mt-3">Landing page badges</h6>
+        <p class="hero-tagline small mb-0">
+          Lives on <a href="/admin/settings/ui">the UI settings page</a> - how many "Browse by type"/
+          "Browse by topic" badges the landing page shows, most-common first. A display cap only - the
+          full corpus stays fully searchable regardless of these numbers, this just controls how many
+          badges are worth showing at a glance. Applied *after* the search focus allow-list above, not
+          before: a type/topic that focus already excludes is dropped before counting even starts, so it
+          can never occupy one of these slots and silently push the true next-most-common one out - the
+          badges always show the top N of what focus actually allows, never the corpus-wide top N
+          filtered down afterward.
+        </p>
+
         <h6 id="search-score-display" class="mt-3">Score display</h6>
         <p class="hero-tagline small mb-0">
           Lives on <a href="/admin/settings/ui">the UI settings page</a>, not here - it governs how this
