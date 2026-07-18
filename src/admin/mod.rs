@@ -3,8 +3,12 @@
 //! and failures) so it's possible to see - live - what the crawler and
 //! `/analyze` are actually doing, without digging through server logs.
 //!
-//! Neither is persisted; both reset on restart, the same tradeoff already
-//! made for the in-memory crawl queue (see `crawler::CrawlQueue`).
+//! The event log is in-memory only and resets on restart, the same
+//! tradeoff already made for the in-memory crawl queue (see
+//! `crawler::CrawlQueue`). Request counters are also in-memory atomics, but
+//! are periodically flushed to and restored from MongoDB (see
+//! `Store::load_stats`/`save_stats` and `run_stats_flush_loop` below), so a
+//! restart resumes counting instead of dropping back to zero.
 
 use axum::http::{header, HeaderMap};
 use chrono::{DateTime, Utc};
