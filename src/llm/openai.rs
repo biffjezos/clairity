@@ -20,6 +20,31 @@ struct OpenAiRequest {
     /// Maximum tokens to generate.
     #[serde(default = "default_max_tokens")]
     max_tokens: u32,
+    /// Mistral-only: a stable key that groups requests sharing a prompt
+    /// prefix into the same cache scope (cache hits billed at 10% of input
+    /// price - see Mistral's prompt-caching docs). OpenAI has no equivalent
+    /// field - its own caching is fully automatic, keyed off the prompt
+    /// content itself. `None` (omitted from the request) unless
+    /// `Settings.llm_prompt_caching_enabled` is on and this is a Mistral
+    /// request - see `OpenAiBackend::analyze`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
+}
+
+/// Fixed cache-scope key sent as Mistral's `prompt_cache_key` - every
+/// analysis call shares the same schema+instructions prefix under a given
+/// `document_types`/near-duplicate-detection config, so grouping them all
+/// under one constant key (rather than a per-page or per-session one)
+/// maximizes cache hits instead of fragmenting them.
+pub(crate) const MISTRAL_PROMPT_CACHE_KEY: &str = "clairity-analysis";
+
+/// What to send as `OpenAiRequest.prompt_cache_key` (or a batch request's
+/// equivalent `body.prompt_cache_key`) for a given backend/caching state -
+/// only Mistral has this field, and only when caching was actually
+/// requested for this prompt.
+fn mistral_prompt_cache_key(backend_type: BackendType, cache_boundary: Option<usize>) -> Option<String> {
+    (backend_type == BackendType::Mistral && cache_boundary.is_some())
+        .then(|| MISTRAL_PROMPT_CACHE_KEY.to_string())
 }
 
 fn default_max_tokens() -> u32 {
@@ -176,11 +201,12 @@ impl LlmBackend for OpenAiBackend {
         prompt: &str,
         _document: &Document,
         _config: &AnalysisConfig,
-        // OpenAI/Mistral cache matching prompt prefixes automatically on
-        // their end (no request-level opt-in) once a prompt is long enough,
-        // so there's no explicit marker to set here - this backend simply
-        // ignores the boundary, unlike Anthropic's `cache_control`.
-        _cache_boundary: Option<usize>,
+        // OpenAI caches matching prompt prefixes fully automatically (no
+        // request-level opt-in) once a prompt is long enough - this backend
+        // ignores the boundary itself for OpenAI, unlike Anthropic's
+        // explicit `cache_control`. Mistral, however, has its own explicit
+        // `prompt_cache_key` field - see `MISTRAL_PROMPT_CACHE_KEY`.
+        cache_boundary: Option<usize>,
     ) -> Result<String, LlmError> {
         let request = OpenAiRequest {
             model: self.model.clone(),
@@ -189,6 +215,7 @@ impl LlmBackend for OpenAiBackend {
                 content: prompt.to_string(),
             }],
             max_tokens: 4096,
+            prompt_cache_key: mistral_prompt_cache_key(self.backend_type, cache_boundary),
         };
 
         let response = tokio::time::timeout(
@@ -252,15 +279,19 @@ impl LlmBackend for OpenAiBackend {
         // OpenAI's and Mistral's batch file formats expect.
         let mut jsonl = String::new();
         for r in requests {
+            let mut body = serde_json::json!({
+                "model": self.model,
+                "messages": [{"role": "user", "content": r.prompt}],
+                "max_tokens": 4096,
+            });
+            if let Some(cache_key) = mistral_prompt_cache_key(self.backend_type, r.cache_boundary) {
+                body["prompt_cache_key"] = serde_json::json!(cache_key);
+            }
             let line = serde_json::json!({
                 "custom_id": r.custom_id,
                 "method": "POST",
                 "url": "/v1/chat/completions",
-                "body": {
-                    "model": self.model,
-                    "messages": [{"role": "user", "content": r.prompt}],
-                    "max_tokens": 4096,
-                }
+                "body": body,
             });
             jsonl.push_str(&line.to_string());
             jsonl.push('\n');
@@ -438,5 +469,29 @@ impl LlmBackend for OpenAiBackend {
             results.push(BatchResult { custom_id, response });
         }
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mistral_prompt_cache_key_is_set_only_for_mistral_with_caching_requested() {
+        assert_eq!(
+            mistral_prompt_cache_key(BackendType::Mistral, Some(42)),
+            Some(MISTRAL_PROMPT_CACHE_KEY.to_string())
+        );
+    }
+
+    #[test]
+    fn mistral_prompt_cache_key_is_none_when_caching_is_disabled() {
+        assert_eq!(mistral_prompt_cache_key(BackendType::Mistral, None), None);
+    }
+
+    #[test]
+    fn mistral_prompt_cache_key_is_none_for_openai_even_with_caching_requested() {
+        // OpenAI has no such field - its caching is fully automatic.
+        assert_eq!(mistral_prompt_cache_key(BackendType::OpenAI, Some(42)), None);
     }
 }

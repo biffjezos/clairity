@@ -126,9 +126,12 @@ pub trait LlmBackend: Send + Sync {
     /// * `cache_boundary` - Byte offset in `prompt` (see
     ///   `prompt::PromptBuilder::cache_boundary`) marking the end of the
     ///   static, cacheable prefix, when `Settings.llm_prompt_caching_enabled`
-    ///   is on. `None` sends `prompt` uncached. Backends that don't support
-    ///   explicit caching (or that cache automatically, like the
-    ///   OpenAI-compatible backend) just ignore this.
+    ///   is on. `None` sends `prompt` uncached. What a backend does with
+    ///   this varies: Anthropic marks that exact prefix with `cache_control`,
+    ///   Mistral just checks whether it's `Some` and sends a fixed
+    ///   `prompt_cache_key` instead (its caching is prefix-matched on its
+    ///   end, not block-marked), and OpenAI ignores it entirely (its
+    ///   caching is fully automatic, no opt-in at all).
     ///
     /// # Returns
     /// The raw LLM response (JSON or TOML string).

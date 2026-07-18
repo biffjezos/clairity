@@ -255,15 +255,15 @@
         <h6 id="crawler-prompt-caching" class="mt-3">Prompt caching</h6>
         <p class="hero-tagline small mb-0">
           Off (default) sends every analysis prompt uncached, identical to behavior before this setting
-          existed. On marks the schema+instructions portion of the prompt as cacheable - it's the same
-          for every page analyzed under the current document-types/near-duplicate-detection config, so a
-          provider that supports caching only bills full price on the first call within its cache window,
-          then a fraction of that on every subsequent hit. Only Anthropic acts on this explicitly; the
-          OpenAI-compatible backend (OpenAI, Mistral) already caches matching prompt prefixes
-          automatically on their end regardless of this setting, so it's a no-op there either way. Applies
-          to both the synchronous per-page path and batch submissions. Worth it once more than one page is
-          analyzed within the provider's cache window (typically a few minutes) - a genuinely one-off call
-          pays a small premium on that first request instead.
+          existed. On opts every page's schema+instructions prefix into provider-side caching - it's the
+          same for every page analyzed under the current document-types/near-duplicate-detection config,
+          so a cache hit is billed at a fraction of the price. How each backend handles it differs:
+          Anthropic gets an explicit <code>cache_control</code> marker on that exact prefix; Mistral gets
+          a fixed <code>prompt_cache_key</code> so its own prefix-matching groups every analysis call into
+          one cache scope; OpenAI ignores this setting entirely - its caching is fully automatic with no
+          opt-in to set, on or off. Applies to both the synchronous per-page path and batch submissions.
+          Worth it once more than one page is analyzed within the provider's cache window (typically a few
+          minutes) - a genuinely one-off call pays a small premium on that first request instead.
         </p>
 
         <h6 id="crawler-llm-providers" class="mt-3">LLM providers</h6>
