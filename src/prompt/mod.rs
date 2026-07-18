@@ -6,6 +6,15 @@ use crate::models::{AnalysisConfig, Document, FieldType};
 
 mod templates;
 
+/// The exact schema section sent to the LLM as part of the analysis
+/// prompt, for read-only display on `/admin/crawler` - lets an admin see
+/// what `document_types`/near-duplicate detection actually produce without
+/// needing to read the source. Not used for analysis itself (`PromptBuilder`
+/// calls `templates::schema_json` directly).
+pub fn preview_schema(document_types: &[String], include_aggregator_field: bool) -> String {
+    templates::schema_json(include_aggregator_field, document_types)
+}
+
 /// Prompt builder for LLM analysis.
 #[derive(Debug, Clone)]
 pub struct PromptBuilder;

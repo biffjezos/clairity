@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Clairity — Admin Crawler</title>
+  <title>Clairity — Admin Crawl + Index</title>
   <link href="/static/bootstrap.min.css?v={{git_commit}}" rel="stylesheet">
   <link href="/static/style.css?v={{git_commit}}" rel="stylesheet">
 </head>
@@ -20,7 +20,7 @@
         <div class="collapse navbar-collapse" id="adminNav">
           <ul class="navbar-nav ms-md-auto">
             <li class="nav-item"><a href="/admin" class="nav-link hero-tagline">overview</a></li>
-            <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawler</a></li>
+            <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawl + index</a></li>
             <li class="nav-item"><a href="/admin/search" class="nav-link hero-tagline">search</a></li>
             <li class="nav-item"><a href="/admin/corpus" class="nav-link hero-tagline">corpus</a></li>
             <li class="nav-item"><a href="/admin/settings/ui" class="nav-link hero-tagline">ui</a></li>
@@ -35,7 +35,7 @@
   <main class="container py-4 flex-grow-1">
 
     <div class="d-flex justify-content-between align-items-center mb-4">
-      <h5 class="mb-0">Crawler</h5>
+      <h5 class="mb-0">Crawl + Index</h5>
       <a href="/admin/handbook#crawler-seeding" class="hero-tagline small">full explanations →</a>
     </div>
 
@@ -54,10 +54,12 @@
       </div>
     </div>
 
-    <div class="card mb-4">
-      <div class="card-body">
-        <h6 class="card-subtitle mb-3">Crawler settings</h6>
-        <form method="post" action="/api/admin/crawler-settings">
+    <form method="post" action="/api/admin/crawler-settings">
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h6 class="card-subtitle mb-3">General</h6>
+
           <div class="row g-3">
             <div class="col-md-6">
               <label for="max-concurrent-domains" class="form-label hero-tagline small mb-1">
@@ -79,50 +81,10 @@
 
           <hr class="my-3">
 
-          <div class="row g-3">
-            <div class="col-md-6">
-              <label for="max-content-words" class="form-label hero-tagline small mb-1">
-                Max words in an extracted document
-              </label>
-              <input type="number" min="0" step="1" id="max-content-words"
-                     name="max_content_words" class="form-control form-control-sm"
-                     value="{{max_content_words}}">
-            </div>
-            <div class="col-md-6">
-              <label class="form-label hero-tagline small mb-1 d-block">
-                When a document is over the limit
-              </label>
-              <div class="form-check">
-                <input type="radio" class="form-check-input" id="oversized-skip"
-                       name="oversized_document_action" value="skip"
-                       {{#unless oversized_action_is_truncate}}checked{{/unless}}>
-                <label class="form-check-label hero-tagline small" for="oversized-skip">Skip analysis (recommended)</label>
-              </div>
-              <div class="form-check">
-                <input type="radio" class="form-check-input" id="oversized-truncate"
-                       name="oversized_document_action" value="truncate"
-                       {{#if oversized_action_is_truncate}}checked{{/if}}>
-                <label class="form-check-label hero-tagline small" for="oversized-truncate">Truncate and analyze anyway</label>
-              </div>
-            </div>
-          </div>
-
-          <hr class="my-3">
-
           <div class="form-check">
             <input type="checkbox" class="form-check-input" id="random-order" name="random_order"
                    value="true" {{#if random_order}}checked{{/if}}>
             <label class="form-check-label hero-tagline small" for="random-order">Pick the next URL(s) at random (per domain)</label>
-          </div>
-          <div class="form-check">
-            <input type="checkbox" class="form-check-input" id="require-title" name="require_title"
-                   value="true" {{#if require_title}}checked{{/if}}>
-            <label class="form-check-label hero-tagline small" for="require-title">Require a title to index a page</label>
-          </div>
-          <div class="form-check">
-            <input type="checkbox" class="form-check-input" id="count-usable-only" name="count_usable_only"
-                   value="true" {{#if count_usable_only}}checked{{/if}}>
-            <label class="form-check-label hero-tagline small" for="count-usable-only">MAX_INDEXED_PAGES counts only usable documents</label>
           </div>
           <div class="form-check mb-3">
             <input type="checkbox" class="form-check-input" id="respect-robots-txt" name="respect_robots_txt"
@@ -194,6 +156,133 @@
           <hr class="my-3">
 
           <label class="form-label hero-tagline small mb-1 d-block">
+            Batch processing <a href="/admin/handbook#crawler-batch-processing" class="text-muted">(?)</a>
+          </label>
+          <div class="form-check mb-2">
+            <input type="checkbox" class="form-check-input" id="batch-processing-enabled"
+                   name="batch_processing_enabled" value="true" {{#if batch_processing_enabled}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="batch-processing-enabled">Enabled</label>
+          </div>
+          <div class="row g-2 mb-2">
+            <div class="col-6 col-md-3">
+              <label for="batch-size" class="form-label hero-tagline small mb-1">Batch size (pages)</label>
+              <input type="number" min="1" step="1" id="batch-size" name="batch_size"
+                     class="form-control form-control-sm" value="{{batch_size}}">
+            </div>
+            <div class="col-6 col-md-3">
+              <label for="batch-timeout-hours" class="form-label hero-tagline small mb-1">Timeout (hours)</label>
+              <input type="number" min="1" step="1" id="batch-timeout-hours" name="batch_timeout_hours"
+                     class="form-control form-control-sm" value="{{batch_timeout_hours}}">
+            </div>
+            <div class="col-6 col-md-3">
+              <label for="llm-price-input" class="form-label hero-tagline small mb-1">$ / 1M input tokens</label>
+              <input type="number" min="0" step="0.01" id="llm-price-input" name="llm_price_per_million_input_tokens"
+                     class="form-control form-control-sm" value="{{llm_price_per_million_input_tokens}}">
+            </div>
+            <div class="col-6 col-md-3">
+              <label for="llm-price-output" class="form-label hero-tagline small mb-1">$ / 1M output tokens</label>
+              <input type="number" min="0" step="0.01" id="llm-price-output" name="llm_price_per_million_output_tokens"
+                     class="form-control form-control-sm" value="{{llm_price_per_million_output_tokens}}">
+            </div>
+          </div>
+          <p class="hero-tagline small mb-0">
+            {{#if estimated_cost_per_batch}}Est. cost per batch: ${{estimated_cost_per_batch}}{{else}}Est. cost per batch: —{{/if}}
+          </p>
+        </div>
+      </div>
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h6 class="card-subtitle mb-3">Fetching</h6>
+
+          <div class="row g-3">
+            <div class="col-md-6">
+              <label for="max-content-words" class="form-label hero-tagline small mb-1">
+                Max words in an extracted document
+              </label>
+              <input type="number" min="0" step="1" id="max-content-words"
+                     name="max_content_words" class="form-control form-control-sm"
+                     value="{{max_content_words}}">
+            </div>
+            <div class="col-md-6">
+              <label class="form-label hero-tagline small mb-1 d-block">
+                When a document is over the limit
+              </label>
+              <div class="form-check">
+                <input type="radio" class="form-check-input" id="oversized-skip"
+                       name="oversized_document_action" value="skip"
+                       {{#unless oversized_action_is_truncate}}checked{{/unless}}>
+                <label class="form-check-label hero-tagline small" for="oversized-skip">Skip analysis (recommended)</label>
+              </div>
+              <div class="form-check">
+                <input type="radio" class="form-check-input" id="oversized-truncate"
+                       name="oversized_document_action" value="truncate"
+                       {{#if oversized_action_is_truncate}}checked{{/if}}>
+                <label class="form-check-label hero-tagline small" for="oversized-truncate">Truncate and analyze anyway</label>
+              </div>
+            </div>
+          </div>
+
+          <hr class="my-3">
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Word cap mode <a href="/admin/handbook#fetching-word-cap-mode" class="text-muted">(?)</a>
+          </label>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="word-cap-mode-fixed"
+                   name="max_content_words_mode" value="fixed"
+                   {{#if max_content_words_mode_is_fixed}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="word-cap-mode-fixed">Fixed (default)</label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="word-cap-mode-off"
+                   name="max_content_words_mode" value="off"
+                   {{#if max_content_words_mode_is_off}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="word-cap-mode-off">Off</label>
+          </div>
+          <div class="form-check mb-2">
+            <input type="radio" class="form-check-input" id="word-cap-mode-adaptive"
+                   name="max_content_words_mode" value="adaptive"
+                   {{#if max_content_words_mode_is_adaptive}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="word-cap-mode-adaptive">Adaptive</label>
+          </div>
+          {{#if max_content_words_mode_is_adaptive}}
+            <p class="hero-tagline small mb-0">Current pool: {{adaptive_word_pool}} words</p>
+          {{/if}}
+        </div>
+      </div>
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h6 class="card-subtitle mb-3">LLM Analysis</h6>
+
+          <label for="document-types" class="form-label hero-tagline small mb-1 d-block">
+            Document types <a href="/admin/handbook#crawler-document-types" class="text-muted">(?)</a>
+          </label>
+          <input type="text" id="document-types" name="document_types"
+                 class="form-control form-control-sm" placeholder="e.g. news, blog, tutorial"
+                 value="{{document_types}}">
+        </div>
+      </div>
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h6 class="card-subtitle mb-3">Post-analysis</h6>
+
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="require-title" name="require_title"
+                   value="true" {{#if require_title}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="require-title">Require a title to index a page</label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="checkbox" class="form-check-input" id="count-usable-only" name="count_usable_only"
+                   value="true" {{#if count_usable_only}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="count-usable-only">MAX_INDEXED_PAGES counts only usable documents</label>
+          </div>
+
+          <hr class="my-3">
+
+          <label class="form-label hero-tagline small mb-1 d-block">
             Near-duplicate detection <a href="/admin/handbook#crawler-near-duplicates" class="text-muted">(?)</a>
           </label>
           <div class="form-check">
@@ -231,20 +320,11 @@
             </div>
           </div>
 
-          <hr class="my-3">
-
-          <label for="document-types" class="form-label hero-tagline small mb-1 d-block">
-            Document types <a href="/admin/handbook#crawler-document-types" class="text-muted">(?)</a>
-            <span class="text-muted">(comma-separated; sent to the LLM as the allowed values for the "type" field)</span>
-          </label>
-          <input type="text" id="document-types" name="document_types"
-                 class="form-control form-control-sm mb-3" placeholder="e.g. news, blog, tutorial"
-                 value="{{document_types}}">
-
           <button class="btn btn-search btn-sm" type="submit">Save crawler settings</button>
-        </form>
+        </div>
       </div>
-    </div>
+
+    </form>
 
     <div class="card mb-4">
       <div class="card-body">
@@ -262,7 +342,7 @@
         </ul>
 
         <p class="hero-tagline small mb-1"><strong>Bulk indexing (crawler)</strong></p>
-        <ul class="list-unstyled admin-kv mb-0">
+        <ul class="list-unstyled admin-kv mb-3">
           {{#if llm_index_configured}}
             <li><span>LLM_INDEX_BACKEND</span><span>{{llm_index_backend}}</span></li>
             <li><span>LLM_INDEX_API_KEY</span><span>{{#if env_llm_index_api_key_set}}found{{else}}<strong class="text-danger">empty</strong>{{/if}}</span></li>
@@ -272,6 +352,11 @@
             <li><span>LLM_INDEX_*</span><span class="text-muted">not set</span></li>
           {{/if}}
         </ul>
+
+        <details>
+          <summary class="hero-tagline small">Prompt schema preview</summary>
+          <pre class="small mt-2 mb-0" style="white-space: pre-wrap;">{{schema_preview}}</pre>
+        </details>
       </div>
     </div>
 

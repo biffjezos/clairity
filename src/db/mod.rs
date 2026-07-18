@@ -352,6 +352,15 @@ pub struct Settings {
     /// jobs as usually finishing well within a day but reserve up to 24h,
     /// so that's the default - lower it if you'd rather fail faster.
     pub batch_timeout_hours: u64,
+    /// Price per 1M input tokens for the backend `batch_processing_enabled`
+    /// would use (see `AppConfig.llm_index`, falling back to `llm`) - used
+    /// only to compute an estimated cost per batch on `/admin/crawler`.
+    /// `0.0` (the default) means no price entered, so no estimate is
+    /// shown. Purely informational; never sent to any provider.
+    pub llm_price_per_million_input_tokens: f64,
+    /// Same idea as `llm_price_per_million_input_tokens`, for output
+    /// tokens.
+    pub llm_price_per_million_output_tokens: f64,
     /// Which relevance signal(s) `pipeline::hybrid_search` uses to rank
     /// search results. `"hybrid"` (the default) combines keyword (MongoDB
     /// `$text`) and semantic (Qdrant) search via Reciprocal Rank Fusion.
@@ -745,6 +754,8 @@ impl Default for Settings {
             batch_processing_enabled: false,
             batch_size: 20,
             batch_timeout_hours: 24,
+            llm_price_per_million_input_tokens: 0.0,
+            llm_price_per_million_output_tokens: 0.0,
             search_mode: "hybrid".to_string(),
             semantic_min_similarity: 0.4,
             keyword_min_score: 5.0,
@@ -960,6 +971,14 @@ impl Store {
                 .get_i64("batch_timeout_hours")
                 .unwrap_or(defaults.batch_timeout_hours as i64)
                 .max(1) as u64,
+            llm_price_per_million_input_tokens: doc
+                .get_f64("llm_price_per_million_input_tokens")
+                .unwrap_or(defaults.llm_price_per_million_input_tokens)
+                .max(0.0),
+            llm_price_per_million_output_tokens: doc
+                .get_f64("llm_price_per_million_output_tokens")
+                .unwrap_or(defaults.llm_price_per_million_output_tokens)
+                .max(0.0),
             search_mode: doc
                 .get_str("search_mode")
                 .map(|s| s.to_string())
@@ -1083,6 +1102,8 @@ impl Store {
                     "batch_processing_enabled": settings.batch_processing_enabled,
                     "batch_size": settings.batch_size as i64,
                     "batch_timeout_hours": settings.batch_timeout_hours as i64,
+                    "llm_price_per_million_input_tokens": settings.llm_price_per_million_input_tokens,
+                    "llm_price_per_million_output_tokens": settings.llm_price_per_million_output_tokens,
                     "search_mode": &settings.search_mode,
                     "semantic_min_similarity": settings.semantic_min_similarity,
                     "keyword_min_score": settings.keyword_min_score,

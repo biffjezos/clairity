@@ -877,6 +877,27 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         Vec::new()
     };
 
+    // Rough est.: words -> tokens at ~1.3, a fixed assumption for the
+    // structured JSON analysis response's output size - shown only when
+    // there's a real cap and a price entered, otherwise there's nothing
+    // meaningful to compute.
+    let estimated_cost_per_batch = if settings.max_content_words > 0
+        && settings.llm_price_per_million_input_tokens > 0.0
+    {
+        let input_tokens_per_page = settings.max_content_words as f64 * 1.3;
+        let output_tokens_per_page = 500.0_f64;
+        let per_page_cost = (input_tokens_per_page / 1_000_000.0) * settings.llm_price_per_million_input_tokens
+            + (output_tokens_per_page / 1_000_000.0) * settings.llm_price_per_million_output_tokens;
+        Some(format!("{:.4}", per_page_cost * settings.batch_size as f64))
+    } else {
+        None
+    };
+
+    let schema_preview = crate::prompt::preview_schema(
+        &settings.document_types,
+        matches!(settings.near_duplicate_detection.as_str(), "llm" | "both"),
+    );
+
     let data = serde_json::json!({
         "db_configured": state.db.is_some(),
         "max_concurrent_domains": settings.max_concurrent_domains,
@@ -902,6 +923,17 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "near_duplicate_detection_is_both": settings.near_duplicate_detection == "both",
         "near_duplicate_similarity_threshold": settings.near_duplicate_similarity_threshold,
         "document_types": settings.document_types.join(", "),
+        "max_content_words_mode_is_off": settings.max_content_words_mode == "off",
+        "max_content_words_mode_is_adaptive": settings.max_content_words_mode == "adaptive",
+        "max_content_words_mode_is_fixed": settings.max_content_words_mode != "off" && settings.max_content_words_mode != "adaptive",
+        "adaptive_word_pool": format!("{:.0}", settings.adaptive_word_pool),
+        "batch_processing_enabled": settings.batch_processing_enabled,
+        "batch_size": settings.batch_size,
+        "batch_timeout_hours": settings.batch_timeout_hours,
+        "llm_price_per_million_input_tokens": settings.llm_price_per_million_input_tokens,
+        "llm_price_per_million_output_tokens": settings.llm_price_per_million_output_tokens,
+        "estimated_cost_per_batch": estimated_cost_per_batch,
+        "schema_preview": schema_preview,
         "llm_backend": format!("{:?}", state.config.llm.backend_type),
         "llm_model": &state.config.llm.model,
         "llm_timeout_secs": state.config.llm.timeout,
@@ -1042,6 +1074,18 @@ pub struct CrawlerSettingsForm {
     pub near_duplicate_similarity_threshold: f64,
     #[serde(default)]
     pub document_types: String,
+    #[serde(default)]
+    pub max_content_words_mode: String,
+    #[serde(default)]
+    pub batch_processing_enabled: bool,
+    #[serde(default)]
+    pub batch_size: usize,
+    #[serde(default)]
+    pub batch_timeout_hours: u64,
+    #[serde(default)]
+    pub llm_price_per_million_input_tokens: f64,
+    #[serde(default)]
+    pub llm_price_per_million_output_tokens: f64,
 }
 
 /// `POST /api/admin/crawler-settings`: persist the crawler-related subset
@@ -1106,6 +1150,17 @@ pub async fn update_crawler_settings_handler(
         if !document_types.is_empty() {
             settings.document_types = document_types;
         }
+        settings.max_content_words_mode = match form.max_content_words_mode.as_str() {
+            "off" => "off",
+            "adaptive" => "adaptive",
+            _ => "fixed",
+        }
+        .to_string();
+        settings.batch_processing_enabled = form.batch_processing_enabled;
+        settings.batch_size = form.batch_size.max(1);
+        settings.batch_timeout_hours = form.batch_timeout_hours.max(1);
+        settings.llm_price_per_million_input_tokens = form.llm_price_per_million_input_tokens.max(0.0);
+        settings.llm_price_per_million_output_tokens = form.llm_price_per_million_output_tokens.max(0.0);
 
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save crawler settings: {}", e);
@@ -1114,7 +1169,7 @@ pub async fn update_crawler_settings_handler(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}",
+                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}",
                     settings.max_concurrent_domains,
                     settings.random_order,
                     settings.require_title,
@@ -1123,11 +1178,15 @@ pub async fn update_crawler_settings_handler(
                     settings.allowed_languages,
                     settings.max_content_words,
                     settings.oversized_document_action,
+                    settings.max_content_words_mode,
                     settings.priority_seed_mode,
                     settings.crawl_link_mode,
                     settings.near_duplicate_detection,
                     settings.near_duplicate_similarity_threshold,
                     settings.document_types,
+                    settings.batch_processing_enabled,
+                    settings.batch_size,
+                    settings.batch_timeout_hours,
                 )),
             );
         }
