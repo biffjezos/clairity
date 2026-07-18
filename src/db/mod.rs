@@ -361,6 +361,16 @@ pub struct Settings {
     /// Same idea as `llm_price_per_million_input_tokens`, for output
     /// tokens.
     pub llm_price_per_million_output_tokens: f64,
+    /// Whether analysis prompts mark their static schema/instructions
+    /// section as cacheable (Anthropic's explicit `cache_control`) so
+    /// repeated calls with the same `document_types`/prompt config are
+    /// billed at a fraction of the price on a cache hit. `false` (the
+    /// default) sends every prompt uncached, identical to behavior before
+    /// this setting existed. Only Anthropic honors this explicitly - the
+    /// OpenAI-compatible backend (OpenAI, Mistral) caches matching prefixes
+    /// automatically on their end regardless of this setting, so it's a
+    /// no-op there either way. See `prompt::PromptBuilder::cache_boundary`.
+    pub llm_prompt_caching_enabled: bool,
     /// Which relevance signal(s) `pipeline::hybrid_search` uses to rank
     /// search results. `"hybrid"` (the default) combines keyword (MongoDB
     /// `$text`) and semantic (Qdrant) search via Reciprocal Rank Fusion.
@@ -743,6 +753,7 @@ impl Default for Settings {
             batch_timeout_hours: 24,
             llm_price_per_million_input_tokens: 0.0,
             llm_price_per_million_output_tokens: 0.0,
+            llm_prompt_caching_enabled: false,
             search_mode: "hybrid".to_string(),
             semantic_min_similarity: 0.4,
             keyword_min_score: 5.0,
@@ -965,6 +976,9 @@ impl Store {
                 .get_f64("llm_price_per_million_output_tokens")
                 .unwrap_or(defaults.llm_price_per_million_output_tokens)
                 .max(0.0),
+            llm_prompt_caching_enabled: doc
+                .get_bool("llm_prompt_caching_enabled")
+                .unwrap_or(defaults.llm_prompt_caching_enabled),
             search_mode: doc
                 .get_str("search_mode")
                 .map(|s| s.to_string())
@@ -1086,6 +1100,7 @@ impl Store {
                     "batch_timeout_hours": settings.batch_timeout_hours as i64,
                     "llm_price_per_million_input_tokens": settings.llm_price_per_million_input_tokens,
                     "llm_price_per_million_output_tokens": settings.llm_price_per_million_output_tokens,
+                    "llm_prompt_caching_enabled": settings.llm_prompt_caching_enabled,
                     "search_mode": &settings.search_mode,
                     "semantic_min_similarity": settings.semantic_min_similarity,
                     "keyword_min_score": settings.keyword_min_score,

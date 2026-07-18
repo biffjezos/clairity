@@ -565,7 +565,13 @@ pub async fn analyze_handler(
         document_types: settings.document_types.clone(),
         ..request.analysis.clone()
     };
-    let outcome = match pipeline::run_analysis(&state.config.llm, &cleaned_document, &analysis_config).await
+    let outcome = match pipeline::run_analysis(
+        &state.config.llm,
+        &cleaned_document,
+        &analysis_config,
+        settings.llm_prompt_caching_enabled,
+    )
+    .await
     {
         Ok(outcome) => outcome,
         Err(e) => {

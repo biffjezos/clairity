@@ -132,6 +132,33 @@ impl PromptBuilder {
         }
     }
 
+    /// Byte length of the cacheable prefix `build_prompt` produces before
+    /// per-document content begins (schema + instructions, and the filter
+    /// step when two-step filtering is enabled) - wholly determined by
+    /// `config`, never by the document itself, so it's safe to compute
+    /// ahead of a specific document. Used to mark that prefix as cacheable
+    /// (see `Settings.llm_prompt_caching_enabled`,
+    /// `llm::LlmBackend::analyze`'s `cache_boundary` parameter).
+    pub fn cache_boundary(&self, config: &AnalysisConfig) -> usize {
+        if let Some(filter) = &config.filter {
+            if filter.enabled {
+                return format!(
+                    "{}\n{}\n{}\n",
+                    self.build_filter_step(&filter.types, &filter.topics),
+                    self.build_schema_section(config),
+                    self.build_instructions_section(config)
+                )
+                .len();
+            }
+        }
+        format!(
+            "{}\n{}\n",
+            self.build_schema_section(config),
+            self.build_instructions_section(config)
+        )
+        .len()
+    }
+
     /// Filter the schema to only include requested fields.
     #[allow(unused)]
     fn filter_schema_by_fields(&self, fields: &[FieldType]) -> String {
@@ -149,5 +176,53 @@ impl PromptBuilder {
         } else {
             templates::INSTRUCTIONS.to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{Document, FilterConfig};
+
+    fn document_with_marker() -> Document {
+        Document {
+            text: "UNIQUE_DOCUMENT_MARKER_TEXT".to_string(),
+            url: None,
+            format: None,
+            metadata: Default::default(),
+        }
+    }
+
+    #[test]
+    fn cache_boundary_matches_the_static_prefix_length_of_the_standard_prompt() {
+        let builder = PromptBuilder::new();
+        let config = AnalysisConfig::default();
+        let doc = document_with_marker();
+
+        let prompt = builder.build_prompt(&doc, &config);
+        let boundary = builder.cache_boundary(&config);
+
+        assert_eq!(&prompt[boundary..], doc.text);
+    }
+
+    #[test]
+    fn cache_boundary_matches_the_static_prefix_length_of_the_filtered_prompt() {
+        let builder = PromptBuilder::new();
+        let config = AnalysisConfig {
+            filter: Some(FilterConfig {
+                enabled: true,
+                types: vec!["article".to_string()],
+                topics: vec!["technology".to_string()],
+            }),
+            ..AnalysisConfig::default()
+        };
+        let doc = document_with_marker();
+
+        let prompt = builder.build_prompt(&doc, &config);
+        let boundary = builder.cache_boundary(&config);
+
+        // The filtered path only sends a short preview, not the full text -
+        // still enough to confirm the prefix lengths line up exactly.
+        assert_eq!(&prompt[boundary..], &doc.text[..prompt.len() - boundary]);
     }
 }

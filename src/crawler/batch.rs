@@ -33,6 +33,11 @@ pub struct PendingPage {
     /// (e.g. `document_types`) can't produce a mismatched prompt/schema
     /// pair between submission and result parsing.
     pub prompt: String,
+    /// See `llm::LlmBackend::analyze`'s `cache_boundary` parameter - `None`
+    /// unless `Settings.llm_prompt_caching_enabled` was on when this page
+    /// was buffered. Captured alongside `prompt` for the same
+    /// no-mid-buffer-drift reason.
+    pub cache_boundary: Option<usize>,
     pub queued_at: DateTime<Utc>,
 }
 
@@ -150,6 +155,7 @@ mod tests {
             word_count: 100,
             from_priority: false,
             prompt: "prompt".to_string(),
+            cache_boundary: None,
             queued_at: Utc::now(),
         }
     }
