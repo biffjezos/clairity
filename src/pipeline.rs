@@ -395,10 +395,12 @@ pub(crate) fn weighted_quality_score(analysis: &DocumentAnalysis, settings: &cra
 /// Map a `weighted_quality_score` to `0.0..1.0`, using the min/max that
 /// score could theoretically reach given the *current* weights - a
 /// generalization of the old fixed `-2.0..3.0` mapping this replaces (which
-/// is exactly what this produces under the default weights: the five
-/// original dimensions at `1.0`, the two opt-in ones at `0.0`). The three
-/// positive dimensions (answer/evidence/solving) each range `0.0..1.0`; the
-/// four penalty dimensions (unanswered/unsupported/limitations/warnings)
+/// is what this produces when every weight is `1.0`, the flat-sum case).
+/// The default weights aren't flat (see `Settings::ranking_weight_*`), so
+/// the achievable range - and this function's output for the same
+/// `weighted_score` - moves with them. The three positive dimensions
+/// (answer/evidence/solving) each range `0.0..1.0`; the four penalty
+/// dimensions (unanswered/unsupported/limitations/warnings)
 /// each range `-1.0..0.0` - so the achievable max is the sum of the
 /// positive-dimension weights (each maxed out, penalties at zero) and the
 /// achievable min is the negative sum of the penalty-dimension weights
@@ -630,18 +632,28 @@ mod hybrid_search_tests {
     }
 
     #[test]
-    fn weighted_quality_norm_maps_default_weights_range_to_unit_interval() {
+    fn weighted_quality_norm_maps_achievable_range_to_unit_interval() {
+        // Derived from the settings rather than hardcoded, so this doesn't
+        // silently stop testing anything real if the default weights change.
         let settings = crate::db::Settings::default();
-        assert_eq!(weighted_quality_norm(-2.0, &settings), 0.0);
-        assert_eq!(weighted_quality_norm(3.0, &settings), 1.0);
-        assert!((weighted_quality_norm(0.5, &settings) - 0.5).abs() < 1e-9);
+        let max_possible = settings.ranking_weight_answer_quality
+            + settings.ranking_weight_evidence_quality
+            + settings.ranking_weight_solving_quality;
+        let min_possible = -(settings.ranking_weight_unanswered_penalty
+            + settings.ranking_weight_unsupported_claims_penalty
+            + settings.ranking_weight_limitations
+            + settings.ranking_weight_warnings);
+        assert_eq!(weighted_quality_norm(min_possible, &settings), 0.0);
+        assert_eq!(weighted_quality_norm(max_possible, &settings), 1.0);
+        let midpoint = (min_possible + max_possible) / 2.0;
+        assert!((weighted_quality_norm(midpoint, &settings) - 0.5).abs() < 1e-9);
     }
 
     #[test]
     fn weighted_quality_norm_clamps_outside_the_achievable_range() {
         let settings = crate::db::Settings::default();
-        assert_eq!(weighted_quality_norm(-10.0, &settings), 0.0);
-        assert_eq!(weighted_quality_norm(10.0, &settings), 1.0);
+        assert_eq!(weighted_quality_norm(-100.0, &settings), 0.0);
+        assert_eq!(weighted_quality_norm(100.0, &settings), 1.0);
     }
 
     #[test]

@@ -438,7 +438,9 @@ mod tests {
         let settings = crate::db::Settings::default();
         let score = build_admin_score(&scored_page(quality), "combined", &settings).unwrap();
         assert_eq!(score.relevance_score, "0.0164");
-        assert_eq!(score.quality_combined, Some("1.00".to_string()));
+        // 0.5 * answer weight (1.0) + 0.5 * evidence weight (1.5) = 1.25 -
+        // the default weights aren't flat, see Settings::ranking_weight_*.
+        assert_eq!(score.quality_combined, Some("1.25".to_string()));
         assert!(score.quality_dimensions.is_none());
     }
 
