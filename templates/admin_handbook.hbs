@@ -195,9 +195,14 @@
           shared with one item deep in a `claims` list - not the title, not a real topical match - still
           counted as "found," which is what let an unrelated query surface confident results. Unlike
           cosine similarity's fixed <code>-1.0..1.0</code> scale, MongoDB's `textScore` has no universal
-          range - it depends on term frequency and field length, so this default (<code>1.0</code>) is a
-          reasoned starting point, not a normalized threshold. Watch the "keyword score" badge in the
-          score display and adjust. <code>0.0</code> disables filtering entirely.
+          range - it depends on term frequency and field length, so this default (<code>5.0</code>) is
+          calibrated from a real observed gap, not a normalized threshold: genuinely relevant matches
+          scored <code>8.5..15.3</code> on one production corpus, incidental-word-only matches scored
+          <code>2.9..3.4</code> - both well clear of the original <code>1.0</code> default, which still let
+          those incidental matches through. Watch the "keyword score" badge in the score display and
+          adjust for your own corpus. <code>0.0</code> disables filtering entirely. A code-level default
+          only applies to a fresh settings document - if you've already saved search settings once, raise
+          this here directly rather than waiting on a redeploy.
         </p>
 
         <h6 id="search-quality-boost" class="mt-3">Quality ranking boost</h6>
