@@ -132,6 +132,42 @@
             scraped and queued too.</li>
         </ul>
 
+        <h6 id="crawler-near-duplicates" class="mt-3">Near-duplicate detection</h6>
+        <p class="hero-tagline small">
+          Checked once a page's analysis is complete, before it's stored - if flagged, it's downgraded from
+          <code>indexed</code> to <code>link_only</code> (still stored and crawled through for its links,
+          never a search result), the same treatment as thin/oversized content. This is a *prevention* gate
+          at index time, distinct from the duplicate-scan action on <code>/admin/corpus</code>, which finds
+          and cleans up duplicates already sitting in the corpus.
+        </p>
+        <ul class="hero-tagline small">
+          <li><strong>Off</strong> (default) - no check.</li>
+          <li><strong>Embeddings</strong> - embeds the new page and compares it against the nearest
+            already-indexed page in Qdrant; flags it if that similarity clears the threshold below.
+            Requires semantic search to be configured - a no-op otherwise. Catches pages whose *content*
+            converges on something already indexed even from a completely different URL (e.g. the same
+            book summarized on three different listicle pages) - the case that motivated adding this at
+            all. Costs one Voyage embedding call per page checked, on top of the one already spent when the
+            page is actually indexed.</li>
+          <li><strong>LLM</strong> - trusts a field the LLM itself judges during the same analysis call
+            that already runs for every page (<code>is_aggregator</code> - "is this a listicle/roundup
+            entry, not a standalone piece"). The corresponding prompt section is only ever sent when this
+            mode (or "Both") is selected - not unconditionally - so choosing "Off" or "Embeddings" costs
+            nothing extra in the prompt. Weaker at catching the exact "same book, three URLs" case than
+            embeddings (the LLM only sees the one excerpt it was given, not its siblings), but catches a
+            different thing: a listicle whose individual items *aren't* duplicates of each other, which
+            embeddings similarity wouldn't flag at all.</li>
+          <li><strong>Both</strong> - either check downgrades the page.</li>
+        </ul>
+        <p class="hero-tagline small mb-0">
+          Minimum similarity only matters for "Embeddings"/"Both". Deliberately much stricter than
+          <a href="/admin/search#search-similarity">minimum semantic similarity</a> (which asks "is this
+          related to the query at all") - this asks "is this essentially the same content as something we
+          already have," so <code>0.95</code> is a reasoned starting point closer to <code>1.0</code> than
+          to that setting's <code>0.4</code>. Watch actual near-duplicate pairs found via the
+          <code>/admin/corpus</code> duplicate scan and adjust.
+        </p>
+
         <h6 id="crawler-exclusions" class="mt-3">Crawl exclusions</h6>
         <p class="hero-tagline small mb-0">
           Any candidate URL containing one of these (case-insensitive) is never queued for crawling -

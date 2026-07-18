@@ -82,6 +82,17 @@ pub struct DocumentAnalysis {
     /// queue), but are excluded from search results and topic browsing.
     #[serde(default)]
     pub is_overview_page: Option<bool>,
+    /// True if this page reads as one entry pulled from a larger listicle/
+    /// roundup/directory of many similar items, rather than a genuinely
+    /// standalone piece - see `Settings.near_duplicate_detection`. Only
+    /// ever populated by the LLM when that setting is `"llm"`/`"both"` at
+    /// analysis time (see `AnalysisConfig::detect_aggregator_pages`) -
+    /// `None` otherwise, including for every page analyzed before this
+    /// field existed. Distinct from `is_overview_page`: an aggregator page
+    /// can have substantial text of its own, it's just fundamentally about
+    /// many things instead of one.
+    #[serde(default)]
+    pub is_aggregator: Option<bool>,
 
     // Core Q&A and Problem-Solving Fields
     /// Questions raised (explicit or implicit).

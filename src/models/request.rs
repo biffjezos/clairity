@@ -52,6 +52,16 @@ pub struct AnalysisConfig {
     /// Enable two-step filtering (type/topic check).
     #[serde(default)]
     pub filter: Option<FilterConfig>,
+    /// Ask the LLM to also judge whether the document is a listicle/
+    /// roundup/directory aggregating many things rather than a focused
+    /// piece (see `DocumentAnalysis::is_aggregator`) - `false` by default.
+    /// Deliberately opt-in per request/config rather than always-on: the
+    /// crawler/`analyze_handler` set this from `Settings.
+    /// near_duplicate_detection` (only true for `"llm"`/`"both"`), so the
+    /// extra prompt section is only ever sent when that setting actually
+    /// calls for it - see `prompt::PromptBuilder`.
+    #[serde(default)]
+    pub detect_aggregator_pages: bool,
 }
 
 impl Default for AnalysisConfig {
@@ -60,6 +70,7 @@ impl Default for AnalysisConfig {
             fields: None,
             output_format: default_output_format(),
             filter: None,
+            detect_aggregator_pages: false,
         }
     }
 }

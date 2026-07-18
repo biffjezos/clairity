@@ -423,9 +423,11 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     // backend when configured, falling back to the same backend
     // /api/analyze uses when it isn't - see `AppConfig.llm_index`.
     let llm_config = state.config.llm_index.as_ref().unwrap_or(&state.config.llm);
-    let outcome = match pipeline::run_analysis(llm_config, &cleaned_document, &AnalysisConfig::default())
-        .await
-    {
+    let analysis_config = AnalysisConfig {
+        detect_aggregator_pages: matches!(settings.near_duplicate_detection.as_str(), "llm" | "both"),
+        ..Default::default()
+    };
+    let outcome = match pipeline::run_analysis(llm_config, &cleaned_document, &analysis_config).await {
         Ok(o) => o,
         Err(e) => {
             tracing::warn!("Failed to analyze {}: {}", url, e);
@@ -447,13 +449,17 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     }
     state.events.push(url.as_str(), "received analysis", None);
 
-    let page = StoredPage::from_analysis(
+    let mut page = StoredPage::from_analysis(
         canonical_url.clone(),
         outcome.parsed,
         fetched.links.internal.clone(),
         fetched.links.external.clone(),
         &settings,
     );
+    if let Some(reason) = pipeline::near_duplicate_reason(state.semantic.as_ref(), &page, &settings).await {
+        state.events.push(url.as_str(), "downgraded: near-duplicate", Some(reason));
+        page.status = crate::db::STATUS_LINK_ONLY.to_string();
+    }
     db.upsert(&page).await?;
     state.stats.pages_indexed.fetch_add(1, Ordering::Relaxed);
     state.events.push(url.as_str(), "stored in db", None);

@@ -484,6 +484,38 @@ pub struct Settings {
     /// external links are scraped and queued too (mirrors
     /// `priority_seed_mode`'s `"seed_and_all_links"` naming).
     pub crawl_link_mode: String,
+    /// How the crawler/`analyze_handler` detect an unwanted repeat of
+    /// something already in the corpus at index time, downgrading it to
+    /// `link_only` instead of `indexed` if so (see
+    /// `pipeline::near_duplicate_reason`) - separate from, and cheaper
+    /// than, actually deleting duplicates after the fact (see
+    /// `/admin/corpus`'s duplicate scan).
+    ///
+    /// `"off"` (the default): no check, today's original behavior.
+    /// `"embeddings"`: embeds the new page and compares it against the
+    /// nearest existing vector in Qdrant (requires semantic search to be
+    /// configured - a no-op otherwise) - catches pages whose *content*
+    /// converges on something already indexed, even from a completely
+    /// different URL (e.g. the same book summarized on three different
+    /// listicle pages). `"llm"`: trusts a field the LLM itself judges
+    /// during analysis (`DocumentAnalysis::is_aggregator` - "is this a
+    /// listicle/roundup entry, not a standalone piece") - the prompt
+    /// section for this is only ever sent to the LLM when this mode (or
+    /// `"both"`) is active, not unconditionally (see
+    /// `AnalysisConfig::detect_aggregator_pages`). `"both"`: either check
+    /// downgrades the page.
+    pub near_duplicate_detection: String,
+    /// Minimum Qdrant cosine similarity (roughly `-1.0..1.0`) to the
+    /// *nearest* already-indexed page before `near_duplicate_detection`'s
+    /// `"embeddings"`/`"both"` modes treat a new page as a repeat. Only
+    /// matters while one of those modes is active. Deliberately much
+    /// stricter than `semantic_min_similarity` (which asks "is this
+    /// related to the query at all") - this is asking "is this
+    /// *essentially the same content* as something we already have,", so
+    /// `0.95` is a reasoned starting point closer to 1.0 than to
+    /// `semantic_min_similarity`'s `0.4`. Watch actual near-duplicate pairs
+    /// found via `/admin/corpus`'s duplicate scan and adjust.
+    pub near_duplicate_similarity_threshold: f64,
     /// If non-empty, `pipeline::hybrid_search` only returns pages whose
     /// `type` is in this list (compared case-insensitively) - e.g. narrow
     /// search results to just `"blog"` while the corpus keeps everything
@@ -596,6 +628,8 @@ impl Default for Settings {
             crawler_paused: false,
             priority_seed_mode: "off".to_string(),
             crawl_link_mode: "off".to_string(),
+            near_duplicate_detection: "off".to_string(),
+            near_duplicate_similarity_threshold: 0.95,
             search_focus_types: Vec::new(),
             search_focus_topics: Vec::new(),
             admin_score_display: "off".to_string(),
@@ -801,6 +835,13 @@ impl Store {
                 .get_str("crawl_link_mode")
                 .map(|s| s.to_string())
                 .unwrap_or(defaults.crawl_link_mode),
+            near_duplicate_detection: doc
+                .get_str("near_duplicate_detection")
+                .map(|s| s.to_string())
+                .unwrap_or(defaults.near_duplicate_detection),
+            near_duplicate_similarity_threshold: doc
+                .get_f64("near_duplicate_similarity_threshold")
+                .unwrap_or(defaults.near_duplicate_similarity_threshold),
             search_focus_types,
             search_focus_topics,
             admin_score_display: doc
@@ -857,6 +898,8 @@ impl Store {
                     "crawler_paused": settings.crawler_paused,
                     "priority_seed_mode": &settings.priority_seed_mode,
                     "crawl_link_mode": &settings.crawl_link_mode,
+                    "near_duplicate_detection": &settings.near_duplicate_detection,
+                    "near_duplicate_similarity_threshold": settings.near_duplicate_similarity_threshold,
                     "search_focus_types": settings.search_focus_types.join(", "),
                     "search_focus_topics": settings.search_focus_topics.join(", "),
                     "admin_score_display": &settings.admin_score_display,
@@ -1140,6 +1183,31 @@ impl Store {
 
     /// List indexed pages, most recently fetched first. Unlike `search`,
     /// this doesn't require a text query - it's a plain overview/browse.
+    /// Every indexed (searchable) page's URL - a narrow projection, so this
+    /// stays cheap even on a large corpus. Used by the near-duplicate
+    /// corpus scan (`pipeline::find_near_duplicate_clusters`), which only
+    /// needs URLs to look up in Qdrant, not full documents.
+    pub async fn indexed_urls(&self) -> Result<Vec<String>, String> {
+        let raw: Collection<mongodb::bson::Document> = self.pages.clone_with_type();
+        let mut cursor = raw
+            .find(doc! { "status": STATUS_INDEXED })
+            .projection(doc! { "url": 1, "_id": 0 })
+            .await
+            .map_err(|e| format!("Failed to fetch indexed URLs: {}", e))?;
+
+        let mut urls = Vec::new();
+        while let Some(doc) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read indexed URLs: {}", e))?
+        {
+            if let Ok(url) = doc.get_str("url") {
+                urls.push(url.to_string());
+            }
+        }
+        Ok(urls)
+    }
+
     pub async fn list_pages(&self, limit: i64, skip: u64) -> Result<Vec<StoredPage>, String> {
         let mut cursor = self
             .pages

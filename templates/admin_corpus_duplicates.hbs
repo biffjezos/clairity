@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clairity — Admin Corpus Duplicates</title>
+  <link href="/static/bootstrap.min.css?v={{git_commit}}" rel="stylesheet">
+  <link href="/static/style.css?v={{git_commit}}" rel="stylesheet">
+</head>
+<body class="d-flex flex-column min-vh-100">
+
+  <header>
+    <nav class="navbar navbar-expand-md">
+      <div class="container">
+        <a class="navbar-brand" href="/">CLAIRITY</a>
+        <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#adminNav"
+                aria-controls="adminNav" aria-expanded="false" aria-label="Toggle navigation">
+          <span class="navbar-toggler-icon"></span>
+        </button>
+        <div class="collapse navbar-collapse" id="adminNav">
+          <ul class="navbar-nav ms-md-auto">
+            <li class="nav-item"><a href="/admin" class="nav-link hero-tagline">overview</a></li>
+            <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawler</a></li>
+            <li class="nav-item"><a href="/admin/search" class="nav-link hero-tagline">search</a></li>
+            <li class="nav-item"><a href="/admin/corpus" class="nav-link hero-tagline">corpus</a></li>
+            <li class="nav-item"><a href="/admin/settings/ui" class="nav-link hero-tagline">ui</a></li>
+            <li class="nav-item"><a href="/admin/handbook" class="nav-link hero-tagline">handbook</a></li>
+            <li class="nav-item"><a href="/admin/logout" class="nav-link hero-tagline">log out</a></li>
+          </ul>
+        </div>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container py-4 flex-grow-1">
+
+    <div class="d-flex justify-content-between align-items-center mb-4">
+      <h5 class="mb-0">Corpus — Near-duplicates</h5>
+      <a href="/admin/corpus" class="hero-tagline small">← back to corpus</a>
+    </div>
+
+    {{#unless db_configured}}
+      <div class="card"><div class="card-body">
+        <p class="hero-tagline mb-0">Database not configured.</p>
+      </div></div>
+    {{else if scan_error}}
+      <div class="card"><div class="card-body">
+        <p class="hero-tagline mb-0">Scan failed: {{scan_error}}</p>
+      </div></div>
+    {{else}}
+
+      {{#unless semantic_configured}}
+        <div class="card mb-4"><div class="card-body">
+          <p class="hero-tagline small mb-0">
+            Semantic search isn't configured, so there's nothing to scan - this page compares each
+            indexed page's existing embedding against every other, and no embeddings exist without it.
+          </p>
+        </div></div>
+      {{else}}
+
+        <p class="hero-tagline small mb-4">
+          A one-time scan of the already-indexed corpus for pairs whose embeddings are at or above
+          <code>{{threshold}}</code> cosine similarity (see <code>near_duplicate_similarity_threshold</code>
+          on <a href="/admin/crawler">the crawler page</a>) - run fresh on every visit, not cached. This
+          finds duplicates already in the corpus; it doesn't prevent new ones (see
+          <a href="/admin/handbook#crawler-near-duplicates">near-duplicate detection</a> for the at-crawl-
+          time gate that does).
+        </p>
+
+        <div class="card mb-4">
+          <div class="card-body">
+            <h6 class="card-subtitle mb-3">{{pair_count}} pair(s) found</h6>
+            {{#if pairs}}
+              <div class="table-responsive">
+                <table class="table table-sm align-middle mb-0">
+                  <thead>
+                    <tr class="hero-tagline small">
+                      <th>Pair</th>
+                      <th class="text-end">Similarity</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {{#each pairs}}
+                      <tr>
+                        <td>
+                          <div class="result-url">{{this.url_a}}</div>
+                          <div class="result-url">{{this.url_b}}</div>
+                        </td>
+                        <td class="text-end">{{this.similarity}}</td>
+                        <td class="text-end">
+                          <form method="post" action="/api/admin/corpus/delete-url-pattern"
+                                onsubmit="return confirm('Delete this page? This cannot be undone.');"
+                                class="mb-1">
+                            <input type="hidden" name="pattern" value="{{this.url_a}}">
+                            <button class="btn btn-outline-danger btn-sm" type="submit">Delete A</button>
+                          </form>
+                          <form method="post" action="/api/admin/corpus/delete-url-pattern"
+                                onsubmit="return confirm('Delete this page? This cannot be undone.');">
+                            <input type="hidden" name="pattern" value="{{this.url_b}}">
+                            <button class="btn btn-outline-danger btn-sm" type="submit">Delete B</button>
+                          </form>
+                        </td>
+                      </tr>
+                    {{/each}}
+                  </tbody>
+                </table>
+              </div>
+              <p class="hero-tagline small mb-0 mt-3">
+                Deleting uses the same "delete by URL pattern" action as the corpus page - it also excludes
+                the exact URL from future crawls.
+              </p>
+            {{else}}
+              <p class="hero-tagline small mb-0">No near-duplicate pairs found at this threshold.</p>
+            {{/if}}
+          </div>
+        </div>
+
+      {{/unless}}
+
+    {{/unless}}
+
+  </main>
+
+  <footer class="container py-4 text-center small">
+    <p class="mb-0">Clairity — admin corpus duplicates <span class="text-muted">· {{git_commit}}</span></p>
+  </footer>
+
+  <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
+</body>
+</html>

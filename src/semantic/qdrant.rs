@@ -94,6 +94,30 @@ struct ScoredPointPayload {
     url: Option<String>,
 }
 
+/// Request body for the point-retrieval API (`POST /points`) - fetches
+/// specific points by ID, unlike `/points/query`'s nearest-neighbor search.
+#[derive(Debug, Serialize)]
+struct RetrievePointsRequest {
+    ids: Vec<u64>,
+    with_vector: bool,
+    with_payload: bool,
+}
+
+/// Unlike the Query API's `{"result": {"points": [...]}}`, point retrieval
+/// returns a flat `{"result": [...]}`.
+#[derive(Debug, Deserialize)]
+struct RetrieveResponse {
+    result: Vec<RetrievedPoint>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RetrievedPoint {
+    #[serde(default)]
+    vector: Option<Vec<f32>>,
+    #[serde(default)]
+    payload: Option<ScoredPointPayload>,
+}
+
 /// Client for a single Qdrant collection holding one vector per indexed
 /// page (a title+summary+claims embedding - see `pipeline::embed_and_index`),
 /// compared by cosine similarity.
@@ -318,6 +342,56 @@ impl QdrantStore {
             .filter_map(|point| {
                 let url = point.payload?.url?;
                 Some((url, point.score))
+            })
+            .collect())
+    }
+
+    /// Batch-retrieve the stored vector for each of `urls` that has one -
+    /// silently omits any URL never embedded (never an error on its own).
+    /// Used by the near-duplicate corpus scan
+    /// (`pipeline::find_near_duplicate_clusters`), which needs each
+    /// already-indexed page's own vector to search its nearest neighbor
+    /// against.
+    pub async fn get_vectors(
+        &self,
+        urls: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<f32>>, String> {
+        if urls.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let request = RetrievePointsRequest {
+            ids: urls.iter().map(|url| point_id(url)).collect(),
+            with_vector: true,
+            with_payload: true,
+        };
+        let response = self
+            .client
+            .post(format!("{}/points", self.collection_url()))
+            .header("api-key", &self.api_key)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|e| format!("Qdrant retrieve request failed: {}", e))?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read Qdrant retrieve response body: {}", e))?;
+        if !status.is_success() {
+            return Err(format!("Qdrant retrieve HTTP {}: {}", status, body));
+        }
+
+        let parsed: RetrieveResponse = serde_json::from_str(&body)
+            .map_err(|e| format!("Failed to parse Qdrant retrieve response: {} - body: {:?}", e, body))?;
+
+        Ok(parsed
+            .result
+            .into_iter()
+            .filter_map(|point| {
+                let url = point.payload?.url?;
+                let vector = point.vector?;
+                Some((url, vector))
             })
             .collect())
     }

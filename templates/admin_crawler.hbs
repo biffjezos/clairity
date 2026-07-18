@@ -191,6 +191,47 @@
             <label class="form-check-label hero-tagline small" for="crawl-link-mode-sitemap-all">Sitemap + internal and external links</label>
           </div>
 
+          <hr class="my-3">
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Near-duplicate detection <a href="/admin/handbook#crawler-near-duplicates" class="text-muted">(?)</a>
+            {{#unless env_semantic_search_enabled}}<span class="text-muted">(embeddings modes need semantic search configured)</span>{{/unless}}
+          </label>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="near-dup-off"
+                   name="near_duplicate_detection" value="off"
+                   {{#if near_duplicate_detection_is_off}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="near-dup-off">Off (default)</label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="near-dup-embeddings"
+                   name="near_duplicate_detection" value="embeddings"
+                   {{#if near_duplicate_detection_is_embeddings}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="near-dup-embeddings">Embeddings</label>
+          </div>
+          <div class="form-check">
+            <input type="radio" class="form-check-input" id="near-dup-llm"
+                   name="near_duplicate_detection" value="llm"
+                   {{#if near_duplicate_detection_is_llm}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="near-dup-llm">LLM</label>
+          </div>
+          <div class="form-check mb-2">
+            <input type="radio" class="form-check-input" id="near-dup-both"
+                   name="near_duplicate_detection" value="both"
+                   {{#if near_duplicate_detection_is_both}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="near-dup-both">Both</label>
+          </div>
+          <div class="row g-2 mb-3">
+            <div class="col-6 col-md-3">
+              <label for="near-dup-threshold" class="form-label hero-tagline small mb-1">
+                Min. similarity (embeddings modes)
+              </label>
+              <input type="number" min="-1" max="1" step="0.01" id="near-dup-threshold"
+                     name="near_duplicate_similarity_threshold" class="form-control form-control-sm"
+                     value="{{near_duplicate_similarity_threshold}}">
+            </div>
+          </div>
+
           <button class="btn btn-search btn-sm" type="submit">Save crawler settings</button>
         </form>
       </div>

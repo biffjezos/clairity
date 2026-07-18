@@ -72,6 +72,7 @@ fn test_prompt_builder() {
         fields: None,
         output_format: "json".to_string(),
         filter: None,
+        detect_aggregator_pages: false,
     };
 
     let prompt = prompt_builder.build_prompt(&doc, &config);

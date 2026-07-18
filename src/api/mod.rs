@@ -18,8 +18,8 @@ use crate::crawler::sitemap::SitemapCache;
 use crate::crawler::{CrawlQueue, PriorityQueue, VerifyQueue};
 use crate::db::Store;
 use admin::{
-    add_exclusion_handler, admin_corpus_handler, admin_crawler_handler,
-    admin_events_stream_handler, admin_handbook_handler, admin_login_handler,
+    add_exclusion_handler, admin_corpus_duplicates_handler, admin_corpus_handler,
+    admin_crawler_handler, admin_events_stream_handler, admin_handbook_handler, admin_login_handler,
     admin_login_page_handler, admin_logout_handler, admin_overview_handler,
     admin_search_handler, admin_settings_handler, admin_settings_ui_handler,
     backfill_embeddings_handler, delete_all_pages_handler, delete_domain_handler,
@@ -107,6 +107,12 @@ pub fn build_state(
         .expect("Failed to register admin_corpus.hbs template");
     templates
         .register_template_string(
+            "admin_corpus_duplicates",
+            include_str!("../../templates/admin_corpus_duplicates.hbs"),
+        )
+        .expect("Failed to register admin_corpus_duplicates.hbs template");
+    templates
+        .register_template_string(
             "admin_crawler",
             include_str!("../../templates/admin_crawler.hbs"),
         )
@@ -192,6 +198,7 @@ pub fn create_router(state: SharedState) -> Router {
         .route("/admin/search", axum::routing::get(admin_search_handler))
         .route("/admin/handbook", axum::routing::get(admin_handbook_handler))
         .route("/admin/corpus", axum::routing::get(admin_corpus_handler))
+        .route("/admin/corpus/duplicates", axum::routing::get(admin_corpus_duplicates_handler))
         .route("/admin/settings/ui", axum::routing::get(admin_settings_ui_handler))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
