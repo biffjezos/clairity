@@ -91,8 +91,11 @@
                 <p class="hero-tagline small mb-0">No indexed pages yet.</p>
               {{/if}}
               <p class="hero-tagline small mb-0 mt-2">
-                Buckets over <code>Quality::total()</code>'s -2..3 range. Use this alongside the
-                "delete low-quality pages" action below to gauge where a threshold would land.
+                Quintiles - each bucket holds roughly a fifth of your indexed pages, labeled by its
+                actual <code>Quality::total()</code> range (not fixed cutoffs), so a tightly-clustered
+                corpus still shows structure instead of piling into one or two buckets. Use this
+                alongside the "delete low-quality pages" action below to gauge where a threshold would
+                land.
               </p>
             </div>
           </div>
