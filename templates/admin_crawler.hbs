@@ -254,6 +254,45 @@
 
     <div class="card mb-4">
       <div class="card-body">
+        <h6 class="card-subtitle mb-3">
+          LLM providers <a href="/admin/handbook#crawler-llm-providers" class="text-muted">(?)</a>
+          <span class="text-muted">(read-only - set via environment variables, changing these requires a redeploy)</span>
+        </h6>
+        <p class="hero-tagline small">
+          Supported: <strong>OpenAI</strong> (<code>LLM_BACKEND=openai</code>), <strong>Anthropic</strong>
+          (<code>LLM_BACKEND=anthropic</code>), <strong>Mistral</strong> (<code>LLM_BACKEND=mistral</code> -
+          uses Mistral's OpenAI-compatible chat completions API, so it shares the OpenAI backend's code
+          with a different base URL rather than needing its own implementation). There's no
+          <code>LLM_URL</code> variable - each backend's API base URL is fixed in code, only the backend
+          choice, model, and key are configurable.
+        </p>
+
+        <p class="hero-tagline small mb-1"><strong>Interactive analysis</strong> (<code>/api/analyze</code>, always on)</p>
+        <ul class="list-unstyled admin-kv mb-3">
+          <li><span>LLM_BACKEND</span><span>{{llm_backend}} {{#unless env_llm_backend_set}}<span class="text-muted">(default - not set)</span>{{/unless}}</span></li>
+          <li><span>LLM_API_KEY</span><span>{{#if env_llm_api_key_set}}found{{else}}<strong class="text-danger">empty</strong>{{/if}}</span></li>
+          <li><span>LLM_MODEL</span><span>{{llm_model}} {{#unless env_llm_model_set}}<span class="text-muted">(default - not set)</span>{{/unless}}</span></li>
+          <li><span>LLM_TIMEOUT</span><span>{{llm_timeout_secs}}s {{#unless env_llm_timeout_set}}<span class="text-muted">(default - not set)</span>{{/unless}}</span></li>
+        </ul>
+
+        <p class="hero-tagline small mb-1">
+          <strong>Bulk indexing</strong> (background crawler only - optional, cheaper backend)
+        </p>
+        <ul class="list-unstyled admin-kv mb-0">
+          {{#if llm_index_configured}}
+            <li><span>LLM_INDEX_BACKEND</span><span>{{llm_index_backend}} {{#unless env_llm_index_backend_set}}<span class="text-muted">(default - not set)</span>{{/unless}}</span></li>
+            <li><span>LLM_INDEX_API_KEY</span><span>{{#if env_llm_index_api_key_set}}found{{else}}<strong class="text-danger">empty</strong>{{/if}}</span></li>
+            <li><span>LLM_INDEX_MODEL</span><span>{{llm_index_model}} {{#unless env_llm_index_model_set}}<span class="text-muted">(default - not set)</span>{{/unless}}</span></li>
+            <li><span>LLM_INDEX_TIMEOUT</span><span>{{llm_index_timeout_secs}}s {{#unless env_llm_index_timeout_set}}<span class="text-muted">(default - not set)</span>{{/unless}}</span></li>
+          {{else}}
+            <li><span>LLM_INDEX_API_KEY</span><span class="text-muted">not set - crawler reuses the interactive backend above</span></li>
+          {{/if}}
+        </ul>
+      </div>
+    </div>
+
+    <div class="card mb-4">
+      <div class="card-body">
         <h6 class="card-subtitle mb-3">Crawl exclusions</h6>
         <form class="search-form mb-3" action="/api/admin/exclusions" method="post">
           <div class="input-group">
