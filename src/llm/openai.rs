@@ -176,6 +176,11 @@ impl LlmBackend for OpenAiBackend {
         prompt: &str,
         _document: &Document,
         _config: &AnalysisConfig,
+        // OpenAI/Mistral cache matching prompt prefixes automatically on
+        // their end (no request-level opt-in) once a prompt is long enough,
+        // so there's no explicit marker to set here - this backend simply
+        // ignores the boundary, unlike Anthropic's `cache_control`.
+        _cache_boundary: Option<usize>,
     ) -> Result<String, LlmError> {
         let request = OpenAiRequest {
             model: self.model.clone(),

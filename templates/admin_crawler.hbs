@@ -260,8 +260,16 @@
             Document types <a href="/admin/handbook#crawler-document-types" class="text-muted">(?)</a>
           </label>
           <input type="text" id="document-types" name="document_types"
-                 class="form-control form-control-sm" placeholder="e.g. news, blog, tutorial"
+                 class="form-control form-control-sm mb-3" placeholder="e.g. news, blog, tutorial"
                  value="{{document_types}}">
+
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="llm-prompt-caching-enabled"
+                   name="llm_prompt_caching_enabled" value="true" {{#if llm_prompt_caching_enabled}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="llm-prompt-caching-enabled">
+              Prompt caching <a href="/admin/handbook#crawler-prompt-caching" class="text-muted">(?)</a>
+            </label>
+          </div>
         </div>
       </div>
 

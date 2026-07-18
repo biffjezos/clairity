@@ -356,11 +356,14 @@ pub fn parse_analysis_response(response: &str) -> (DocumentAnalysis, Option<Stri
 }
 
 /// Prompt, call the LLM, and parse the response for an already-preprocessed
-/// document (see `preprocess_document`).
+/// document (see `preprocess_document`). `enable_prompt_caching` is
+/// `Settings.llm_prompt_caching_enabled` - see
+/// `prompt::PromptBuilder::cache_boundary`.
 pub async fn run_analysis(
     llm_config: &LlmConfig,
     cleaned_document: &Document,
     analysis_config: &AnalysisConfig,
+    enable_prompt_caching: bool,
 ) -> Result<AnalysisOutcome, String> {
     let backend = create_backend(llm_config)
         .await
@@ -368,9 +371,10 @@ pub async fn run_analysis(
 
     let prompt_builder = PromptBuilder::new();
     let prompt = prompt_builder.build_prompt(cleaned_document, analysis_config);
+    let cache_boundary = enable_prompt_caching.then(|| prompt_builder.cache_boundary(analysis_config));
 
     let response = backend
-        .analyze(&prompt, cleaned_document, analysis_config)
+        .analyze(&prompt, cleaned_document, analysis_config, cache_boundary)
         .await
         .map_err(|e| format!("LLM error: {}", e))?;
 

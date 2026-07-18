@@ -480,6 +480,10 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         ..Default::default()
     };
 
+    let prompt_builder = PromptBuilder::new();
+    let cache_boundary = settings
+        .llm_prompt_caching_enabled
+        .then(|| prompt_builder.cache_boundary(&analysis_config));
     let pending = crate::crawler::batch::PendingPage {
         url: url.clone(),
         canonical_url: canonical_url.clone(),
@@ -487,7 +491,8 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         external_links: fetched.links.external.clone(),
         word_count,
         from_priority,
-        prompt: PromptBuilder::new().build_prompt(&cleaned_document, &analysis_config),
+        prompt: prompt_builder.build_prompt(&cleaned_document, &analysis_config),
+        cache_boundary,
         queued_at: chrono::Utc::now(),
     };
 
@@ -505,7 +510,14 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     }
 
     state.events.push(url.as_str(), "analyzing", None);
-    let outcome = match pipeline::run_analysis(llm_config, &cleaned_document, &analysis_config).await {
+    let outcome = match pipeline::run_analysis(
+        llm_config,
+        &cleaned_document,
+        &analysis_config,
+        settings.llm_prompt_caching_enabled,
+    )
+    .await
+    {
         Ok(o) => Ok(o.raw_response),
         Err(e) => Err(e),
     };
@@ -739,6 +751,7 @@ async fn submit_pending_batch(state: &SharedState, pages: Vec<crate::crawler::ba
         .map(|p| crate::llm::BatchRequest {
             custom_id: p.canonical_url.clone(),
             prompt: p.prompt.clone(),
+            cache_boundary: p.cache_boundary,
         })
         .collect();
 

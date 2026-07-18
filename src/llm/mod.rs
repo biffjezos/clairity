@@ -84,6 +84,9 @@ impl BackendType {
 pub struct BatchRequest {
     pub custom_id: String,
     pub prompt: String,
+    /// See `LlmBackend::analyze`'s `cache_boundary` parameter - `None`
+    /// means send `prompt` uncached, same as before this existed.
+    pub cache_boundary: Option<usize>,
 }
 
 /// Where a submitted batch job currently stands - see
@@ -120,6 +123,12 @@ pub trait LlmBackend: Send + Sync {
     /// * `prompt` - The full prompt to send to the LLM.
     /// * `document` - The document to analyze.
     /// * `config` - Analysis configuration (fields, output format, etc.).
+    /// * `cache_boundary` - Byte offset in `prompt` (see
+    ///   `prompt::PromptBuilder::cache_boundary`) marking the end of the
+    ///   static, cacheable prefix, when `Settings.llm_prompt_caching_enabled`
+    ///   is on. `None` sends `prompt` uncached. Backends that don't support
+    ///   explicit caching (or that cache automatically, like the
+    ///   OpenAI-compatible backend) just ignore this.
     ///
     /// # Returns
     /// The raw LLM response (JSON or TOML string).
@@ -128,6 +137,7 @@ pub trait LlmBackend: Send + Sync {
         prompt: &str,
         document: &Document,
         config: &AnalysisConfig,
+        cache_boundary: Option<usize>,
     ) -> Result<String, LlmError>;
 
     /// Get the backend type.

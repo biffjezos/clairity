@@ -8,13 +8,70 @@ use crate::models::{AnalysisConfig, Document};
 
 use super::{BackendType, BatchRequest, BatchResult, BatchStatus, LlmBackend, LlmError};
 
-/// A message for the Anthropic API request.
+/// A message for the Anthropic API request. `content` is either a plain
+/// string (the uncached path) or an array of content blocks (the cached
+/// path, where the static prefix block carries `cache_control`) - see
+/// `build_message_content`.
 #[derive(Debug, Serialize)]
 struct RequestMessage {
     /// The role of the message ("user" or "assistant").
     role: String,
     /// The content of the message.
-    content: String,
+    content: MessageContent,
+}
+
+/// See `RequestMessage::content`.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum MessageContent {
+    Text(String),
+    Blocks(Vec<ContentBlockRequest>),
+}
+
+#[derive(Debug, Serialize)]
+struct ContentBlockRequest {
+    #[serde(rename = "type")]
+    block_type: String,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
+}
+
+#[derive(Debug, Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    control_type: String,
+}
+
+/// Build a request message's content, splitting `prompt` at `cache_boundary`
+/// (see `LlmBackend::analyze`) into a cache-marked static block plus an
+/// uncached per-document block when caching is requested, or a single plain
+/// string when it isn't - identical wire format to before prompt caching
+/// existed in the `None` case.
+fn build_message_content(prompt: &str, cache_boundary: Option<usize>) -> MessageContent {
+    match cache_boundary {
+        // A boundary at or past the end of the prompt would leave nothing
+        // to mark as per-document content - fall back to uncached rather
+        // than send a pointless empty block.
+        Some(boundary) if boundary > 0 && boundary < prompt.len() => {
+            let (static_part, dynamic_part) = prompt.split_at(boundary);
+            MessageContent::Blocks(vec![
+                ContentBlockRequest {
+                    block_type: "text".to_string(),
+                    text: static_part.to_string(),
+                    cache_control: Some(CacheControl {
+                        control_type: "ephemeral".to_string(),
+                    }),
+                },
+                ContentBlockRequest {
+                    block_type: "text".to_string(),
+                    text: dynamic_part.to_string(),
+                    cache_control: None,
+                },
+            ])
+        }
+        _ => MessageContent::Text(prompt.to_string()),
+    }
 }
 
 /// Anthropic API request body.
@@ -141,13 +198,14 @@ impl LlmBackend for AnthropicBackend {
         prompt: &str,
         _document: &Document,
         _config: &AnalysisConfig,
+        cache_boundary: Option<usize>,
     ) -> Result<String, LlmError> {
         let request = AnthropicRequest {
             model: self.model.clone(),
             max_tokens: 4096, // Default to a high value for full analysis
             messages: vec![RequestMessage {
                 role: "user".to_string(),
-                content: prompt.to_string(),
+                content: build_message_content(prompt, cache_boundary),
             }],
         };
 
@@ -226,7 +284,7 @@ impl LlmBackend for AnthropicBackend {
                     max_tokens: 4096,
                     messages: vec![RequestMessage {
                         role: "user".to_string(),
-                        content: r.prompt.clone(),
+                        content: build_message_content(&r.prompt, r.cache_boundary),
                     }],
                 },
             })
@@ -351,5 +409,48 @@ impl LlmBackend for AnthropicBackend {
             });
         }
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_message_content_is_plain_text_when_caching_is_disabled() {
+        let content = build_message_content("schema+instructions\ndocument text", None);
+        match content {
+            MessageContent::Text(t) => assert_eq!(t, "schema+instructions\ndocument text"),
+            MessageContent::Blocks(_) => panic!("expected plain text, got content blocks"),
+        }
+    }
+
+    #[test]
+    fn build_message_content_splits_into_a_cached_prefix_and_uncached_suffix() {
+        let prompt = "STATIC PREFIX\nDOCUMENT BODY";
+        let boundary = "STATIC PREFIX\n".len();
+        let content = build_message_content(prompt, Some(boundary));
+        match content {
+            MessageContent::Blocks(blocks) => {
+                assert_eq!(blocks.len(), 2);
+                assert_eq!(blocks[0].text, "STATIC PREFIX\n");
+                assert!(blocks[0].cache_control.is_some());
+                assert_eq!(blocks[1].text, "DOCUMENT BODY");
+                assert!(blocks[1].cache_control.is_none());
+            }
+            MessageContent::Text(_) => panic!("expected content blocks, got plain text"),
+        }
+    }
+
+    #[test]
+    fn build_message_content_falls_back_to_plain_text_for_a_degenerate_boundary() {
+        let prompt = "short prompt";
+        // A boundary at (or past) the prompt's full length would leave no
+        // per-document content to mark as uncached.
+        assert!(matches!(
+            build_message_content(prompt, Some(prompt.len())),
+            MessageContent::Text(_)
+        ));
+        assert!(matches!(build_message_content(prompt, Some(0)), MessageContent::Text(_)));
     }
 }
