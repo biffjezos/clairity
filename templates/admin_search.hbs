@@ -92,7 +92,11 @@
             boost - <code>1.0</code> is its original, unweighted contribution; <code>0.0</code> excludes
             it from ranking entirely (it's still shown on result cards either way, this only affects
             ranking). These are three different kinds of number, grouped below so it's clear which is
-            which.
+            which. The defaults aren't flat <code>1.0</code> across the board - evidence quality and
+            unsupported-claims penalty default higher (<code>1.5</code>) since they're the most direct
+            answer to "is this backed up," solving quality defaults lower (<code>0.75</code>) since it
+            doesn't apply to every document. Tune freely - there's nothing special about these numbers
+            beyond being a reasonable starting point.
           </p>
 
           <div class="row g-2 mb-2">

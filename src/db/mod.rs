@@ -256,33 +256,49 @@ pub struct Settings {
     /// weighted quality score `pipeline::hybrid_search` actually ranks
     /// with (see `pipeline::weighted_quality_score`) - distinct from
     /// `Quality::total()`, the fixed unweighted sum used for corpus-wide
-    /// insight (`/admin/corpus`). Default `1.0` reproduces the original
-    /// unweighted formula; `0.0` excludes this dimension from ranking
-    /// entirely (it's still shown on result cards either way - this only
-    /// controls ranking influence).
+    /// insight (`/admin/corpus`). `1.0` is this dimension's original,
+    /// unweighted contribution; `0.0` excludes it from ranking entirely (it's
+    /// still shown on result cards either way - this only controls ranking
+    /// influence). The *defaults* aren't flat `1.0` across every dimension -
+    /// see each field for why - since the whole point of this feature is to
+    /// let evidence/support matter more than a flat sum would.
     pub ranking_weight_answer_quality: f64,
     /// Same idea as `ranking_weight_answer_quality`, for
-    /// `Quality::evidence_quality`.
+    /// `Quality::evidence_quality`. Defaults higher than most of the other
+    /// dimensions (`1.5`) - directly answers "is this backed by evidence,"
+    /// the concern that motivated adding weights in the first place.
     pub ranking_weight_evidence_quality: f64,
     /// Same idea as `ranking_weight_answer_quality`, for
-    /// `Quality::solving_quality`.
+    /// `Quality::solving_quality`. Defaults lower (`0.75`) - narrower
+    /// applicability than the others, since not every indexed document is
+    /// attempting to solve something.
     pub ranking_weight_solving_quality: f64,
     /// Same idea as `ranking_weight_answer_quality`, for
     /// `Quality::unanswered_penalty`.
     pub ranking_weight_unanswered_penalty: f64,
     /// Same idea as `ranking_weight_answer_quality`, for
-    /// `Quality::unsupported_claims_penalty`.
+    /// `Quality::unsupported_claims_penalty`. Defaults higher (`1.5`), same
+    /// reasoning as `ranking_weight_evidence_quality` - this is the other
+    /// half of "claims without evidence."
     pub ranking_weight_unsupported_claims_penalty: f64,
     /// Weight on a penalty derived from how many limitations the LLM
     /// listed for a document (`DocumentAnalysis::limitations`, see
     /// `pipeline::limitations_penalty`) - not one of `Quality`'s own five
-    /// dimensions. Default `0.0`: excluded from ranking, since it wasn't
-    /// part of the original quality formula - an admin opts in
-    /// deliberately.
+    /// dimensions, and not an LLM judgment at all (see its doc comment).
+    /// Deliberately kept at `0.0` (excluded) by default, not just because
+    /// it's new: listing limitations is often a sign of a careful, honest
+    /// piece of writing, not a defect, so a positive weight here would
+    /// actively penalize the wrong thing for a lot of documents. Turn it on
+    /// only if your corpus's actual usage of `limitations` skews toward
+    /// "the document is shaky" rather than "the author was thorough."
     pub ranking_weight_limitations: f64,
     /// Same idea as `ranking_weight_limitations`, for a penalty derived
     /// from `DocumentAnalysis::meta.warnings` (see
-    /// `pipeline::warnings_penalty`). Default `0.0`, same reasoning.
+    /// `pipeline::warnings_penalty`). Also `0.0` by default, for a
+    /// different reason: `meta.warnings` reflects the LLM's own extraction
+    /// difficulty (an ambiguous byline, a gap it couldn't fill), not the
+    /// document's quality - penalizing on it conflates "hard to analyze"
+    /// with "bad."
     pub ranking_weight_warnings: f64,
     /// Whether the crawler bot's *regular* queue is paused. Mirrors
     /// `CrawlQueue::is_paused`, which is otherwise in-memory only and would
@@ -394,10 +410,10 @@ impl Default for Settings {
             quality_ranking_enabled: true,
             ranking_quality_influence: 0.5,
             ranking_weight_answer_quality: 1.0,
-            ranking_weight_evidence_quality: 1.0,
-            ranking_weight_solving_quality: 1.0,
+            ranking_weight_evidence_quality: 1.5,
+            ranking_weight_solving_quality: 0.75,
             ranking_weight_unanswered_penalty: 1.0,
-            ranking_weight_unsupported_claims_penalty: 1.0,
+            ranking_weight_unsupported_claims_penalty: 1.5,
             ranking_weight_limitations: 0.0,
             ranking_weight_warnings: 0.0,
             crawler_paused: false,
