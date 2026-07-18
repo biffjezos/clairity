@@ -121,10 +121,27 @@ impl QdrantStore {
         format!("{}/collections/{}", self.base_url, self.collection)
     }
 
-    /// Create the collection if it doesn't already exist. A 409 (already
-    /// exists) is treated as success, not an error - this runs on every
-    /// startup.
+    /// Create the collection if it doesn't already exist. Checks first via
+    /// a plain `GET` on the collection - a per-collection read, which an
+    /// API key scoped to just this collection can do - and only calls the
+    /// create endpoint if that says it's missing. Creating a collection is
+    /// a cluster-management operation in Qdrant's permission model
+    /// (requires "global" access on Qdrant Cloud); routine startup on an
+    /// already-existing collection shouldn't need that broader scope just
+    /// because the naive approach (always try to create, treat a 409 as
+    /// success) happens to also work for an unscoped key.
     pub async fn ensure_collection(&self) -> Result<(), String> {
+        let get_response = self
+            .client
+            .get(self.collection_url())
+            .header("api-key", &self.api_key)
+            .send()
+            .await
+            .map_err(|e| format!("Qdrant get-collection request failed: {}", e))?;
+        if get_response.status().is_success() {
+            return Ok(());
+        }
+
         let request = CreateCollectionRequest {
             vectors: VectorParams {
                 size: self.vector_size,
