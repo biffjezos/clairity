@@ -328,6 +328,13 @@ footer {
 }
 
 .admin-kv {
+  // Backing lists are capped server-side (see TOP_TYPES/TOP_TOPICS/
+  // TOP_DOMAINS/TOP_LANGUAGES in admin_corpus_handler), but even a capped
+  // 25-30 row list reads as an oversized card next to its siblings -
+  // scroll within a fixed height instead of growing the card itself.
+  max-height: 320px;
+  overflow-y: auto;
+
   li {
     display: flex;
     justify-content: space-between;

@@ -893,11 +893,14 @@ async fn semantic_candidates(
 ///
 /// `settings.search_mode`: `"keyword_only"` skips the semantic side
 /// entirely (regardless of whether it's configured); `"semantic_only"`
-/// skips the keyword side - *unless* semantic search isn't actually
-/// configured, in which case it falls back to keyword-only rather than
-/// silently returning nothing. Anything else (including the default,
-/// `"hybrid"`) uses both. `settings.quality_ranking_enabled` controls
-/// whether the quality multiplier below is applied at all.
+/// skips the keyword side up front as a performance optimization, but
+/// falls back to a keyword search if that leaves nothing above
+/// `semantic_min_similarity` - whether because semantic search isn't
+/// configured at all, or because it's configured but this particular query
+/// has no close-enough match - so `"semantic_only"` never silently returns
+/// zero results in either case. Anything else (including the default,
+/// `"hybrid"`) uses both up front. `settings.quality_ranking_enabled`
+/// controls whether the quality multiplier below is applied at all.
 /// A search result alongside the score components that produced its rank -
 /// kept separate from `StoredPage` since these are query-time, not a
 /// property of the page itself. Callers that don't care about the
@@ -953,7 +956,7 @@ pub async fn hybrid_search(
     // Already floored by `min_score` inside `Store::text_search` - a
     // substring-fallback result (see `Store::search`) has no `score` at
     // all, which is handled below, not here.
-    let keyword_pages = keyword_result?;
+    let mut keyword_pages = keyword_result?;
 
     // Qdrant's nearest-neighbor search has no concept of "no good match" -
     // it always returns the closest `limit` vectors, however distant. This
@@ -967,6 +970,20 @@ pub async fn hybrid_search(
         .into_iter()
         .filter(|(_, similarity)| *similarity >= min_similarity)
         .collect();
+
+    // `"semantic_only"` skips keyword search up front (see `use_keyword`
+    // above) purely as a performance optimization when semantic search is
+    // configured - but that previously meant a query with nothing above
+    // `semantic_min_similarity` returned zero results outright, silently
+    // contradicting the "never returns zero results" guarantee that
+    // otherwise only covered the *unconfigured*-semantic case. Falling back
+    // to keyword search here, once, closes that gap: `"semantic_only"` now
+    // only truly returns nothing when neither side found anything at all,
+    // same as every other search_mode.
+    if !use_keyword && semantic_candidates.is_empty() {
+        keyword_pages = db.search(query, candidate_limit as i64, settings.keyword_min_score).await?;
+    }
+
     let semantic_similarity_by_url: std::collections::HashMap<String, f32> =
         semantic_candidates.iter().cloned().collect();
 

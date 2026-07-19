@@ -106,6 +106,23 @@ impl BatchQueue {
         self.in_flight.lock().unwrap().push(batch);
     }
 
+    /// Remove any not-yet-submitted pending pages whose URL contains
+    /// `pattern` as a case-insensitive substring - same matching
+    /// `crawler::is_excluded` uses. Used when a new crawl exclusion is
+    /// added, so a domain already sitting in the batch buffer (fetched,
+    /// prompt-built, awaiting submission) doesn't still get analyzed and
+    /// stored just because it beat the exclusion into the buffer.
+    /// Deliberately doesn't touch `in_flight` batches - those are already
+    /// submitted to the provider and can't be recalled. Returns how many
+    /// were removed.
+    pub fn remove_pending_matching(&self, pattern: &str) -> usize {
+        let pattern_lower = pattern.to_lowercase();
+        let mut pending = self.pending.lock().unwrap();
+        let before = pending.len();
+        pending.retain(|p| !p.canonical_url.to_lowercase().contains(&pattern_lower));
+        before - pending.len()
+    }
+
     /// Remove and return every in-flight batch `predicate` matches,
     /// leaving the rest untouched - used to pull out batches that just
     /// completed, or that have timed out.

@@ -128,39 +128,36 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
     // all while this has anything pending, so its contents and order
     // stay completely untouched in the meantime.
     //
-    // Deliberately NOT gated by `paused` or `max_indexed_pages`: pausing
-    // means "don't advance the regular queue," not "don't crawl anything
-    // at all" - a seed added while paused (or while already at the index
-    // cap) should still get crawled without the admin having to remember
-    // to resume/raise the cap and undo it afterward. This check has to
-    // come before the max_indexed_pages gate below, not after - the cap
-    // check used to sit ahead of this block entirely, which silently
-    // blocked every priority seed too the moment the cap was hit (an
-    // otherwise "ignores pause" priority crawl still couldn't start).
-    // Once this queue is empty, the checks below stop things going any
-    // further, so an admin-triggered priority crawl started at/over the
-    // cap still finishes entirely on its own, never spilling into the
-    // regular queue.
-    let priority_batch = state
-        .priority_queue
-        .dequeue_batch(settings.max_concurrent_domains, settings.random_order);
-    if !priority_batch.is_empty() {
-        let handles: Vec<_> = priority_batch
-            .into_iter()
-            .map(|url| {
-                let state = state.clone();
-                let db = db.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = crawl_one(&state, &db, url.clone(), true).await {
-                        tracing::warn!("Crawler tick failed for {} (priority): {}", url, e);
-                    }
+    // Gated by `paused` (unlike an earlier version of this code, which
+    // deliberately let a priority crawl keep running through a pause) -
+    // pause now means every kind of new crawling stops, full stop, no
+    // exception for priority-seeded work. Still NOT gated by
+    // `max_indexed_pages`: a seed added while already at the index cap
+    // should still get crawled without the admin having to remember to
+    // raise the cap and undo it afterward - that's a different kind of
+    // override than pause, and wasn't the source of any confusion here.
+    if !paused {
+        let priority_batch = state
+            .priority_queue
+            .dequeue_batch(settings.max_concurrent_domains, settings.random_order);
+        if !priority_batch.is_empty() {
+            let handles: Vec<_> = priority_batch
+                .into_iter()
+                .map(|url| {
+                    let state = state.clone();
+                    let db = db.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = crawl_one(&state, &db, url.clone(), true).await {
+                            tracing::warn!("Crawler tick failed for {} (priority): {}", url, e);
+                        }
+                    })
                 })
-            })
-            .collect();
-        for handle in handles {
-            let _ = handle.await;
+                .collect();
+            for handle in handles {
+                let _ = handle.await;
+            }
+            return interval_secs;
         }
-        return interval_secs;
     }
 
     let indexed_count = if settings.count_usable_only {
@@ -241,6 +238,15 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
 /// scratch every time some other page links to it again, since a restart
 /// wipes the in-memory seen-list and only an actual DB record survives
 /// that.
+///
+/// `status` is forced to `STATUS_LINK_ONLY` explicitly rather than left to
+/// `StoredPage::from_analysis`'s own derivation, which depends on
+/// `Settings::require_title` - with `require_title` off, a
+/// `DocumentAnalysis::default()` (no title, no anything) would otherwise
+/// derive `STATUS_INDEXED` instead, silently undoing the very skip gate
+/// that called this function. A page reaching here was already judged
+/// unfit for search by the caller (too thin, too link-heavy); nothing
+/// about `require_title` should be able to override that judgment.
 async fn store_pre_analysis_link_only(
     state: &SharedState,
     db: &Store,
@@ -249,13 +255,14 @@ async fn store_pre_analysis_link_only(
     links: &crate::preprocessing::links::LinkSet,
     settings: &crate::db::Settings,
 ) {
-    let page = StoredPage::from_analysis(
+    let mut page = StoredPage::from_analysis(
         canonical_url.to_string(),
         DocumentAnalysis::default(),
         links.internal.clone(),
         links.external.clone(),
         settings,
     );
+    page.status = crate::db::STATUS_LINK_ONLY.to_string();
     match db.upsert(&page).await {
         Ok(()) => state.events.push(url, "stored in db (link_only)", None),
         Err(e) => {

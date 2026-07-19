@@ -383,8 +383,24 @@ pub async fn seed_handler(
 /// `POST /api/admin/exclusions`: add a crawl exclusion pattern (a substring
 /// match against candidate URLs - domain, path segment, or anything else
 /// an admin recognizes as junk not worth crawling). Redirects back to
-/// `/admin` (POST-redirect-GET, so refreshing the result page doesn't
-/// resubmit the form).
+/// `/admin/crawler` (POST-redirect-GET, so refreshing the result page
+/// doesn't resubmit the form) - that's where the exclusions form and list
+/// actually live (see `admin_crawler.hbs`), not `/admin/settings`; the
+/// redirect target here had gone stale since the settings pages were split
+/// into `/admin/crawler`/`/admin/search`/etc., silently landing an admin on
+/// a page with no exclusion list to confirm the add against.
+///
+/// Also purges every already-queued/already-buffered URL matching the new
+/// pattern from the regular queue, the priority queue, and the batch
+/// buffer's not-yet-submitted pages - previously a fresh exclusion only
+/// blocked *future* enqueues, so a domain with a large backlog already
+/// sitting in any of those three (e.g. one discovered and queued from many
+/// other pages' links before the exclusion existed) kept getting fetched
+/// and processed for as long as that backlog took to drain, making the
+/// exclusion look like it was doing nothing. `crawl_one`'s own fetch-time
+/// exclusion check already stopped anything reaching it from actually being
+/// analyzed, but that's cold comfort when the live log is still full of
+/// "fetched page" for a domain you just told it to stop touching.
 pub async fn add_exclusion_handler(
     State(state): State<SharedState>,
     Form(form): Form<ExclusionForm>,
@@ -396,11 +412,26 @@ pub async fn add_exclusion_handler(
                 eprintln!("Failed to add exclusion pattern: {}", e);
             }
         }
+        let removed_queue = state.crawl_queue.remove_matching(pattern);
+        let removed_priority = state.priority_queue.remove_matching(pattern);
+        let removed_batch = state.batch_queue.remove_pending_matching(pattern);
+        let total_removed = removed_queue + removed_priority + removed_batch;
+        if total_removed > 0 {
+            state.events.push(
+                "(admin)",
+                "exclusion added: purged already-queued matches",
+                Some(format!(
+                    "pattern={:?}, {} from regular queue, {} from priority queue, {} from batch buffer",
+                    pattern, removed_queue, removed_priority, removed_batch
+                )),
+            );
+        }
     }
-    Redirect::to("/admin/settings")
+    Redirect::to("/admin/crawler")
 }
 
 /// `POST /api/admin/exclusions/delete`: remove a crawl exclusion pattern.
+/// Same stale-redirect-target fix as `add_exclusion_handler` above.
 pub async fn remove_exclusion_handler(
     State(state): State<SharedState>,
     Form(form): Form<ExclusionForm>,
@@ -410,7 +441,7 @@ pub async fn remove_exclusion_handler(
             eprintln!("Failed to remove exclusion pattern: {}", e);
         }
     }
-    Redirect::to("/admin/settings")
+    Redirect::to("/admin/crawler")
 }
 
 /// `POST /api/admin/index/delete-all`: wipe every indexed page and reset the
@@ -464,10 +495,16 @@ pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl Into
 
     const TOP_DOMAINS: usize = 25;
     const TOP_LANGUAGES: usize = 15;
+    // Unlike domains/languages, types/topics were never capped at all -
+    // by_type/by_topic grew without bound as the LLM assigned more distinct
+    // free-form values over the corpus's lifetime, making these two cards
+    // on /admin/corpus grow indefinitely.
+    const TOP_TYPES: usize = 30;
+    const TOP_TOPICS: usize = 30;
     const STALE_DAYS: i64 = 30;
 
     let stats = db
-        .corpus_stats(TOP_DOMAINS, TOP_LANGUAGES, STALE_DAYS)
+        .corpus_stats(TOP_DOMAINS, TOP_LANGUAGES, TOP_TYPES, TOP_TOPICS, STALE_DAYS)
         .await
         .unwrap_or(crate::db::CorpusStats {
             total: 0,
