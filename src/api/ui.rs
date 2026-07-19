@@ -5,7 +5,7 @@
 
 use axum::{
     extract::{Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse},
 };
 use serde::{Deserialize, Serialize};
@@ -123,6 +123,43 @@ impl QualityBadges {
     }
 }
 
+/// Admin-only score breakdown on a search result card: the three numbers
+/// that together explain why a result landed where it did in the ranking.
+/// Never sent to a regular visitor - only attached when `is_admin_request`
+/// is true, and only for genuine ranked search results (topic/type browsing
+/// has no relevance/overall score to show, since there's no query to rank
+/// against).
+#[derive(Debug, Clone, Serialize)]
+struct AdminScoreView {
+    /// `ScoredPage::relevance_score` - combined keyword/semantic match
+    /// strength, before any quality multiplier.
+    relevance: String,
+    /// `DocumentAnalysis.quality.total()` - the LLM-judged quality sum
+    /// (`-2.0..3.0`), independent of this query.
+    quality: String,
+    /// `ScoredPage::final_score` - what results are actually sorted by;
+    /// equal to `relevance` when `Settings.quality_ranking_enabled` is off.
+    overall: String,
+}
+
+fn build_admin_score(scored: &crate::pipeline::ScoredPage) -> AdminScoreView {
+    AdminScoreView {
+        relevance: format!("{:.4}", scored.relevance_score),
+        quality: format!("{:.2}", scored.page.analysis.quality.total()),
+        overall: format!("{:.4}", scored.final_score),
+    }
+}
+
+/// Whether this request carries a valid admin session cookie - the same
+/// check `middleware::require_admin_auth` makes, but non-blocking: the
+/// public search page renders either way, this only gates whether the
+/// admin-only score badges above are attached to the results.
+fn is_admin_request(state: &SharedState, headers: &HeaderMap) -> bool {
+    crate::admin::session_token_from_cookie(headers)
+        .map(|token| state.admin_sessions.is_valid(&token))
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct UiResult {
     url: String,
@@ -134,6 +171,8 @@ struct UiResult {
     authors: Option<String>,
     detail_sections: Vec<DetailSection>,
     quality_badges: QualityBadges,
+    #[serde(default)]
+    admin_score: Option<AdminScoreView>,
 }
 
 impl From<StoredPage> for UiResult {
@@ -154,6 +193,7 @@ impl From<StoredPage> for UiResult {
             },
             detail_sections: detail_sections(&page.analysis),
             quality_badges: QualityBadges::from_analysis(&page.analysis),
+            admin_score: None,
         }
     }
 }
@@ -244,7 +284,9 @@ pub async fn bootstrap_js_handler() -> impl IntoResponse {
 pub async fn ui_handler(
     State(state): State<SharedState>,
     Query(params): Query<UiQuery>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    let is_admin = is_admin_request(&state, &headers);
     let query = params.q.unwrap_or_default();
     let trimmed = query.trim().to_string();
     let active_topic = params
@@ -300,7 +342,12 @@ pub async fn ui_handler(
                 Ok(scored_pages) => {
                     results = scored_pages
                         .into_iter()
-                        .map(|scored| UiResult::from(scored.page))
+                        .map(|scored| {
+                            let admin_score = is_admin.then(|| build_admin_score(&scored));
+                            let mut result = UiResult::from(scored.page);
+                            result.admin_score = admin_score;
+                            result
+                        })
                         .collect();
                 }
                 Err(e) => eprintln!("UI search failed: {}", e),
@@ -403,6 +450,63 @@ mod tests {
             .register_template_string("index", include_str!("../../templates/index.hbs"))
             .expect("template should register");
         templates
+    }
+
+    fn scored_page(quality: crate::models::Quality) -> crate::pipeline::ScoredPage {
+        use crate::models::DocumentAnalysis;
+        crate::pipeline::ScoredPage {
+            page: StoredPage {
+                url: "https://example.com".to_string(),
+                title: None,
+                summary: None,
+                r#type: None,
+                topic: None,
+                questions: vec![],
+                answers: vec![],
+                claims: vec![],
+                analysis: DocumentAnalysis {
+                    quality,
+                    ..Default::default()
+                },
+                internal_links: vec![],
+                external_links: vec![],
+                fetched_at: chrono::Utc::now(),
+                status: crate::db::STATUS_INDEXED.to_string(),
+                reasoning_model: None,
+                word_count: None,
+                score: None,
+            },
+            relevance_score: 0.0164,
+            final_score: 0.0201,
+            semantic_similarity: None,
+        }
+    }
+
+    #[test]
+    fn build_admin_score_shows_relevance_quality_total_and_overall() {
+        let quality = crate::models::Quality {
+            answer_quality: Some(0.5),
+            evidence_quality: Some(0.5),
+            ..Default::default()
+        };
+        let score = build_admin_score(&scored_page(quality));
+        assert_eq!(score.relevance, "0.0164");
+        assert_eq!(score.quality, "1.00");
+        assert_eq!(score.overall, "0.0201");
+    }
+
+    #[test]
+    fn build_admin_score_quality_is_the_raw_total_not_a_normalized_value() {
+        // Quality::total() is documented as -2.0..3.0, not 0.0..1.0 -
+        // confirm a negative-penalty-heavy page shows its real (negative)
+        // total rather than something clamped/normalized.
+        let quality = crate::models::Quality {
+            unanswered_penalty: Some(-1.0),
+            unsupported_claims_penalty: Some(-1.0),
+            ..Default::default()
+        };
+        let score = build_admin_score(&scored_page(quality));
+        assert_eq!(score.quality, "-2.00");
     }
 
     /// A minimal, valid `UiTemplateData` (empty landing page, default badge
@@ -545,6 +649,7 @@ mod tests {
                     is_paywalled: false,
                     citation_count: None,
                 },
+                admin_score: None,
             }],
             topic_badges: vec![],
             type_badges: vec![],
@@ -607,6 +712,7 @@ mod tests {
                 is_paywalled: false,
                 citation_count: None,
             },
+            admin_score: None,
         }];
 
         let html = registry().render("index", &data).unwrap();
@@ -650,6 +756,7 @@ mod tests {
                 is_paywalled: false,
                 citation_count: None,
             },
+            admin_score: None,
         }];
 
         let html = registry().render("index", &data).unwrap();
