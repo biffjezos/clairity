@@ -106,7 +106,15 @@ fn render_login_page(state: &SharedState, error: bool) -> axum::response::Respon
 
 /// `GET /admin`: a snapshot of database/crawler state, request counters,
 /// recently indexed pages, and recent pipeline events.
-pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl IntoResponse {
+/// The numeric/status fields on `/admin` that change on every crawl tick -
+/// counts, queue lengths, pause state - as opposed to `recent_pages`/
+/// `recent_events`/`git_commit`, which are either page-load-only or already
+/// have their own live update mechanism (the event-log SSE stream). Shared
+/// by the initial page render (`admin_overview_handler`) and the polling
+/// JSON endpoint (`admin_overview_stats_handler`) so the two can't drift -
+/// the whole reason the polling endpoint exists is that this handler's own
+/// numbers used to go stale the moment the page stopped being reloaded.
+async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
     let stats = state.stats.snapshot();
 
     let (
@@ -116,7 +124,6 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         count_usable_only,
         max_indexed_pages,
         batch_processing_enabled,
-        recent_pages,
     ) = if let Some(db) = &state.db {
         let total = db.count().await.unwrap_or(0);
         let usable = db.count_usable().await.unwrap_or(0);
@@ -126,7 +133,6 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         } else {
             state.config.crawler.max_indexed_pages
         };
-        let pages = db.list_pages(10, 0).await.unwrap_or_default();
         (
             true,
             Some(total),
@@ -134,39 +140,12 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
             settings.count_usable_only,
             max_indexed_pages,
             settings.batch_processing_enabled,
-            pages,
         )
     } else {
-        (false, None, None, false, state.config.crawler.max_indexed_pages, false, Vec::new())
+        (false, None, None, false, state.config.crawler.max_indexed_pages, false)
     };
 
-    let recent_pages: Vec<serde_json::Value> = recent_pages
-        .iter()
-        .map(|p| {
-            serde_json::json!({
-                "url": p.url,
-                "title": p.title.clone().unwrap_or_else(|| "Untitled".to_string()),
-                "fetched_at": p.fetched_at.to_rfc3339(),
-                "status": p.status,
-            })
-        })
-        .collect();
-
-    let recent_events: Vec<serde_json::Value> = state
-        .events
-        .recent(50)
-        .iter()
-        .map(|e| {
-            serde_json::json!({
-                "timestamp": e.timestamp.to_rfc3339(),
-                "url": e.url,
-                "step": e.step,
-                "detail": e.detail,
-            })
-        })
-        .collect();
-
-    let data = serde_json::json!({
+    serde_json::json!({
         "db_configured": db_configured,
         "total_document_count": total_document_count,
         "usable_document_count": usable_document_count,
@@ -188,10 +167,46 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         "min_content_words": state.config.crawler.min_content_words,
         "api_auth_enabled": state.config.auth.enabled,
         "stats": stats,
-        "recent_pages": recent_pages,
-        "recent_events": recent_events,
-        "git_commit": state.config.git_commit,
-    });
+    })
+}
+
+pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let mut data = overview_stats_json(&state).await;
+
+    let recent_pages: Vec<serde_json::Value> = if let Some(db) = &state.db {
+        db.list_pages(10, 0).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+    .iter()
+    .map(|p| {
+        serde_json::json!({
+            "url": p.url,
+            "title": p.title.clone().unwrap_or_else(|| "Untitled".to_string()),
+            "fetched_at": p.fetched_at.to_rfc3339(),
+            "status": p.status,
+        })
+    })
+    .collect();
+
+    let recent_events: Vec<serde_json::Value> = state
+        .events
+        .recent(50)
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "timestamp": e.timestamp.to_rfc3339(),
+                "url": e.url,
+                "step": e.step,
+                "detail": e.detail,
+            })
+        })
+        .collect();
+
+    let merged = data.as_object_mut().expect("overview_stats_json always returns an object");
+    merged.insert("recent_pages".to_string(), serde_json::json!(recent_pages));
+    merged.insert("recent_events".to_string(), serde_json::json!(recent_events));
+    merged.insert("git_commit".to_string(), serde_json::json!(state.config.git_commit));
 
     match state.templates.render("admin", &data) {
         Ok(html) => Html(html).into_response(),
@@ -200,6 +215,17 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
+}
+
+/// `GET /api/admin/overview-stats`: the same numeric/status fields as
+/// `/admin`'s initial render, as plain JSON - polled client-side (see
+/// `admin.hbs`) so the overview cards update in place without a full page
+/// reload. Deliberately excludes `recent_pages`/`recent_events` (the event
+/// log already has its own live mechanism via the SSE stream, and repeating
+/// a Mongo `list_pages` query every poll interval for a section that isn't
+/// being live-updated would be wasted work).
+pub async fn admin_overview_stats_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    axum::Json(overview_stats_json(&state).await)
 }
 
 /// `GET /api/admin/events/stream`: a live server-sent-events feed of pipeline
@@ -933,11 +959,44 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
 /// and the per-page dynamic content (never cached, always full price) - see
 /// `prompt::PromptBuilder::cache_boundary` for what "static prefix" means
 /// here.
-fn estimated_batch_cost(settings: &crate::db::Settings) -> Option<String> {
-    if settings.max_content_words == 0 || settings.llm_price_per_million_input_tokens <= 0.0 {
+/// Estimated cost of the next batch submission. Prefers real observed
+/// per-page averages from `stats` once at least one page has actually been
+/// analyzed (`analyze_requests > 0 && llm_prompt_tokens > 0`) - this
+/// deployment's actual prompt overhead, document length, completion
+/// length, and cache hit rate all fold into those averages automatically,
+/// which is more accurate than guessing. The real-data path needs no
+/// separate caching-enabled branch: if caching is off, `llm_cached_tokens`
+/// is simply ~0 in the accumulated stats, and the formula degrades to the
+/// same thing a flat per-token price would give.
+///
+/// Falls back to the synthetic estimate (`max_content_words * 1.3` as an
+/// assumed input-token count, a fixed 500-token output assumption, and a
+/// per-batch cache-split model) when there's nothing real to measure yet -
+/// a fresh deployment, or right after a counter reset.
+fn estimated_batch_cost(settings: &crate::db::Settings, stats: &crate::admin::RequestStatsSnapshot) -> Option<String> {
+    if settings.llm_price_per_million_input_tokens <= 0.0 || settings.batch_size == 0 {
         return None;
     }
 
+    let has_real_data = stats.analyze_requests > 0 && stats.llm_prompt_tokens > 0;
+    if has_real_data {
+        let requests = stats.analyze_requests as f64;
+        let avg_prompt_tokens = stats.llm_prompt_tokens as f64 / requests;
+        let avg_cached_tokens = (stats.llm_cached_tokens as f64 / requests).min(avg_prompt_tokens);
+        let avg_fresh_tokens = avg_prompt_tokens - avg_cached_tokens;
+        let avg_completion_tokens = stats.llm_completion_tokens as f64 / requests;
+
+        let input_cost_per_page = (avg_fresh_tokens + avg_cached_tokens * 0.1) / 1_000_000.0
+            * settings.llm_price_per_million_input_tokens;
+        let output_cost_per_page =
+            avg_completion_tokens / 1_000_000.0 * settings.llm_price_per_million_output_tokens;
+        let total = (input_cost_per_page + output_cost_per_page) * settings.batch_size as f64;
+        return Some(format!("{:.4}", total));
+    }
+
+    if settings.max_content_words == 0 {
+        return None;
+    }
     let input_tokens_per_page = settings.max_content_words as f64 * 1.3;
     let output_tokens_per_page = 500.0_f64;
     let input_cost = if settings.llm_prompt_caching_enabled && settings.batch_size > 0 {
@@ -995,7 +1054,9 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
     let effective_word_allowance =
         pipeline::adaptive_allowance(settings.max_content_words, settings.adaptive_word_pool, usable_document_count);
 
-    let estimated_cost_per_batch = estimated_batch_cost(&settings);
+    let stats_snapshot = state.stats.snapshot();
+    let estimated_cost_per_batch = estimated_batch_cost(&settings, &stats_snapshot);
+    let cost_estimate_uses_real_data = stats_snapshot.analyze_requests > 0 && stats_snapshot.llm_prompt_tokens > 0;
 
     let detect_aggregator_pages = matches!(settings.near_duplicate_detection.as_str(), "llm" | "both");
     let schema_preview = crate::prompt::preview_schema(&settings.document_types, detect_aggregator_pages);
@@ -1057,6 +1118,7 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "llm_price_per_million_input_tokens": settings.llm_price_per_million_input_tokens,
         "llm_price_per_million_output_tokens": settings.llm_price_per_million_output_tokens,
         "estimated_cost_per_batch": estimated_cost_per_batch,
+        "cost_estimate_uses_real_data": cost_estimate_uses_real_data,
         "schema_preview": schema_preview,
         "instructions_preview": instructions_preview,
         "llm_backend": format!("{:?}", state.config.llm.backend_type),
@@ -1493,7 +1555,11 @@ pub async fn update_search_settings_handler(
 }
 
 /// Form body for `POST /api/admin/ui-settings` - which result-card badges
-/// `Settings.show_badge_*` shows to **every visitor**.
+/// `Settings.show_badge_*` shows to **every visitor**. Deliberately
+/// *without* `landing_page_types`/`landing_page_topics` - see
+/// `update_ui_settings_handler` for why those two are parsed separately
+/// from the raw body instead of through this struct (same reason as
+/// `search_focus_types`/`search_focus_topics` on `SearchSettingsForm`).
 #[derive(Debug, Deserialize)]
 pub struct UiSettingsForm {
     #[serde(default)]
@@ -1529,6 +1595,35 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
         crate::db::Settings::default()
     };
 
+    // Candidates for "landing page types/topics" are deliberately fetched
+    // WITH search-focus filtering applied (unlike /admin/search's own
+    // type_options/topic_options, which use an unfiltered Settings on
+    // purpose) - a type/topic search focus already excludes can never be a
+    // landing-page candidate either, so it must not even be selectable
+    // here.
+    const MAX_BADGE_OPTIONS: usize = 300;
+    let (landing_type_options, landing_topic_options) = if let Some(db) = &state.db {
+        let types = db.type_counts(MAX_BADGE_OPTIONS, &settings).await.unwrap_or_default();
+        let topics = db.topic_counts(MAX_BADGE_OPTIONS, &settings).await.unwrap_or_default();
+        let type_options: Vec<serde_json::Value> = types
+            .into_iter()
+            .map(|(name, count)| {
+                let checked = settings.landing_page_types.iter().any(|f| f.eq_ignore_ascii_case(&name));
+                serde_json::json!({ "name": name, "count": count, "checked": checked })
+            })
+            .collect();
+        let topic_options: Vec<serde_json::Value> = topics
+            .into_iter()
+            .map(|(name, count)| {
+                let checked = settings.landing_page_topics.iter().any(|f| f.eq_ignore_ascii_case(&name));
+                serde_json::json!({ "name": name, "count": count, "checked": checked })
+            })
+            .collect();
+        (type_options, topic_options)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
     let data = serde_json::json!({
         "db_configured": state.db.is_some(),
         "show_badge_type": settings.show_badge_type,
@@ -1542,6 +1637,8 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
         "show_badge_citations": settings.show_badge_citations,
         "max_displayed_types": settings.max_displayed_types,
         "max_displayed_topics": settings.max_displayed_topics,
+        "landing_type_options": landing_type_options,
+        "landing_topic_options": landing_topic_options,
         "git_commit": state.config.git_commit,
     });
 
@@ -1557,10 +1654,24 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
 /// `POST /api/admin/ui-settings`: persist this page's subset of runtime
 /// settings - see `update_crawler_settings_handler` on why this
 /// loads-then-overlays instead of building a fresh `Settings` literal.
+/// Takes the raw body rather than an `axum::Form` extractor so
+/// `landing_page_types`/`landing_page_topics` can be pulled out with
+/// `form_values` first (see its doc comment), same pattern as
+/// `update_search_settings_handler`'s `search_focus_types`/`search_focus_topics`.
 pub async fn update_ui_settings_handler(
     State(state): State<SharedState>,
-    Form(form): Form<UiSettingsForm>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
+    let form: UiSettingsForm = match serde_urlencoded::from_bytes(&body) {
+        Ok(form) => form,
+        Err(e) => {
+            eprintln!("Failed to parse UI settings form: {}", e);
+            return (StatusCode::BAD_REQUEST, "Invalid form data").into_response();
+        }
+    };
+    let landing_types = form_values(&body, "landing_page_types");
+    let landing_topics = form_values(&body, "landing_page_topics");
+
     if let Some(db) = &state.db {
         let mut settings = db.load_settings().await.unwrap_or_default();
 
@@ -1575,6 +1686,16 @@ pub async fn update_ui_settings_handler(
         settings.show_badge_citations = form.show_badge_citations;
         settings.max_displayed_types = form.max_displayed_types;
         settings.max_displayed_topics = form.max_displayed_topics;
+        settings.landing_page_types = landing_types
+            .into_iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        settings.landing_page_topics = landing_topics
+            .into_iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
 
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save UI settings: {}", e);
@@ -1583,7 +1704,7 @@ pub async fn update_ui_settings_handler(
                 "(admin)",
                 "UI settings updated",
                 Some(format!(
-                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}, paywall={}, citations={}], max_displayed_types={}, max_displayed_topics={}",
+                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}, paywall={}, citations={}], max_displayed_types={}, max_displayed_topics={}, landing_page_types={:?}, landing_page_topics={:?}",
                     settings.show_badge_type,
                     settings.show_badge_topic,
                     settings.show_badge_confidence,
@@ -1595,11 +1716,13 @@ pub async fn update_ui_settings_handler(
                     settings.show_badge_citations,
                     settings.max_displayed_types,
                     settings.max_displayed_topics,
+                    settings.landing_page_types,
+                    settings.landing_page_topics,
                 )),
             );
         }
     }
-    Redirect::to("/admin/settings/ui")
+    Redirect::to("/admin/settings/ui").into_response()
 }
 
 #[cfg(test)]
@@ -1613,13 +1736,23 @@ mod tests {
     use http::Request;
     use tower::ServiceExt;
 
+    /// An empty snapshot - forces `estimated_batch_cost` down the synthetic
+    /// (no-real-data) path, matching every test below that isn't
+    /// specifically exercising the real-data path.
+    fn no_data() -> crate::admin::RequestStatsSnapshot {
+        crate::admin::RequestStatsSnapshot::default()
+    }
+
     #[test]
     fn estimated_batch_cost_is_none_without_a_word_cap_or_price() {
-        assert!(estimated_batch_cost(&Settings::default()).is_none());
-        assert!(estimated_batch_cost(&Settings {
-            max_content_words: 1000,
-            ..Settings::default()
-        })
+        assert!(estimated_batch_cost(&Settings::default(), &no_data()).is_none());
+        assert!(estimated_batch_cost(
+            &Settings {
+                max_content_words: 1000,
+                ..Settings::default()
+            },
+            &no_data()
+        )
         .is_none());
     }
 
@@ -1636,7 +1769,7 @@ mod tests {
         // input: 1000 * 1.3 = 1300 tokens/page * 20 pages = 26000 tokens
         // output: 500 tokens/page * 20 pages = 10000 tokens
         let expected = (26_000.0 / 1_000_000.0) * 10.0 + (10_000.0 / 1_000_000.0) * 30.0;
-        assert_eq!(estimated_batch_cost(&settings), Some(format!("{:.4}", expected)));
+        assert_eq!(estimated_batch_cost(&settings, &no_data()), Some(format!("{:.4}", expected)));
     }
 
     #[test]
@@ -1648,17 +1781,23 @@ mod tests {
             batch_size: 20,
             ..Settings::default()
         };
-        let uncached = estimated_batch_cost(&Settings {
-            llm_prompt_caching_enabled: false,
-            ..base.clone()
-        })
+        let uncached = estimated_batch_cost(
+            &Settings {
+                llm_prompt_caching_enabled: false,
+                ..base.clone()
+            },
+            &no_data(),
+        )
         .unwrap()
         .parse::<f64>()
         .unwrap();
-        let cached = estimated_batch_cost(&Settings {
-            llm_prompt_caching_enabled: true,
-            ..base
-        })
+        let cached = estimated_batch_cost(
+            &Settings {
+                llm_prompt_caching_enabled: true,
+                ..base
+            },
+            &no_data(),
+        )
         .unwrap()
         .parse::<f64>()
         .unwrap();
@@ -1676,15 +1815,70 @@ mod tests {
             batch_size: 1,
             ..Settings::default()
         };
-        let uncached = estimated_batch_cost(&Settings {
-            llm_prompt_caching_enabled: false,
-            ..base.clone()
-        });
-        let cached = estimated_batch_cost(&Settings {
-            llm_prompt_caching_enabled: true,
-            ..base
-        });
+        let uncached = estimated_batch_cost(
+            &Settings {
+                llm_prompt_caching_enabled: false,
+                ..base.clone()
+            },
+            &no_data(),
+        );
+        let cached = estimated_batch_cost(
+            &Settings {
+                llm_prompt_caching_enabled: true,
+                ..base
+            },
+            &no_data(),
+        );
         assert_eq!(uncached, cached);
+    }
+
+    #[test]
+    fn estimated_batch_cost_prefers_real_data_once_available() {
+        let settings = Settings {
+            llm_price_per_million_input_tokens: 10.0,
+            llm_price_per_million_output_tokens: 30.0,
+            batch_size: 2,
+            // Deliberately absent/misleading synthetic inputs - if the
+            // real-data path is actually being used, these must not
+            // matter at all.
+            max_content_words: 0,
+            ..Settings::default()
+        };
+        let stats = crate::admin::RequestStatsSnapshot {
+            analyze_requests: 10,
+            llm_prompt_tokens: 10_000, // 1000/page average
+            llm_cached_tokens: 8_000,  // 800/page average, 80% cache hit rate
+            llm_completion_tokens: 5_000, // 500/page average
+            ..Default::default()
+        };
+        // Per page: fresh 200 + cached 800*0.1=80 -> 280 input tokens @ $10/M
+        //           + 500 output tokens @ $30/M
+        let input_cost_per_page = (280.0 / 1_000_000.0) * 10.0;
+        let output_cost_per_page = (500.0 / 1_000_000.0) * 30.0;
+        let expected = (input_cost_per_page + output_cost_per_page) * 2.0;
+        assert_eq!(estimated_batch_cost(&settings, &stats), Some(format!("{:.4}", expected)));
+    }
+
+    #[test]
+    fn estimated_batch_cost_ignores_real_data_when_prompt_tokens_are_still_zero() {
+        // analyze_requests alone (e.g. every recorded request failed before
+        // usage was ever returned) isn't enough to trust the average -
+        // still falls back to the synthetic path.
+        let settings = Settings {
+            max_content_words: 1000,
+            llm_price_per_million_input_tokens: 10.0,
+            llm_price_per_million_output_tokens: 30.0,
+            batch_size: 20,
+            llm_prompt_caching_enabled: false,
+            ..Settings::default()
+        };
+        let stats = crate::admin::RequestStatsSnapshot {
+            analyze_requests: 5,
+            llm_prompt_tokens: 0,
+            ..Default::default()
+        };
+        let expected = (26_000.0 / 1_000_000.0) * 10.0 + (10_000.0 / 1_000_000.0) * 30.0;
+        assert_eq!(estimated_batch_cost(&settings, &stats), Some(format!("{:.4}", expected)));
     }
 
     fn config_with_admin() -> AppConfig {

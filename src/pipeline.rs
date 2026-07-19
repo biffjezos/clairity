@@ -11,7 +11,7 @@ use crate::semantic::{InputType, SemanticServices};
 
 /// The User-Agent sent on every outbound fetch, including robots.txt
 /// lookups - a single source of truth so the two stay consistent.
-pub const USER_AGENT: &str = "clairity by hammeley.info";
+pub const USER_AGENT: &str = "clairity.hammeley.info";
 
 /// Result of fetching a URL: the extracted article text, the links
 /// discovered on the page before readability stripped them away, and the

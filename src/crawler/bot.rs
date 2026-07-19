@@ -778,25 +778,48 @@ fn distribute_links(
 /// crawl work (see `run`). Cheap no-op whenever the buffer and in-flight
 /// list are both empty, which is always true unless
 /// `Settings.batch_processing_enabled` is on.
+///
+/// Polling already-submitted (in-flight) jobs below is deliberately NOT
+/// gated by `paused` - same reasoning as the priority queue: pausing means
+/// "don't start new work," not "abandon jobs already paid for and in
+/// flight." Submitting a *new* job from the buffer, on the other hand, is a
+/// "future job" the user is explicitly pausing - so that part alone is
+/// skipped while paused, leaving the buffer to just keep accumulating (from
+/// priority-queue crawls, which also ignore pause) until either it's
+/// resumed or the buffer's timeout forces a submission anyway.
 async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::Settings) {
     let timeout = chrono::Duration::hours(settings.batch_timeout_hours.max(1) as i64);
 
-    // Submit: the buffer is full, or (if not) the oldest pending page has
-    // waited longer than the timeout - don't let a slow trickle of pages
-    // sit forever just because a full batch never fills up.
-    let timed_out_buffer = state
-        .batch_queue
-        .oldest_pending_age()
-        .map(|age| age > timeout)
-        .unwrap_or(false);
-    let to_submit = if timed_out_buffer {
-        let pages = state.batch_queue.drain_all();
-        (!pages.is_empty()).then_some(pages)
-    } else {
-        state.batch_queue.drain_if_full(settings.batch_size)
-    };
-    if let Some(pages) = to_submit {
-        submit_pending_batch(state, pages).await;
+    if !state.crawl_queue.is_paused() {
+        // Submit: the buffer is full, or (if not) the oldest pending page
+        // has waited longer than the timeout - don't let a slow trickle of
+        // pages sit forever just because a full batch never fills up. The
+        // two paths look identical from the outside (a "submitting batch"
+        // event either way) unless the reason is logged explicitly - see
+        // `submit_pending_batch`.
+        let timed_out_buffer = state
+            .batch_queue
+            .oldest_pending_age()
+            .map(|age| age > timeout)
+            .unwrap_or(false);
+        let (to_submit, reason) = if timed_out_buffer {
+            let pages = state.batch_queue.drain_all();
+            (
+                (!pages.is_empty()).then_some(pages),
+                format!(
+                    "buffer timeout forced (oldest page waited over {}h)",
+                    settings.batch_timeout_hours
+                ),
+            )
+        } else {
+            (
+                state.batch_queue.drain_if_full(settings.batch_size),
+                format!("buffer full ({} pages)", settings.batch_size),
+            )
+        };
+        if let Some(pages) = to_submit {
+            submit_pending_batch(state, pages, &reason).await;
+        }
     }
 
     let batch_ids = state.batch_queue.in_flight_batch_ids();
@@ -847,16 +870,22 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
         requeue_batch(
             state,
             batch.pages,
-            &format!("batch job timed out after {}h", settings.batch_timeout_hours),
+            &format!(
+                "in-flight batch job timed out after {}h (no result from LLM backend)",
+                settings.batch_timeout_hours
+            ),
         );
     }
 }
 
-/// Submit one full/timed-out batch to the active LLM backend. On failure,
-/// the already-fetched pages are put straight back into the batch buffer
-/// for the next submission attempt (see `requeue_batch`) - not re-crawled -
+/// Submit one full/timed-out batch to the active LLM backend. `reason` is
+/// purely for the event log - see the two call sites in `process_batches`
+/// for why a submission fired (buffer full vs. buffer timeout), which
+/// otherwise looks identical from the outside. On failure, the
+/// already-fetched pages are put straight back into the batch buffer for
+/// the next submission attempt (see `requeue_batch`) - not re-crawled -
 /// since nothing about the fetch/extraction step was at fault.
-async fn submit_pending_batch(state: &SharedState, pages: Vec<crate::crawler::batch::PendingPage>) {
+async fn submit_pending_batch(state: &SharedState, pages: Vec<crate::crawler::batch::PendingPage>, reason: &str) {
     let llm_config = state.config.llm_index.as_ref().unwrap_or(&state.config.llm);
     let backend = match crate::llm::create_backend(llm_config).await {
         Ok(b) => b,
@@ -879,7 +908,7 @@ async fn submit_pending_batch(state: &SharedState, pages: Vec<crate::crawler::ba
     state.events.push(
         "(batch)",
         "submitting batch",
-        Some(format!("{} pages", pages.len())),
+        Some(format!("{} pages, {}", pages.len(), reason)),
     );
 
     match backend.submit_batch(&requests).await {

@@ -26,6 +26,14 @@ const BOOTSTRAP_JS: &str = include_str!("../../assets/vendor/bootstrap.bundle.mi
 /// Max results shown for either a search query or a topic/type browse.
 const MAX_DISPLAYED_RESULTS: usize = 20;
 
+/// Candidate pool size for "browse by type/topic" badges before
+/// `Settings.landing_page_types`/`landing_page_topics` filtering and
+/// `max_displayed_types`/`max_displayed_topics` truncation are applied -
+/// same value `admin_settings_ui_handler` uses to build the toggle lists,
+/// so a name selectable there is never missing from the candidate pool
+/// here.
+const MAX_BADGE_CANDIDATES: usize = 300;
+
 /// Query parameters accepted by `GET /`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct UiQuery {
@@ -298,19 +306,38 @@ pub async fn ui_handler(
                 Err(e) => eprintln!("UI search failed: {}", e),
             }
         } else {
-            match db.type_counts(settings.max_displayed_types, &settings).await {
+            // `landing_page_types`/`landing_page_topics` narrow "browse by..."
+            // to a *subset* of what search focus already allows - never wider
+            // than it - so a large-enough candidate set is fetched first
+            // (still search-focus-filtered by `type_counts`/`topic_counts`
+            // itself) and then reduced to the eligible names before
+            // truncating to `max_displayed_types`/`max_displayed_topics`.
+            // Both calls are already sorted by count descending, so filtering
+            // then truncating keeps "the X largest among eligible", not just
+            // "the first X eligible in arbitrary order".
+            match db.type_counts(MAX_BADGE_CANDIDATES, &settings).await {
                 Ok(counts) => {
                     type_badges = counts
                         .into_iter()
+                        .filter(|(name, _)| {
+                            settings.landing_page_types.is_empty()
+                                || settings.landing_page_types.iter().any(|f| f.eq_ignore_ascii_case(name))
+                        })
+                        .take(settings.max_displayed_types)
                         .map(|(name, count)| Badge::new(name, count))
                         .collect()
                 }
                 Err(e) => eprintln!("UI type_counts failed: {}", e),
             }
-            match db.topic_counts(settings.max_displayed_topics, &settings).await {
+            match db.topic_counts(MAX_BADGE_CANDIDATES, &settings).await {
                 Ok(counts) => {
                     topic_badges = counts
                         .into_iter()
+                        .filter(|(name, _)| {
+                            settings.landing_page_topics.is_empty()
+                                || settings.landing_page_topics.iter().any(|f| f.eq_ignore_ascii_case(name))
+                        })
+                        .take(settings.max_displayed_topics)
                         .map(|(name, count)| Badge::new(name, count))
                         .collect()
                 }
