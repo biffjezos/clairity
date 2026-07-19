@@ -604,8 +604,12 @@ pub struct Settings {
     /// `/admin` pause/resume toggle survive a restart. Not to be confused
     /// with `CRAWLER_ENABLED` (an env var - whether the crawler bot runs at
     /// all); this only matters when the bot is enabled in the first place.
-    /// Doesn't affect the priority queue (see `priority_seed_mode` below) -
-    /// an admin-prioritized seed still gets crawled while this is on.
+    /// Also stops the priority queue (see `priority_seed_mode` below) - no
+    /// kind of new crawling happens while this is on, regular or
+    /// prioritized. Already-submitted batch jobs are the one exception:
+    /// polling them for results keeps running (see `process_batches`),
+    /// since abandoning a job already paid for and in flight isn't what
+    /// "pause" means; only *starting new* work is what this stops.
     pub crawler_paused: bool,
     /// How an admin-submitted seed (and, depending on the mode, its
     /// discovered links) jumps ahead of the regular crawl queue instead of
@@ -627,14 +631,11 @@ pub struct Settings {
     /// added to that queue - whatever's already pending in it still gets
     /// processed before the regular queue resumes.
     ///
-    /// Also ignores `crawler_paused` entirely - see that field's doc
-    /// comment. A seed added while the crawler is paused still gets
-    /// crawled; once its priority backlog is empty, the bot goes right
-    /// back to doing nothing each tick (still paused), never spilling
-    /// into the regular queue. Pausing an already-running crawler part-way
-    /// through a priority crawl doesn't stop that crawl either - it only
-    /// stops the regular queue picking back up once the priority queue
-    /// empties.
+    /// Respects `crawler_paused` same as the regular queue - see that
+    /// field's doc comment. A seed added while the crawler is paused sits
+    /// in this queue but doesn't get crawled until resumed; once resumed it
+    /// still drains completely before the regular queue is touched, exactly
+    /// as described above.
     pub priority_seed_mode: String,
     /// How the crawler discovers new URLs to queue from a page it's just
     /// crawled. `"off"` (the default): today's original behavior -
@@ -1954,6 +1955,8 @@ impl Store {
         &self,
         top_domains: usize,
         top_languages: usize,
+        top_types: usize,
+        top_topics: usize,
         stale_days: i64,
     ) -> Result<CorpusStats, String> {
         #[derive(Deserialize)]
@@ -2109,9 +2112,11 @@ impl Store {
 
         let mut by_type: Vec<(String, u64)> = type_counts.into_iter().collect();
         by_type.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        by_type.truncate(top_types);
 
         let mut by_topic: Vec<(String, u64)> = topic_counts.into_iter().collect();
         by_topic.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        by_topic.truncate(top_topics);
 
         let word_count_stats = if word_counts.is_empty() {
             None

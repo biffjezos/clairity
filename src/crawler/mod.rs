@@ -695,6 +695,26 @@ impl PriorityQueue {
         self.pending.lock().unwrap().len()
     }
 
+    /// Remove any pending entries whose URL contains `pattern` as a
+    /// case-insensitive substring - same matching `crawler::is_excluded`
+    /// uses, and the same reasoning as `CrawlQueue::remove_matching`: a
+    /// freshly-added exclusion should purge what's already queued here too,
+    /// not just block future entries. Returns how many were removed.
+    pub fn remove_matching(&self, pattern: &str) -> usize {
+        let pattern_lower = pattern.to_lowercase();
+        let mut pending = self.pending.lock().unwrap();
+        let mut queued = self.queued.lock().unwrap();
+        let before = pending.len();
+        pending.retain(|url| {
+            let keep = !url.to_lowercase().contains(&pattern_lower);
+            if !keep {
+                queued.remove(url);
+            }
+            keep
+        });
+        before - pending.len()
+    }
+
     /// Reset to empty - used alongside wiping the index, same reasoning as
     /// `CrawlQueue::clear`.
     pub fn clear(&self) {

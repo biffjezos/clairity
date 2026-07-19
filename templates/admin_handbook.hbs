@@ -287,11 +287,12 @@
           depending on the mode, its discovered links) lives in a separate queue that always drains
           completely before the regular queue is touched at all — not just this tick's batch, every tick,
           until empty. Switching back to "Off" only stops <em>new</em> URLs from being added; anything
-          already pending still finishes first. This setting ignores both
-          <a href="#admin-overview-crawler">pause</a> and
-          <a href="#crawler-max-indexed-pages">the index-limit cap</a>: a prioritized seed gets crawled
-          regardless of either, and once its backlog is empty the bot returns to respecting them for the
-          regular queue.
+          already pending still finishes first (once resumed, if <a href="#admin-overview-crawler">paused</a>).
+          This setting still ignores <a href="#crawler-max-indexed-pages">the index-limit cap</a> - a
+          prioritized seed gets crawled even at/over the cap - but respects
+          <a href="#admin-overview-crawler">pause</a> the same as the regular queue: no crawling of any
+          kind, prioritized or not, happens while paused. Once resumed, the priority backlog (if any)
+          still drains completely before the bot returns to the regular queue.
         </p>
         <ul class="hero-tagline small mb-0">
           <li><strong>Off</strong> (default) — seeds go into the regular queue like any other URL.</li>
