@@ -110,18 +110,28 @@ struct AnthropicResponse {
 /// Anthropic's per-response token accounting - `cache_read_input_tokens`
 /// and `cache_creation_input_tokens` are only ever nonzero when
 /// `Settings.llm_prompt_caching_enabled` was on for this call.
+///
+/// Unlike OpenAI/Mistral, Anthropic's `input_tokens` counts only the
+/// *fresh* (non-cached) input for this call - `cache_read_input_tokens`
+/// and `cache_creation_input_tokens` are separate, additive counters, not
+/// a subset of `input_tokens`. `TokenUsage::prompt_tokens` is documented
+/// as the *total* prompt size, so it has to be the sum of all three, or
+/// accumulated stats undercount real usage (and can even show more
+/// cached tokens than "prompt" tokens, which is what tipped this off).
 #[derive(Debug, Deserialize)]
 struct AnthropicUsage {
     input_tokens: u64,
     output_tokens: u64,
     #[serde(default)]
     cache_read_input_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
 }
 
 impl From<AnthropicUsage> for super::TokenUsage {
     fn from(u: AnthropicUsage) -> Self {
         super::TokenUsage {
-            prompt_tokens: u.input_tokens,
+            prompt_tokens: u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens,
             completion_tokens: u.output_tokens,
             cached_tokens: u.cache_read_input_tokens,
         }
@@ -453,16 +463,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn anthropic_usage_converts_into_token_usage() {
+    fn anthropic_usage_sums_fresh_and_cached_tokens_into_prompt_tokens() {
+        // Anthropic reports input_tokens as only the *fresh* portion -
+        // cache_read/cache_creation are separate, additive counters, not a
+        // subset of input_tokens (unlike OpenAI/Mistral). prompt_tokens
+        // must be their sum to represent the true total prompt size.
+        let usage = AnthropicUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_input_tokens: 900,
+            cache_creation_input_tokens: 20,
+        };
+        let converted: super::super::TokenUsage = usage.into();
+        assert_eq!(converted.prompt_tokens, 1020);
+        assert_eq!(converted.completion_tokens, 50);
+        assert_eq!(converted.cached_tokens, 900);
+    }
+
+    #[test]
+    fn anthropic_usage_defaults_cache_fields_to_zero_when_absent() {
         let usage = AnthropicUsage {
             input_tokens: 1000,
             output_tokens: 50,
-            cache_read_input_tokens: 900,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
         };
         let converted: super::super::TokenUsage = usage.into();
         assert_eq!(converted.prompt_tokens, 1000);
-        assert_eq!(converted.completion_tokens, 50);
-        assert_eq!(converted.cached_tokens, 900);
+        assert_eq!(converted.cached_tokens, 0);
     }
 
     #[test]

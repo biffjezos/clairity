@@ -137,7 +137,22 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
             indexed_count,
             max_indexed_pages
         );
+        if !state.crawl_queue.set_at_index_limit(true) {
+            state.events.push(
+                "(crawler)",
+                "crawler paused: index limit reached",
+                Some(format!(
+                    "{} / {} {}",
+                    indexed_count,
+                    max_indexed_pages,
+                    if settings.count_usable_only { "usable" } else { "total" }
+                )),
+            );
+        }
         return interval_secs;
+    }
+    if state.crawl_queue.set_at_index_limit(false) {
+        state.events.push("(crawler)", "crawler resumed: back under index limit", None);
     }
 
     // Prioritized seeds (see Settings::priority_seed_mode) always drain
@@ -232,10 +247,23 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     }
 
     let mut settings = db.load_settings().await.unwrap_or_default();
-    if settings.respect_robots_txt && !state.robots.is_allowed(&url).await {
-        tracing::info!("Skipping {} (disallowed by robots.txt)", url);
-        state.events.push(url.as_str(), "skipped: robots.txt disallows", None);
-        return Ok(());
+    if settings.respect_robots_txt {
+        let robots = state.robots.check(&url).await;
+        let found_desc = if robots.found {
+            "robots.txt found"
+        } else {
+            "robots.txt not found (default allow)"
+        };
+        if !robots.allowed {
+            tracing::info!("Skipping {} (disallowed by robots.txt)", url);
+            state
+                .events
+                .push(url.as_str(), "skipped: robots.txt disallows", Some(found_desc.to_string()));
+            return Ok(());
+        }
+        state
+            .events
+            .push(url.as_str(), "robots.txt checked: crawling allowed", Some(found_desc.to_string()));
     }
 
     // Sitemap discovery, triggered once per domain (see
