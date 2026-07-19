@@ -193,10 +193,15 @@ impl CrawlQueue {
     ///
     /// With `max == 1` this is exactly equivalent to `dequeue()` - the
     /// existing one-page-per-tick behavior - since domain grouping only
-    /// matters once more than one slot is available. `max > 1` is how
-    /// MAX_CONCURRENT_DOMAINS lets several different sites get crawled in
-    /// the same tick without any one of them being crawled more than once
-    /// per tick.
+    /// matters once more than one slot is available. `max > 1` prefers
+    /// spreading across distinct domains first (so several different sites
+    /// can be crawled in the same tick), but if there aren't enough
+    /// distinct domains queued to fill every slot - most commonly while
+    /// deep-crawling a single site, where every discovered URL shares one
+    /// domain - the remaining slots are filled with more URLs from domains
+    /// already picked, so `max` concurrent fetches actually happen every
+    /// tick rather than silently capping out at however many domains
+    /// happened to be available.
     pub fn dequeue_batch_distinct_domains(&self, max: usize) -> Vec<String> {
         let mut todo = self.todo.lock().unwrap();
         if max == 0 {
@@ -207,6 +212,7 @@ impl CrawlQueue {
         let mut selected_hosts: HashSet<String> = HashSet::new();
         let mut remainder = VecDeque::with_capacity(todo.len());
 
+        // First pass: one URL per distinct domain, preferring diversity.
         while let Some(url) = todo.pop_front() {
             if selected.len() >= max {
                 remainder.push_back(url);
@@ -222,6 +228,21 @@ impl CrawlQueue {
                 }
                 _ => remainder.push_back(url),
             }
+        }
+
+        // Second pass: diversity is exhausted (or was never possible) but
+        // there's room left and more queued - fill up to `max` regardless
+        // of domain, so the configured concurrency is fully used.
+        if selected.len() < max {
+            let mut still_remaining = VecDeque::with_capacity(remainder.len());
+            while let Some(url) = remainder.pop_front() {
+                if selected.len() < max {
+                    selected.push(url);
+                } else {
+                    still_remaining.push_back(url);
+                }
+            }
+            remainder = still_remaining;
         }
 
         *todo = remainder;
@@ -243,8 +264,10 @@ impl CrawlQueue {
 
     /// Like `dequeue_batch_distinct_domains`, but both which domains and
     /// which URL within each chosen domain are picked at random rather than
-    /// FIFO order. The queue's own order is unchanged - everything not
-    /// selected stays exactly where it was, in its original relative order.
+    /// FIFO order, and the same diversity-first-then-fill-to-max behavior
+    /// applies when there aren't enough distinct domains queued. The
+    /// queue's own order is unchanged - everything not selected stays
+    /// exactly where it was, in its original relative order.
     pub fn dequeue_batch_random_distinct_domains(&self, max: usize) -> Vec<String> {
         use rand::seq::SliceRandom;
 
@@ -270,11 +293,31 @@ impl CrawlQueue {
         let mut rng = rand::thread_rng();
         hosts.shuffle(&mut rng);
 
-        let selected_indices: HashSet<usize> = hosts
+        let mut selected_indices: HashSet<usize> = hosts
             .into_iter()
             .take(max)
             .filter_map(|host| by_host.get(&host).and_then(|indices| indices.choose(&mut rng)).copied())
             .collect();
+
+        // Diversity is exhausted (or was never possible - e.g. a
+        // single-domain deep crawl) but there's still room and more queued
+        // parseable URLs - fill up to `max` regardless of domain, same
+        // reasoning as `dequeue_batch_distinct_domains`.
+        if selected_indices.len() < max {
+            let mut remaining_indices: Vec<usize> = by_host
+                .values()
+                .flatten()
+                .copied()
+                .filter(|i| !selected_indices.contains(i))
+                .collect();
+            remaining_indices.shuffle(&mut rng);
+            for idx in remaining_indices {
+                if selected_indices.len() >= max {
+                    break;
+                }
+                selected_indices.insert(idx);
+            }
+        }
 
         let mut selected = Vec::with_capacity(selected_indices.len());
         let mut remainder = VecDeque::with_capacity(todo.len());
@@ -702,6 +745,42 @@ mod tests {
     }
 
     #[test]
+    fn dequeue_batch_fills_to_max_with_same_domain_when_diversity_is_exhausted() {
+        // A single-domain deep crawl (e.g. indexing one site via its
+        // sitemap) should still use the full configured concurrency,
+        // not silently cap out at one URL per tick just because there's
+        // only one domain in the queue.
+        let queue = CrawlQueue::new();
+        queue.seed(&strings(&[
+            "https://a.com/1",
+            "https://a.com/2",
+            "https://a.com/3",
+            "https://a.com/4",
+        ]));
+
+        let batch = queue.dequeue_batch_distinct_domains(4);
+        assert_eq!(batch.len(), 4);
+        assert_eq!(queue.queue_len(), 0);
+    }
+
+    #[test]
+    fn dequeue_batch_fills_to_max_across_mixed_diversity() {
+        // 2 distinct domains but max=4 - diversity alone only reaches 2,
+        // the rest should be filled from whichever domain has more queued.
+        let queue = CrawlQueue::new();
+        queue.seed(&strings(&[
+            "https://a.com/1",
+            "https://a.com/2",
+            "https://a.com/3",
+            "https://b.com/1",
+        ]));
+
+        let batch = queue.dequeue_batch_distinct_domains(4);
+        assert_eq!(batch.len(), 4);
+        assert_eq!(queue.queue_len(), 0);
+    }
+
+    #[test]
     fn dequeue_batch_random_picks_one_url_per_distinct_domain_and_preserves_the_rest() {
         let queue = CrawlQueue::new();
         let urls = strings(&[
@@ -720,6 +799,21 @@ mod tests {
             .collect();
         assert_eq!(hosts.len(), 2, "each selected URL should be from a distinct domain");
         assert_eq!(queue.queue_len(), 2);
+    }
+
+    #[test]
+    fn dequeue_batch_random_fills_to_max_with_same_domain_when_diversity_is_exhausted() {
+        let queue = CrawlQueue::new();
+        queue.seed(&strings(&[
+            "https://a.com/1",
+            "https://a.com/2",
+            "https://a.com/3",
+            "https://a.com/4",
+        ]));
+
+        let batch = queue.dequeue_batch_random_distinct_domains(4);
+        assert_eq!(batch.len(), 4);
+        assert_eq!(queue.queue_len(), 0);
     }
 
     #[test]

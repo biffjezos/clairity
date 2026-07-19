@@ -36,19 +36,42 @@ pub struct FetchedHtml {
     pub resolved_url: url::Url,
 }
 
+/// A `fetch_html` failure. `RateLimited` (HTTP 429) is distinguished from
+/// everything else because it's the one failure mode worth retrying rather
+/// than giving up on - see `crawler::bot::crawl_one`, which requeues a
+/// rate-limited URL for a later tick instead of marking it permanently
+/// failed the way every other fetch error is.
+#[derive(Debug, Clone)]
+pub enum FetchError {
+    RateLimited,
+    Other(String),
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FetchError::RateLimited => write!(f, "HTTP 429: rate limited"),
+            FetchError::Other(msg) => write!(f, "{}", msg),
+        }
+    }
+}
+
 /// Fetch a URL's raw HTML body, following redirects. Doesn't do any content
 /// extraction - see `process_html` for that.
-pub async fn fetch_html(url: &str) -> Result<FetchedHtml, String> {
+pub async fn fetch_html(url: &str) -> Result<FetchedHtml, FetchError> {
     let client = reqwest::Client::new();
     let response = client
         .get(url)
         .header("User-Agent", USER_AGENT)
         .send()
         .await
-        .map_err(|e| format!("Failed to fetch URL: {}", e))?;
+        .map_err(|e| FetchError::Other(format!("Failed to fetch URL: {}", e)))?;
 
     if !response.status().is_success() {
-        return Err(format!("HTTP {}: {}", response.status(), url));
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(FetchError::RateLimited);
+        }
+        return Err(FetchError::Other(format!("HTTP {}: {}", response.status(), url)));
     }
 
     // Capture the post-redirect URL before consuming the response body -
@@ -58,7 +81,7 @@ pub async fn fetch_html(url: &str) -> Result<FetchedHtml, String> {
     let html = response
         .text()
         .await
-        .map_err(|e| format!("Failed to read response body: {}", e))?;
+        .map_err(|e| FetchError::Other(format!("Failed to read response body: {}", e)))?;
 
     Ok(FetchedHtml { html, resolved_url })
 }
@@ -1030,6 +1053,21 @@ pub async fn hybrid_search(
 /// filter on that dimension, same as a confidently-known mismatch.
 fn matches_search_focus(page: &StoredPage, settings: &crate::db::Settings) -> bool {
     settings.matches_focus(page.r#type.as_deref(), page.topic.as_deref())
+}
+
+#[cfg(test)]
+mod fetch_error_tests {
+    use super::*;
+
+    #[test]
+    fn rate_limited_displays_as_http_429() {
+        assert_eq!(FetchError::RateLimited.to_string(), "HTTP 429: rate limited");
+    }
+
+    #[test]
+    fn other_displays_its_message_verbatim() {
+        assert_eq!(FetchError::Other("boom".to_string()).to_string(), "boom");
+    }
 }
 
 #[cfg(test)]

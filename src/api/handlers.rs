@@ -395,7 +395,7 @@ pub async fn analyze_handler(
                 state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
                 state
                     .events
-                    .push(event_subject.as_str(), "fetch failed", Some(e.clone()));
+                    .push(event_subject.as_str(), "fetch failed", Some(e.to_string()));
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(AnalysisResponse::Error(

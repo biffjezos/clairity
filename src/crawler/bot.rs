@@ -59,131 +59,111 @@ pub async fn run(state: SharedState) {
         state.config.crawler.max_indexed_pages,
     );
 
-    let mut interval = tokio::time::interval(Duration::from_secs(state.config.crawler.interval_secs));
-
     loop {
-        interval.tick().await;
+        let interval_secs = run_one_tick(&state, &db).await;
+        tokio::time::sleep(Duration::from_secs(interval_secs.max(1))).await;
+    }
+}
 
-        let paused = state.crawl_queue.is_paused();
+/// Run exactly one crawl tick's worth of work, returning how long to sleep
+/// before the next one (see `Settings.crawl_interval_secs`, falling back to
+/// `CRAWL_INTERVAL_SECS` when unset). Every early-return path here still
+/// returns a real interval, computed right after settings load - a quiet
+/// tick (paused, nothing queued, at MAX_INDEXED_PAGES) waits exactly as
+/// long as a busy one, never busy-looping.
+async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
+    let paused = state.crawl_queue.is_paused();
 
-        // Link-liveness checks (queued via POST /api/link-check) - still
-        // gated by pause, same as always. Only the priority queue below
-        // gets an exemption from it.
-        if !paused {
-            // Fire-and-forget: each is just one cheap HEAD request, not
-            // worth blocking the rest of this tick's crawl work on.
-            for url in state.verify_queue.dequeue_batch(VERIFY_BATCH_SIZE) {
-                let state = state.clone();
-                let db = db.clone();
-                tokio::spawn(async move {
-                    match pipeline::verify_and_prune_if_dead(&db, state.semantic.as_ref(), &url).await {
-                        Ok(true) => {
-                            state.crawl_queue.mark_seen(&url);
-                            state.events.push(url.as_str(), "removed: dead link (confirmed via HEAD)", None);
-                        }
-                        Ok(false) => {
-                            state.events.push(url.as_str(), "link check: still reachable", None);
-                        }
-                        Err(e) => {
-                            tracing::warn!("Link verify failed for {}: {}", url, e);
-                            state.events.push(url.as_str(), "link check failed", Some(e));
-                        }
+    // Link-liveness checks (queued via POST /api/link-check) - still
+    // gated by pause, same as always. Only the priority queue below
+    // gets an exemption from it.
+    if !paused {
+        // Fire-and-forget: each is just one cheap HEAD request, not
+        // worth blocking the rest of this tick's crawl work on.
+        for url in state.verify_queue.dequeue_batch(VERIFY_BATCH_SIZE) {
+            let state = state.clone();
+            let db = db.clone();
+            tokio::spawn(async move {
+                match pipeline::verify_and_prune_if_dead(&db, state.semantic.as_ref(), &url).await {
+                    Ok(true) => {
+                        state.crawl_queue.mark_seen(&url);
+                        state.events.push(url.as_str(), "removed: dead link (confirmed via HEAD)", None);
                     }
-                });
-            }
+                    Ok(false) => {
+                        state.events.push(url.as_str(), "link check: still reachable", None);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Link verify failed for {}: {}", url, e);
+                        state.events.push(url.as_str(), "link check failed", Some(e));
+                    }
+                }
+            });
         }
+    }
 
-        let settings = db.load_settings().await.unwrap_or_default();
+    let settings = db.load_settings().await.unwrap_or_default();
+    let interval_secs = if settings.crawl_interval_secs > 0 {
+        settings.crawl_interval_secs
+    } else {
+        state.config.crawler.interval_secs
+    };
 
-        // Deliberately not gated by `paused`, same reasoning as the
-        // priority queue below: pausing means "don't advance the regular
-        // queue," not "abandon batch jobs already submitted and awaiting
-        // results."
-        process_batches(&state, &db, &settings).await;
+    // Deliberately not gated by `paused`, same reasoning as the
+    // priority queue below: pausing means "don't advance the regular
+    // queue," not "abandon batch jobs already submitted and awaiting
+    // results."
+    process_batches(state, db, &settings).await;
 
-        let indexed_count = if settings.count_usable_only {
-            db.count_usable().await
-        } else {
-            db.count().await
-        };
-        let indexed_count = match indexed_count {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!("Crawler tick failed to count indexed pages: {}", e);
-                continue;
-            }
-        };
-        if indexed_count >= state.config.crawler.max_indexed_pages {
-            tracing::debug!(
-                "Crawler paused: {} pages indexed, at MAX_INDEXED_PAGES={}",
-                indexed_count,
-                state.config.crawler.max_indexed_pages
-            );
-            continue;
+    let indexed_count = if settings.count_usable_only {
+        db.count_usable().await
+    } else {
+        db.count().await
+    };
+    let indexed_count = match indexed_count {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("Crawler tick failed to count indexed pages: {}", e);
+            return interval_secs;
         }
+    };
+    if indexed_count >= state.config.crawler.max_indexed_pages {
+        tracing::debug!(
+            "Crawler paused: {} pages indexed, at MAX_INDEXED_PAGES={}",
+            indexed_count,
+            state.config.crawler.max_indexed_pages
+        );
+        return interval_secs;
+    }
 
-        // Prioritized seeds (see Settings::priority_seed_mode) always drain
-        // completely before the regular queue is even looked at, whenever
-        // this queue is non-empty - not just this tick's batch, every tick,
-        // until it's empty. This is what makes "seed one page on a site"
-        // able to become "finish indexing the whole site before touching
-        // the regular queue": the regular queue is never dequeued from at
-        // all while this has anything pending, so its contents and order
-        // stay completely untouched in the meantime.
-        //
-        // Deliberately NOT gated by `paused`: pausing means "don't advance
-        // the regular queue," not "don't crawl anything at all" - a seed
-        // added while paused should still get crawled without the admin
-        // having to remember to resume and re-pause around it. Once this
-        // queue is empty, the `paused` check below stops things going any
-        // further, so an admin-triggered priority crawl on a paused
-        // crawler starts and finishes entirely on its own, never spilling
-        // into the regular queue.
-        let priority_batch = state
-            .priority_queue
-            .dequeue_batch(settings.max_concurrent_domains, settings.random_order);
-        if !priority_batch.is_empty() {
-            let handles: Vec<_> = priority_batch
-                .into_iter()
-                .map(|url| {
-                    let state = state.clone();
-                    let db = db.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = crawl_one(&state, &db, url.clone(), true).await {
-                            tracing::warn!("Crawler tick failed for {} (priority): {}", url, e);
-                        }
-                    })
-                })
-                .collect();
-            for handle in handles {
-                let _ = handle.await;
-            }
-            continue;
-        }
-
-        if paused {
-            continue;
-        }
-
-        let batch = state
-            .crawl_queue
-            .dequeue_batch(settings.max_concurrent_domains, settings.random_order);
-        if batch.is_empty() {
-            continue;
-        }
-
-        // Process this tick's batch (one URL per distinct domain)
-        // concurrently, then wait for all of them before the next tick -
-        // bounds how many crawls are ever in flight at once to
-        // max_concurrent_domains.
-        let handles: Vec<_> = batch
+    // Prioritized seeds (see Settings::priority_seed_mode) always drain
+    // completely before the regular queue is even looked at, whenever
+    // this queue is non-empty - not just this tick's batch, every tick,
+    // until it's empty. This is what makes "seed one page on a site"
+    // able to become "finish indexing the whole site before touching
+    // the regular queue": the regular queue is never dequeued from at
+    // all while this has anything pending, so its contents and order
+    // stay completely untouched in the meantime.
+    //
+    // Deliberately NOT gated by `paused`: pausing means "don't advance
+    // the regular queue," not "don't crawl anything at all" - a seed
+    // added while paused should still get crawled without the admin
+    // having to remember to resume and re-pause around it. Once this
+    // queue is empty, the `paused` check below stops things going any
+    // further, so an admin-triggered priority crawl on a paused
+    // crawler starts and finishes entirely on its own, never spilling
+    // into the regular queue.
+    let priority_batch = state
+        .priority_queue
+        .dequeue_batch(settings.max_concurrent_domains, settings.random_order);
+    if !priority_batch.is_empty() {
+        let handles: Vec<_> = priority_batch
             .into_iter()
             .map(|url| {
                 let state = state.clone();
                 let db = db.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = crawl_one(&state, &db, url.clone(), false).await {
-                        tracing::warn!("Crawler tick failed for {}: {}", url, e);
+                    if let Err(e) = crawl_one(&state, &db, url.clone(), true).await {
+                        tracing::warn!("Crawler tick failed for {} (priority): {}", url, e);
                     }
                 })
             })
@@ -191,7 +171,42 @@ pub async fn run(state: SharedState) {
         for handle in handles {
             let _ = handle.await;
         }
+        return interval_secs;
     }
+
+    if paused {
+        return interval_secs;
+    }
+
+    let batch = state
+        .crawl_queue
+        .dequeue_batch(settings.max_concurrent_domains, settings.random_order);
+    if batch.is_empty() {
+        return interval_secs;
+    }
+
+    // Process this tick's batch (one URL per distinct domain, filling with
+    // more from an already-picked domain if there aren't enough distinct
+    // ones queued) concurrently, then wait for all of them before the next
+    // tick - bounds how many crawls are ever in flight at once to
+    // max_concurrent_domains.
+    let handles: Vec<_> = batch
+        .into_iter()
+        .map(|url| {
+            let state = state.clone();
+            let db = db.clone();
+            tokio::spawn(async move {
+                if let Err(e) = crawl_one(&state, &db, url.clone(), false).await {
+                    tracing::warn!("Crawler tick failed for {}: {}", url, e);
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        let _ = handle.await;
+    }
+
+    interval_secs
 }
 
 /// Process a single already-dequeued URL: analyze it and store the result.
@@ -251,10 +266,21 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
 
     let fetched_html = match pipeline::fetch_html(&url).await {
         Ok(f) => f,
+        Err(pipeline::FetchError::RateLimited) => {
+            // Retryable, not a real failure: don't count it against
+            // pages_failed, and don't leave it permanently marked seen -
+            // requeue it so a later tick (at least one crawl_interval_secs
+            // away, not an immediate retry) picks it back up instead of
+            // losing it for good.
+            tracing::info!("Rate limited fetching {}, will retry later", url);
+            state.events.push(url.as_str(), "rate limited: will retry later", None);
+            state.crawl_queue.force_seed(&[url.clone()]);
+            return Ok(());
+        }
         Err(e) => {
             tracing::warn!("Failed to fetch {}: {}", url, e);
             state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
-            state.events.push(url.as_str(), "fetch failed", Some(e));
+            state.events.push(url.as_str(), "fetch failed", Some(e.to_string()));
             return Ok(());
         }
     };
@@ -700,14 +726,19 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
         match backend.poll_batch(&batch_id).await {
             Ok(crate::llm::BatchStatus::Completed) => {
                 for batch in state.batch_queue.take_matching(|b| b.batch_id == batch_id) {
-                    finish_completed_batch(state, db, backend.as_ref(), &batch, &llm_config.model).await;
+                    state.events.push(
+                        "(batch)",
+                        "batch ready",
+                        Some(format!("{} ({} pages)", batch_id, batch.pages.len())),
+                    );
+                    finish_completed_batch(state, db, backend.as_ref(), batch, &llm_config.model).await;
                 }
             }
             Ok(crate::llm::BatchStatus::Pending) => {}
             Ok(crate::llm::BatchStatus::Failed(reason)) => {
                 tracing::warn!("Batch {} failed: {}", batch_id, reason);
                 for batch in state.batch_queue.take_matching(|b| b.batch_id == batch_id) {
-                    requeue_batch(state, &batch, &format!("batch job failed: {}", reason));
+                    requeue_batch(state, batch.pages, &format!("batch job failed: {}", reason));
                 }
             }
             Err(e) => {
@@ -724,28 +755,23 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
     {
         requeue_batch(
             state,
-            &batch,
+            batch.pages,
             &format!("batch job timed out after {}h", settings.batch_timeout_hours),
         );
     }
 }
 
 /// Submit one full/timed-out batch to the active LLM backend. On failure,
-/// the pages are requeued for a normal crawl retry rather than lost - the
-/// same fallback used for a batch job that times out or fails after being
-/// accepted.
+/// the already-fetched pages are put straight back into the batch buffer
+/// for the next submission attempt (see `requeue_batch`) - not re-crawled -
+/// since nothing about the fetch/extraction step was at fault.
 async fn submit_pending_batch(state: &SharedState, pages: Vec<crate::crawler::batch::PendingPage>) {
     let llm_config = state.config.llm_index.as_ref().unwrap_or(&state.config.llm);
     let backend = match crate::llm::create_backend(llm_config).await {
         Ok(b) => b,
         Err(e) => {
             tracing::warn!("Failed to create LLM backend for batch submission: {}", e);
-            let batch = crate::crawler::batch::InFlightBatch {
-                batch_id: String::new(),
-                pages,
-                submitted_at: chrono::Utc::now(),
-            };
-            requeue_batch(state, &batch, "no LLM backend available");
+            requeue_batch(state, pages, "no LLM backend available");
             return;
         }
     };
@@ -780,12 +806,7 @@ async fn submit_pending_batch(state: &SharedState, pages: Vec<crate::crawler::ba
         }
         Err(e) => {
             tracing::warn!("Batch submission failed: {}", e);
-            let batch = crate::crawler::batch::InFlightBatch {
-                batch_id: String::new(),
-                pages,
-                submitted_at: chrono::Utc::now(),
-            };
-            requeue_batch(state, &batch, &format!("batch submission failed: {}", e));
+            requeue_batch(state, pages, &format!("batch submission failed: {}", e));
         }
     }
 }
@@ -799,14 +820,14 @@ async fn finish_completed_batch(
     state: &SharedState,
     db: &Store,
     backend: &dyn crate::llm::LlmBackend,
-    batch: &crate::crawler::batch::InFlightBatch,
+    batch: crate::crawler::batch::InFlightBatch,
     model_name: &str,
 ) {
     let results = match backend.fetch_batch_results(&batch.batch_id).await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("Failed to fetch results for batch {}: {}", batch.batch_id, e);
-            requeue_batch(state, batch, &format!("failed to fetch batch results: {}", e));
+            requeue_batch(state, batch.pages, &format!("failed to fetch batch results: {}", e));
             return;
         }
     };
@@ -827,16 +848,18 @@ async fn finish_completed_batch(
 }
 
 /// Requeue every page in a batch that failed, timed out, or otherwise
-/// couldn't be finished - undoes the seen-mark set when each page was
-/// first dequeued, so a future crawl tick can retry it from scratch. Same
-/// principle as the `"adaptive"` word-limit deferral: a setback isn't a
-/// reason to lose the page permanently.
-fn requeue_batch(state: &SharedState, batch: &crate::crawler::batch::InFlightBatch, reason: &str) {
-    for page in &batch.pages {
+/// couldn't be finished - straight back into the batch buffer for the next
+/// submission attempt, `queued_at` refreshed to now. Deliberately NOT a
+/// re-crawl: these pages were already successfully fetched and
+/// preprocessed, and nothing about that step was at fault - only the LLM
+/// submission/poll/fetch-results step failed, so re-doing the network fetch
+/// would just waste bandwidth (and time, for a large `batch_size`) without
+/// fixing anything. Same "a setback isn't a reason to lose the page
+/// permanently" principle as the `"adaptive"` word-limit deferral.
+fn requeue_batch(state: &SharedState, pages: Vec<crate::crawler::batch::PendingPage>, reason: &str) {
+    for mut page in pages {
         state.events.push(page.url.as_str(), "deferred: batch retry", Some(reason.to_string()));
-        state.crawl_queue.force_seed(&[page.canonical_url.clone()]);
-        if page.canonical_url != page.url {
-            state.crawl_queue.force_seed(&[page.url.clone()]);
-        }
+        page.queued_at = chrono::Utc::now();
+        state.batch_queue.push(page);
     }
 }

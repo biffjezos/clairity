@@ -71,7 +71,7 @@ pub struct DocumentAnalysis {
     /// substantive enough that the whole document could confidently be
     /// tagged with them. Intended as raw material for a future topic
     /// knowledge graph; not otherwise consumed by ranking or badges yet.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub related_topics: Vec<String>,
     /// The document's primary language, as a lowercase ISO 639-1 code
     /// (e.g. "en", "de") where possible, or null if it can't be determined.
@@ -135,16 +135,16 @@ pub struct DocumentAnalysis {
 
     // Core Q&A and Problem-Solving Fields
     /// Questions raised (explicit or implicit).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub questions: Vec<String>,
     /// Solutions/explanations provided by the document.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub answers: Vec<String>,
     /// Open questions left unaddressed.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub unanswered: Vec<String>,
     /// Assertions, arguments, or debatable statements.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub claims: Vec<String>,
     /// Number of distinct external sources, studies, or citations the
     /// document explicitly references as evidence for its claims (a source
@@ -161,10 +161,10 @@ pub struct DocumentAnalysis {
     pub problems: Problems,
 
     /// What the document solves (high-level).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub solves: Vec<String>,
     /// New issues introduced.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub raises: Vec<String>,
 
     // Entities
@@ -179,19 +179,19 @@ pub struct DocumentAnalysis {
     #[serde(default)]
     pub confidence: Option<f64>,
     /// Implicit assumptions in the text.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub assumptions: Vec<String>,
     /// Prerequisites mentioned (e.g., tools, knowledge).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub prerequisites: Vec<String>,
     /// Methods used (e.g., interviews, data analysis).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub methods: Vec<String>,
     /// Key findings/results.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub results: Vec<String>,
     /// Limitations of the analysis/document.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub limitations: Vec<String>,
 
     // Meta Fields
@@ -225,6 +225,34 @@ where
         PromotionalValue::Bool(false) => 0.0,
         PromotionalValue::Number(n) => n,
     }))
+}
+
+/// Accepts a JSON array of strings (the schema's actual shape for every
+/// `Vec<String>` field below) or a single bare string, wrapping the latter
+/// into a one-element vec instead of erroring. Real-world models
+/// occasionally collapse a one-item list field down to a plain string (seen
+/// in production: a `sequence expected, found string` parse failure that
+/// killed an entire page's analysis over one field) - same "one bad field
+/// shouldn't fail the whole document" reasoning as `deserialize_promotional`,
+/// just for a different type mismatch. `#[serde(default)]` alongside this on
+/// each field still covers the key-absent case; this only covers
+/// key-present-with-the-wrong-shape.
+fn deserialize_string_or_seq<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrSeq {
+        Seq(Vec<String>),
+        Single(String),
+    }
+    let value: Option<StringOrSeq> = Option::deserialize(deserializer)?;
+    Ok(match value {
+        Some(StringOrSeq::Seq(v)) => v,
+        Some(StringOrSeq::Single(s)) => vec![s],
+        None => Vec::new(),
+    })
 }
 
 /// LLM-judged quality dimensions, each scored relative to the document's own
@@ -276,13 +304,13 @@ impl Quality {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Problems {
     /// Problems explicitly solved.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub solved: Vec<String>,
     /// Problems discussed but not solved.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub discussed: Vec<String>,
     /// New problems introduced.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub raised: Vec<String>,
 }
 
@@ -291,22 +319,22 @@ pub struct Problems {
 pub struct Entities {
     /// The document's own author(s) (byline), if identifiable. Distinct
     /// from `people` - authors are not repeated there.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub authors: Vec<String>,
     /// All people mentioned (excluding the document's own author(s)).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub people: Vec<String>,
     /// Inferred owner (from pronouns or metadata).
     #[serde(default)]
     pub owner: Option<String>,
     /// All organizations mentioned.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub organizations: Vec<String>,
     /// All locations mentioned.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub locations: Vec<String>,
     /// All dates mentioned (YYYY-MM-DD format).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub dates: Vec<String>,
 }
 
@@ -314,13 +342,13 @@ pub struct Entities {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Meta {
     /// Fields that couldn't be filled + reasons.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub schema_gaps: Vec<String>,
     /// Fields where extraction failed.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub failed_attempts: Vec<String>,
     /// General warnings.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_seq")]
     pub warnings: Vec<String>,
 }
 
@@ -396,5 +424,37 @@ mod tests {
     fn promotional_defaults_to_none_when_absent() {
         let parsed: DocumentAnalysis = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed.promotional, None);
+    }
+
+    #[test]
+    fn string_or_seq_fields_accept_a_normal_array() {
+        let parsed: DocumentAnalysis = serde_json::from_str(r#"{"claims": ["a", "b"]}"#).unwrap();
+        assert_eq!(parsed.claims, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn string_or_seq_fields_wrap_a_bare_string_into_a_single_element_vec() {
+        // Regression: a real Mistral response collapsed a one-item list
+        // field down to a plain string, which used to fail the whole
+        // document's deserialization ("invalid type: string, expected a
+        // sequence").
+        let parsed: DocumentAnalysis = serde_json::from_str(r#"{"answers": "just one answer"}"#).unwrap();
+        assert_eq!(parsed.answers, vec!["just one answer".to_string()]);
+    }
+
+    #[test]
+    fn string_or_seq_fields_default_to_empty_when_absent() {
+        let parsed: DocumentAnalysis = serde_json::from_str("{}").unwrap();
+        assert!(parsed.related_topics.is_empty());
+    }
+
+    #[test]
+    fn string_or_seq_applies_to_nested_struct_fields_too() {
+        let parsed: DocumentAnalysis =
+            serde_json::from_str(r#"{"entities": {"authors": "Jane Doe"}, "problems": {"solved": "one problem"}, "meta": {"warnings": "one warning"}}"#)
+                .unwrap();
+        assert_eq!(parsed.entities.authors, vec!["Jane Doe".to_string()]);
+        assert_eq!(parsed.problems.solved, vec!["one problem".to_string()]);
+        assert_eq!(parsed.meta.warnings, vec!["one warning".to_string()]);
     }
 }
