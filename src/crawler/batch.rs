@@ -132,6 +132,14 @@ impl BatchQueue {
             .map(|b| b.batch_id.clone())
             .collect()
     }
+
+    /// Total pages across every in-flight batch - distinct from
+    /// `in_flight_batch_ids().len()`, which counts *batches*, not the
+    /// (usually much larger) number of individual pages awaiting results
+    /// within them.
+    pub fn in_flight_page_count(&self) -> usize {
+        self.in_flight.lock().unwrap().iter().map(|b| b.pages.len()).sum()
+    }
 }
 
 impl Default for BatchQueue {
@@ -205,5 +213,24 @@ mod tests {
     fn oldest_pending_age_is_none_when_empty() {
         let queue = BatchQueue::new();
         assert!(queue.oldest_pending_age().is_none());
+    }
+
+    #[test]
+    fn in_flight_page_count_sums_pages_across_every_in_flight_batch() {
+        let queue = BatchQueue::new();
+        assert_eq!(queue.in_flight_page_count(), 0);
+
+        queue.record_in_flight(InFlightBatch {
+            batch_id: "one".to_string(),
+            pages: vec![page("https://a.com"), page("https://b.com")],
+            submitted_at: Utc::now(),
+        });
+        queue.record_in_flight(InFlightBatch {
+            batch_id: "two".to_string(),
+            pages: vec![page("https://c.com")],
+            submitted_at: Utc::now(),
+        });
+        assert_eq!(queue.in_flight_page_count(), 3);
+        assert_eq!(queue.in_flight_batch_ids().len(), 2);
     }
 }
