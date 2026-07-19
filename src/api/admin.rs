@@ -163,6 +163,8 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         "seen_len": state.crawl_queue.seen_len(),
         "verify_queue_len": state.verify_queue.len(),
         "priority_queue_len": state.priority_queue.len(),
+        "batch_pending_len": state.batch_queue.pending_len(),
+        "batch_in_flight_len": state.batch_queue.in_flight_batch_ids().len(),
         "max_indexed_pages": max_indexed_pages,
         "interval_secs": state.config.crawler.interval_secs,
         "min_content_words": state.config.crawler.min_content_words,
