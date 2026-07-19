@@ -310,7 +310,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     // `distribute_links`).
     if settings.crawl_link_mode != "off" {
         if let Some(sitemap_urls) = state.sitemap.discover(&url).await {
-            let report = state.crawl_queue.seed(&sitemap_urls, settings.max_queue_size);
+            let report = state.crawl_queue.seed(&sitemap_urls, settings.max_queue_size, &settings.non_html_extensions);
             let mut detail = format!("{} URL(s) found, {} newly queued", sitemap_urls.len(), report.added);
             if report.dropped_queue_full > 0 {
                 detail.push_str(&format!(
@@ -346,7 +346,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
             // losing it for good.
             tracing::info!("Rate limited fetching {}, will retry later", url);
             state.events.push(url.as_str(), "rate limited: will retry later", None);
-            state.crawl_queue.force_seed(&[url.clone()], settings.max_queue_size);
+            state.crawl_queue.force_seed(&[url.clone()], settings.max_queue_size, &settings.non_html_extensions);
             return Ok(());
         }
         Err(e) => {
@@ -365,7 +365,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         )),
     );
 
-    let mut fetched = match pipeline::process_html_blocking(fetched_html).await {
+    let mut fetched = match pipeline::process_html_blocking(fetched_html, settings.non_html_extensions.clone()).await {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!("Failed to process {}: {}", url, e);
@@ -521,9 +521,9 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
                 "deferred: over adaptive word budget",
                 Some(format!("{} words > current allowance {} - will retry later", word_count, effective_allowance)),
             );
-            state.crawl_queue.force_seed(&[canonical_url.clone()], settings.max_queue_size);
+            state.crawl_queue.force_seed(&[canonical_url.clone()], settings.max_queue_size, &settings.non_html_extensions);
             if canonical_url != url {
-                state.crawl_queue.force_seed(&[url.clone()], settings.max_queue_size);
+                state.crawl_queue.force_seed(&[url.clone()], settings.max_queue_size, &settings.non_html_extensions);
             }
             return Ok(());
         } else if settings.oversized_document_action == "truncate" {
@@ -763,12 +763,12 @@ fn distribute_links(
 
     if propagate_internal && matches!(scope, CrawlScope::Internal | CrawlScope::Both) {
         for link in internal {
-            state.priority_queue.enqueue(link, &state.crawl_queue, settings.max_queue_size);
+            state.priority_queue.enqueue(link, &state.crawl_queue, settings.max_queue_size, &settings.non_html_extensions);
         }
     }
     if propagate_external && matches!(scope, CrawlScope::External | CrawlScope::Both) {
         for link in external {
-            state.priority_queue.enqueue(link, &state.crawl_queue, settings.max_queue_size);
+            state.priority_queue.enqueue(link, &state.crawl_queue, settings.max_queue_size, &settings.non_html_extensions);
         }
     }
 }

@@ -263,6 +263,23 @@
             truncated.</li>
         </ul>
 
+        <h6 id="fetching-non-html-extensions" class="mt-3">Non-HTML file extensions to skip</h6>
+        <p class="hero-tagline small mb-0">
+          Comma-separated file extensions (with or without a leading dot) treated as confidently
+          non-HTML — a URL ending in one of these is dropped at every link-discovery/seeding point
+          (scraped page links, sitemap discovery, admin seeds, priority-queue propagation) before it can
+          ever be fetched or spend an LLM call. Default is a broad baseline covering documents, images,
+          archives, media, and web-infrastructure files (PDFs, images, zips, CSS/JS, fonts, etc.) — feeding
+          a PDF or image through readability/LLM analysis either fails outright or, worse for a PDF whose
+          internal stream bytes often decode to superficially plausible ASCII, produces enough garbage
+          "text" to pass the thin-content check and burn a real, billed call analyzing binary noise.
+          Saving a blank field keeps the current list rather than emptying it, same convention as
+          <a href="#crawler-document-types">document types</a> — clearing this by accident should not
+          silently let every PDF/image back into the crawl queue. Removing an extension from this list
+          only takes effect on links discovered <em>after</em> the change; nothing already skipped is
+          retroactively reconsidered.
+        </p>
+
         <h6 id="crawler-priority-seeding" class="mt-3">Priority indexing for new seeds</h6>
         <p class="hero-tagline small mb-0">
           Controls what happens when URLs are submitted via <a href="#crawler-seeding">seeding</a>. The

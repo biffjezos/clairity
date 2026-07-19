@@ -338,14 +338,18 @@ pub async fn seed_handler(
         }
         let added = to_queue
             .iter()
-            .filter(|url| state.priority_queue.enqueue(url, &state.crawl_queue, settings.max_queue_size))
+            .filter(|url| {
+                state
+                    .priority_queue
+                    .enqueue(url, &state.crawl_queue, settings.max_queue_size, &settings.non_html_extensions)
+            })
             .count();
         (added, to_queue.len() - added)
     } else if force {
-        let report = state.crawl_queue.force_seed(&to_queue, settings.max_queue_size);
+        let report = state.crawl_queue.force_seed(&to_queue, settings.max_queue_size, &settings.non_html_extensions);
         (report.added, report.dropped_queue_full)
     } else {
-        let report = state.crawl_queue.seed(&to_queue, settings.max_queue_size);
+        let report = state.crawl_queue.seed(&to_queue, settings.max_queue_size, &settings.non_html_extensions);
         (report.added, report.dropped_queue_full)
     };
 
@@ -1103,6 +1107,7 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "near_duplicate_detection_is_both": settings.near_duplicate_detection == "both",
         "near_duplicate_similarity_threshold": settings.near_duplicate_similarity_threshold,
         "document_types": settings.document_types.join(", "),
+        "non_html_extensions": settings.non_html_extensions.join(", "),
         "llm_prompt_caching_enabled": settings.llm_prompt_caching_enabled,
         "max_content_words_mode_is_off": settings.max_content_words_mode == "off",
         "max_content_words_mode_is_adaptive": settings.max_content_words_mode == "adaptive",
@@ -1272,6 +1277,8 @@ pub struct CrawlerSettingsForm {
     #[serde(default)]
     pub document_types: String,
     #[serde(default)]
+    pub non_html_extensions: String,
+    #[serde(default)]
     pub max_content_words_mode: String,
     #[serde(default)]
     pub batch_processing_enabled: bool,
@@ -1354,6 +1361,15 @@ pub async fn update_crawler_settings_handler(
         if !document_types.is_empty() {
             settings.document_types = document_types;
         }
+        let non_html_extensions: Vec<String> = form
+            .non_html_extensions
+            .split(',')
+            .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !non_html_extensions.is_empty() {
+            settings.non_html_extensions = non_html_extensions;
+        }
         settings.max_content_words_mode = match form.max_content_words_mode.as_str() {
             "off" => "off",
             "adaptive" => "adaptive",
@@ -1374,7 +1390,7 @@ pub async fn update_crawler_settings_handler(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, max_queue_size={}, max_queue_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, link_density_threshold={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
+                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, max_queue_size={}, max_queue_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, link_density_threshold={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, non_html_extensions={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
                     settings.max_concurrent_domains,
                     settings.crawl_interval_secs,
                     settings.max_indexed_pages,
@@ -1394,6 +1410,7 @@ pub async fn update_crawler_settings_handler(
                     settings.near_duplicate_detection,
                     settings.near_duplicate_similarity_threshold,
                     settings.document_types,
+                    settings.non_html_extensions,
                     settings.batch_processing_enabled,
                     settings.batch_size,
                     settings.batch_timeout_hours,

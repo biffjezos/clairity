@@ -470,7 +470,7 @@ impl CrawlQueue {
     /// stop, not subject to the automatic breadth throttle. Still respects
     /// `max_size` (see `Settings::max_queue_size`) as a hard memory bound.
     /// Returns a report of what happened - see `EnqueueReport`.
-    pub fn seed(&self, urls: &[String], max_size: usize) -> EnqueueReport {
+    pub fn seed(&self, urls: &[String], max_size: usize, non_html_extensions: &[String]) -> EnqueueReport {
         let mut todo = self.todo.lock().unwrap();
         let seen = self.seen.lock().unwrap();
         let mut already_queued: HashSet<String> = todo.iter().cloned().collect();
@@ -481,7 +481,7 @@ impl CrawlQueue {
                 report.dropped_queue_full += 1;
                 continue;
             }
-            if crate::preprocessing::links::has_non_html_extension(url) {
+            if crate::preprocessing::links::has_non_html_extension(url, non_html_extensions) {
                 continue;
             }
             if seen.contains_key(url) || already_queued.contains(url) {
@@ -500,14 +500,14 @@ impl CrawlQueue {
     /// instead of being silently skipped. Still avoids adding the same URL
     /// twice within the same call or on top of what's already queued.
     /// Respects `max_size` (see `Settings::max_queue_size`) same as `seed`.
-    pub fn force_seed(&self, urls: &[String], max_size: usize) -> EnqueueReport {
+    pub fn force_seed(&self, urls: &[String], max_size: usize, non_html_extensions: &[String]) -> EnqueueReport {
         let mut todo = self.todo.lock().unwrap();
         let mut seen = self.seen.lock().unwrap();
         let mut already_queued: HashSet<String> = todo.iter().cloned().collect();
 
         let mut report = EnqueueReport::default();
         for url in urls {
-            if crate::preprocessing::links::has_non_html_extension(url) {
+            if crate::preprocessing::links::has_non_html_extension(url, non_html_extensions) {
                 continue;
             }
             seen.remove(url);
@@ -629,8 +629,8 @@ impl PriorityQueue {
     /// as a hard memory bound, but never `Settings::max_queue_domains` - a
     /// priority crawl is a deliberate admin override, same reasoning as
     /// `seed`/`force_seed`. Returns whether the URL was actually added.
-    pub fn enqueue(&self, url: &str, crawl_queue: &CrawlQueue, max_size: usize) -> bool {
-        if crate::preprocessing::links::has_non_html_extension(url) {
+    pub fn enqueue(&self, url: &str, crawl_queue: &CrawlQueue, max_size: usize, non_html_extensions: &[String]) -> bool {
+        if crate::preprocessing::links::has_non_html_extension(url, non_html_extensions) {
             return false;
         }
         if crawl_queue.is_seen(url) {
@@ -701,6 +701,13 @@ mod tests {
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn default_extensions() -> Vec<String> {
+        crate::preprocessing::links::DEFAULT_NON_HTML_EXTENSIONS
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
     }
 
     #[test]
@@ -795,7 +802,7 @@ mod tests {
         let queue = CrawlQueue::new();
         let urls = strings(&["https://a.com/1", "https://b.com/2"]);
 
-        assert_eq!(queue.seed(&urls, 10_000).added, 2);
+        assert_eq!(queue.seed(&urls, 10_000, &default_extensions()).added, 2);
         assert_eq!(queue.queue_len(), 2);
         assert_eq!(queue.dequeue().as_deref(), Some("https://a.com/1"));
         assert_eq!(queue.dequeue().as_deref(), Some("https://b.com/2"));
@@ -807,7 +814,7 @@ mod tests {
         queue.mark_seen("https://a.com/1");
 
         let urls = strings(&["https://a.com/1", "https://a.com/2", "https://a.com/2"]);
-        assert_eq!(queue.seed(&urls, 10_000).added, 1);
+        assert_eq!(queue.seed(&urls, 10_000, &default_extensions()).added, 1);
         assert_eq!(queue.queue_len(), 1);
     }
 
@@ -817,7 +824,7 @@ mod tests {
         queue.mark_seen("https://a.com/1");
 
         let urls = strings(&["https://a.com/1", "https://a.com/2", "https://a.com/2"]);
-        assert_eq!(queue.force_seed(&urls, 10_000).added, 2);
+        assert_eq!(queue.force_seed(&urls, 10_000, &default_extensions()).added, 2);
         assert_eq!(queue.queue_len(), 2);
         assert!(!queue.is_seen("https://a.com/1"));
     }
@@ -826,7 +833,7 @@ mod tests {
     fn seed_skips_non_html_extensions() {
         let queue = CrawlQueue::new();
         let urls = strings(&["https://a.com/paper.pdf", "https://a.com/real-page"]);
-        assert_eq!(queue.seed(&urls, 10_000).added, 1);
+        assert_eq!(queue.seed(&urls, 10_000, &default_extensions()).added, 1);
         assert_eq!(queue.dequeue().as_deref(), Some("https://a.com/real-page"));
     }
 
@@ -836,7 +843,7 @@ mod tests {
         queue.mark_seen("https://a.com/paper.pdf");
 
         let urls = strings(&["https://a.com/paper.pdf", "https://a.com/real-page"]);
-        assert_eq!(queue.force_seed(&urls, 10_000).added, 1);
+        assert_eq!(queue.force_seed(&urls, 10_000, &default_extensions()).added, 1);
         assert_eq!(queue.queue_len(), 1);
         assert!(queue.is_seen("https://a.com/paper.pdf"));
     }
@@ -845,7 +852,7 @@ mod tests {
     fn dequeue_batch_with_max_one_matches_plain_dequeue() {
         let queue = CrawlQueue::new();
         let urls = strings(&["https://a.com/1", "https://a.com/2", "https://b.com/1"]);
-        queue.seed(&urls, 10_000);
+        queue.seed(&urls, 10_000, &default_extensions());
 
         let batch = queue.dequeue_batch_distinct_domains(1);
         assert_eq!(batch, vec!["https://a.com/1".to_string()]);
@@ -861,7 +868,7 @@ mod tests {
             "https://b.com/1",
             "https://c.com/1",
         ]);
-        queue.seed(&urls, 10_000);
+        queue.seed(&urls, 10_000, &default_extensions());
 
         let batch = queue.dequeue_batch_distinct_domains(2);
         assert_eq!(batch, vec!["https://a.com/1".to_string(), "https://b.com/1".to_string()]);
@@ -875,7 +882,7 @@ mod tests {
     #[test]
     fn dequeue_batch_returns_fewer_than_max_when_queue_is_short() {
         let queue = CrawlQueue::new();
-        queue.seed(&strings(&["https://a.com/1"]), 10_000);
+        queue.seed(&strings(&["https://a.com/1"]), 10_000, &default_extensions());
 
         assert_eq!(queue.dequeue_batch_distinct_domains(5).len(), 1);
         assert_eq!(queue.queue_len(), 0);
@@ -893,7 +900,7 @@ mod tests {
             "https://a.com/2",
             "https://a.com/3",
             "https://a.com/4",
-        ]), 10_000);
+        ]), 10_000, &default_extensions());
 
         let batch = queue.dequeue_batch_distinct_domains(4);
         assert_eq!(batch.len(), 4);
@@ -910,7 +917,7 @@ mod tests {
             "https://a.com/2",
             "https://a.com/3",
             "https://b.com/1",
-        ]), 10_000);
+        ]), 10_000, &default_extensions());
 
         let batch = queue.dequeue_batch_distinct_domains(4);
         assert_eq!(batch.len(), 4);
@@ -926,7 +933,7 @@ mod tests {
             "https://b.com/1",
             "https://c.com/1",
         ]);
-        queue.seed(&urls, 10_000);
+        queue.seed(&urls, 10_000, &default_extensions());
 
         let batch = queue.dequeue_batch_random_distinct_domains(2);
         assert_eq!(batch.len(), 2);
@@ -946,7 +953,7 @@ mod tests {
             "https://a.com/2",
             "https://a.com/3",
             "https://a.com/4",
-        ]), 10_000);
+        ]), 10_000, &default_extensions());
 
         let batch = queue.dequeue_batch_random_distinct_domains(4);
         assert_eq!(batch.len(), 4);
@@ -958,7 +965,7 @@ mod tests {
         let queue = CrawlQueue::new();
         assert_eq!(queue.dequeue_batch_random_distinct_domains(3), Vec::<String>::new());
 
-        queue.seed(&strings(&["https://a.com/1"]), 10_000);
+        queue.seed(&strings(&["https://a.com/1"]), 10_000, &default_extensions());
         assert_eq!(queue.dequeue_batch_random_distinct_domains(0), Vec::<String>::new());
         assert_eq!(queue.queue_len(), 1);
     }
@@ -966,7 +973,7 @@ mod tests {
     #[test]
     fn dequeue_batch_dispatches_to_random_or_fifo_by_flag() {
         let queue = CrawlQueue::new();
-        queue.seed(&strings(&["https://a.com/1", "https://b.com/1"]), 10_000);
+        queue.seed(&strings(&["https://a.com/1", "https://b.com/1"]), 10_000, &default_extensions());
 
         assert_eq!(queue.dequeue_batch(1, false), vec!["https://a.com/1".to_string()]);
         assert_eq!(queue.dequeue_batch(1, true).len(), 1);
@@ -1006,8 +1013,8 @@ mod tests {
     fn priority_queue_dedupes_pending_urls() {
         let crawl_queue = CrawlQueue::new();
         let priority_queue = PriorityQueue::new();
-        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
-        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000, &default_extensions());
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000, &default_extensions());
         assert_eq!(priority_queue.len(), 1);
     }
 
@@ -1016,7 +1023,7 @@ mod tests {
         let crawl_queue = CrawlQueue::new();
         crawl_queue.mark_seen("https://a.com/1");
         let priority_queue = PriorityQueue::new();
-        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000, &default_extensions());
         assert_eq!(priority_queue.len(), 0);
     }
 
@@ -1024,7 +1031,7 @@ mod tests {
     fn priority_queue_skips_non_html_extensions() {
         let crawl_queue = CrawlQueue::new();
         let priority_queue = PriorityQueue::new();
-        priority_queue.enqueue("https://a.com/paper.pdf", &crawl_queue, 10_000);
+        priority_queue.enqueue("https://a.com/paper.pdf", &crawl_queue, 10_000, &default_extensions());
         assert_eq!(priority_queue.len(), 0);
     }
 
@@ -1032,9 +1039,9 @@ mod tests {
     fn priority_queue_dequeue_batch_is_fifo_and_capped() {
         let crawl_queue = CrawlQueue::new();
         let priority_queue = PriorityQueue::new();
-        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
-        priority_queue.enqueue("https://a.com/2", &crawl_queue, 10_000);
-        priority_queue.enqueue("https://a.com/3", &crawl_queue, 10_000);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000, &default_extensions());
+        priority_queue.enqueue("https://a.com/2", &crawl_queue, 10_000, &default_extensions());
+        priority_queue.enqueue("https://a.com/3", &crawl_queue, 10_000, &default_extensions());
 
         let batch = priority_queue.dequeue_batch(2, false);
         assert_eq!(batch, vec!["https://a.com/1".to_string(), "https://a.com/2".to_string()]);
@@ -1045,9 +1052,9 @@ mod tests {
     fn priority_queue_random_dequeue_batch_returns_requested_count() {
         let crawl_queue = CrawlQueue::new();
         let priority_queue = PriorityQueue::new();
-        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
-        priority_queue.enqueue("https://a.com/2", &crawl_queue, 10_000);
-        priority_queue.enqueue("https://a.com/3", &crawl_queue, 10_000);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000, &default_extensions());
+        priority_queue.enqueue("https://a.com/2", &crawl_queue, 10_000, &default_extensions());
+        priority_queue.enqueue("https://a.com/3", &crawl_queue, 10_000, &default_extensions());
 
         let batch = priority_queue.dequeue_batch(2, true);
         assert_eq!(batch.len(), 2);
@@ -1058,10 +1065,10 @@ mod tests {
     fn priority_queue_clear_empties_pending_and_allows_re_enqueue() {
         let crawl_queue = CrawlQueue::new();
         let priority_queue = PriorityQueue::new();
-        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000, &default_extensions());
         priority_queue.clear();
         assert_eq!(priority_queue.len(), 0);
-        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000, &default_extensions());
         assert_eq!(priority_queue.len(), 1);
     }
 
@@ -1070,11 +1077,11 @@ mod tests {
         let crawl_queue = CrawlQueue::new();
         crawl_queue.mark_seen("https://a.com/1");
         let priority_queue = PriorityQueue::new();
-        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000, &default_extensions());
         assert_eq!(priority_queue.len(), 0);
 
         crawl_queue.clear_seen("https://a.com/1");
-        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000, &default_extensions());
         assert_eq!(priority_queue.len(), 1);
     }
 
@@ -1110,7 +1117,7 @@ mod tests {
     #[test]
     fn remove_domain_purges_only_matching_pending_urls() {
         let queue = CrawlQueue::new();
-        queue.seed(&strings(&["https://a.com/1", "https://a.com/2", "https://b.com/1"]), 10_000);
+        queue.seed(&strings(&["https://a.com/1", "https://a.com/2", "https://b.com/1"]), 10_000, &default_extensions());
 
         assert_eq!(queue.remove_domain("a.com"), 2);
         assert_eq!(queue.queue_len(), 1);
@@ -1120,7 +1127,7 @@ mod tests {
     #[test]
     fn remove_domain_is_case_insensitive_and_returns_zero_for_no_match() {
         let queue = CrawlQueue::new();
-        queue.seed(&strings(&["https://A.com/1"]), 10_000);
+        queue.seed(&strings(&["https://A.com/1"]), 10_000, &default_extensions());
 
         assert_eq!(queue.remove_domain("a.COM"), 1);
         assert_eq!(queue.remove_domain("c.com"), 0);
@@ -1133,7 +1140,7 @@ mod tests {
             "https://shortform.com/best-books/genre/business",
             "https://shortform.com/best-books/genre/career",
             "https://shortform.com/blog/some-article",
-        ]), 10_000);
+        ]), 10_000, &default_extensions());
 
         assert_eq!(queue.remove_matching("best-books/genre"), 2);
         assert_eq!(queue.queue_len(), 1);
@@ -1143,7 +1150,7 @@ mod tests {
     #[test]
     fn remove_matching_is_case_insensitive_and_returns_zero_for_no_match() {
         let queue = CrawlQueue::new();
-        queue.seed(&strings(&["https://example.com/Best-Books/Genre/x"]), 10_000);
+        queue.seed(&strings(&["https://example.com/Best-Books/Genre/x"]), 10_000, &default_extensions());
 
         assert_eq!(queue.remove_matching("best-books/genre"), 1);
         assert_eq!(queue.remove_matching("nope"), 0);
@@ -1152,7 +1159,7 @@ mod tests {
     #[test]
     fn remove_urls_purges_only_the_listed_urls() {
         let queue = CrawlQueue::new();
-        queue.seed(&strings(&["https://a.com/1", "https://a.com/2", "https://b.com/1"]), 10_000);
+        queue.seed(&strings(&["https://a.com/1", "https://a.com/2", "https://b.com/1"]), 10_000, &default_extensions());
 
         let removed = queue.remove_urls(&strings(&["https://a.com/1", "https://nope.com/x"]));
         assert_eq!(removed, 1);

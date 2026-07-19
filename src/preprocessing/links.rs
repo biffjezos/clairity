@@ -29,27 +29,34 @@ const EXCLUDED_PATH_PREFIXES: &[&str] = &["/cdn-cgi/"];
 /// MIN_CONTENT_WORDS and burn a real, billed LLM call analyzing binary
 /// noise instead of content. Applies to sitemap-discovered URLs and
 /// admin-submitted seeds too, not just scraped page links - see
-/// `CrawlQueue::seed`/`force_seed`.
-const NON_HTML_EXTENSIONS: &[&str] = &[
+/// `CrawlQueue::seed`/`force_seed`. This is only the *default* list now -
+/// see `Settings.non_html_extensions`, which starts out as exactly this set
+/// but is admin-editable at runtime (e.g. to allow PDFs back in, if a real
+/// PDF-extraction feature is ever built, without a code change/redeploy).
+pub const DEFAULT_NON_HTML_EXTENSIONS: &[&str] = &[
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "zip", "rar", "7z", "tar", "gz",
     "jpg", "jpeg", "png", "gif", "webp", "svg", "bmp", "ico", "tiff", "mp3", "mp4", "wav", "avi",
     "mov", "webm", "ogg", "css", "js", "json", "xml", "rss", "woff", "woff2", "ttf", "eot", "exe",
     "dmg", "apk",
 ];
 
-/// Whether `url_or_path` ends in a file extension from `NON_HTML_EXTENSIONS`
-/// - works on either a full URL string or a bare `Url::path()`, since it
-/// strips any query string/fragment first and only looks at the last path
-/// segment. Extensionless paths (the overwhelming majority of real pages)
-/// and unrecognized extensions both pass through - this only rejects
+/// Whether `url_or_path` ends in a file extension from `extensions` (see
+/// `Settings.non_html_extensions`, `DEFAULT_NON_HTML_EXTENSIONS`) - works on
+/// either a full URL string or a bare `Url::path()`, since it strips any
+/// query string/fragment first and only looks at the last path segment.
+/// Extensionless paths (the overwhelming majority of real pages) and
+/// unrecognized extensions both pass through - this only rejects
 /// confidently-non-HTML resources, the same "default allow when unsure"
 /// stance as the rest of the crawler (robots.txt, exclusions, etc.).
-pub fn has_non_html_extension(url_or_path: &str) -> bool {
+pub fn has_non_html_extension(url_or_path: &str, extensions: &[String]) -> bool {
     let without_fragment = url_or_path.split('#').next().unwrap_or(url_or_path);
     let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
     let last_segment = without_query.rsplit('/').next().unwrap_or(without_query);
     match last_segment.rsplit_once('.') {
-        Some((_, ext)) => NON_HTML_EXTENSIONS.contains(&ext.to_lowercase().as_str()),
+        Some((_, ext)) => {
+            let ext = ext.to_lowercase();
+            extensions.iter().any(|e| e == &ext)
+        }
         None => false,
     }
 }
@@ -150,13 +157,14 @@ pub fn normalize_url(url: &Url) -> Url {
 /// classified as internal (same host as `base`) or external.
 ///
 /// Non-http(s) schemes (mailto:, tel:, javascript:) are dropped, links
-/// matching `EXCLUDED_PATH_PREFIXES` are dropped, links with a
-/// `NON_HTML_EXTENSIONS` file extension (PDFs, images, etc. - see
-/// `has_non_html_extension`) are dropped, fragments are stripped so
-/// `#section` anchors don't look like distinct crawl targets, and URLs
-/// are normalized (see `normalize_url`) so cosmetic differences like a
-/// duplicate trailing slash don't produce duplicate crawl targets.
-pub fn extract_links(html: &str, base: &Url) -> LinkSet {
+/// matching `EXCLUDED_PATH_PREFIXES` are dropped, links with a file
+/// extension in `non_html_extensions` (PDFs, images, etc. - see
+/// `has_non_html_extension`, `Settings.non_html_extensions`) are dropped,
+/// fragments are stripped so `#section` anchors don't look like distinct
+/// crawl targets, and URLs are normalized (see `normalize_url`) so cosmetic
+/// differences like a duplicate trailing slash don't produce duplicate
+/// crawl targets.
+pub fn extract_links(html: &str, base: &Url, non_html_extensions: &[String]) -> LinkSet {
     let document = Html::parse_document(html);
     let selector = match Selector::parse("a[href]") {
         Ok(s) => s,
@@ -187,7 +195,7 @@ pub fn extract_links(html: &str, base: &Url) -> LinkSet {
             continue;
         }
 
-        if has_non_html_extension(resolved.path()) {
+        if has_non_html_extension(resolved.path(), non_html_extensions) {
             continue;
         }
 
@@ -215,6 +223,10 @@ mod tests {
 
     fn base() -> Url {
         Url::parse("https://example.com/articles/one").unwrap()
+    }
+
+    fn default_extensions() -> Vec<String> {
+        DEFAULT_NON_HTML_EXTENSIONS.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
@@ -309,7 +321,7 @@ mod tests {
             <a href="/post//">Same page, malformed link</a>
         "#;
 
-        let links = extract_links(html, &base());
+        let links = extract_links(html, &base(), &default_extensions());
         assert_eq!(links.internal.len(), 1);
         assert_eq!(links.internal[0], "https://example.com/post");
     }
@@ -322,7 +334,7 @@ mod tests {
             <a href="https://other.com/page">External</a>
         "#;
 
-        let links = extract_links(html, &base());
+        let links = extract_links(html, &base(), &default_extensions());
         assert_eq!(links.internal.len(), 2);
         assert_eq!(links.external.len(), 1);
         assert!(links.internal.contains(&"https://example.com/articles/two".to_string()));
@@ -336,7 +348,7 @@ mod tests {
         // to the same host, so they're the same domain.
         let html = r#"<a href="https://www.example.com/about">Same site, www form</a>"#;
 
-        let links = extract_links(html, &base());
+        let links = extract_links(html, &base(), &default_extensions());
         assert_eq!(links.internal, vec!["https://example.com/about".to_string()]);
         assert!(links.external.is_empty());
     }
@@ -349,7 +361,7 @@ mod tests {
             <a href="tel:+1234567890">Phone</a>
         "#;
 
-        let links = extract_links(html, &base());
+        let links = extract_links(html, &base(), &default_extensions());
         assert!(links.internal.is_empty());
         assert!(links.external.is_empty());
     }
@@ -362,7 +374,7 @@ mod tests {
             <a href="/real-article">Real content</a>
         "#;
 
-        let links = extract_links(html, &base());
+        let links = extract_links(html, &base(), &default_extensions());
         assert_eq!(links.internal.len(), 1);
         assert_eq!(links.internal[0], "https://example.com/real-article");
     }
@@ -375,24 +387,24 @@ mod tests {
             <a href="/real-article">Real content</a>
         "#;
 
-        let links = extract_links(html, &base());
+        let links = extract_links(html, &base(), &default_extensions());
         assert_eq!(links.internal.len(), 1);
         assert_eq!(links.internal[0], "https://example.com/real-article");
     }
 
     #[test]
     fn has_non_html_extension_matches_case_insensitively_and_ignores_query_and_fragment() {
-        assert!(has_non_html_extension("https://example.com/paper.pdf"));
-        assert!(has_non_html_extension("https://example.com/paper.PDF"));
-        assert!(has_non_html_extension("https://example.com/paper.pdf?ref=abc"));
-        assert!(has_non_html_extension("https://example.com/paper.pdf#section-1"));
+        assert!(has_non_html_extension("https://example.com/paper.pdf", &default_extensions()));
+        assert!(has_non_html_extension("https://example.com/paper.PDF", &default_extensions()));
+        assert!(has_non_html_extension("https://example.com/paper.pdf?ref=abc", &default_extensions()));
+        assert!(has_non_html_extension("https://example.com/paper.pdf#section-1", &default_extensions()));
     }
 
     #[test]
     fn has_non_html_extension_allows_extensionless_and_html_paths() {
-        assert!(!has_non_html_extension("https://example.com/articles/one"));
-        assert!(!has_non_html_extension("https://example.com/v1.2/page"));
-        assert!(!has_non_html_extension("https://example.com/index.html"));
+        assert!(!has_non_html_extension("https://example.com/articles/one", &default_extensions()));
+        assert!(!has_non_html_extension("https://example.com/v1.2/page", &default_extensions()));
+        assert!(!has_non_html_extension("https://example.com/index.html", &default_extensions()));
     }
 
     #[test]
@@ -403,7 +415,7 @@ mod tests {
             <a href="/page">C</a>
         "#;
 
-        let links = extract_links(html, &base());
+        let links = extract_links(html, &base(), &default_extensions());
         assert_eq!(links.internal.len(), 1);
         assert_eq!(links.internal[0], "https://example.com/page");
     }

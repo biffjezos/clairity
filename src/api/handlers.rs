@@ -422,7 +422,12 @@ pub async fn analyze_handler(
             )),
         );
 
-        match pipeline::process_html_blocking(fetched_html).await {
+        let non_html_extensions = if let Some(db) = &state.db {
+            db.load_settings().await.unwrap_or_default().non_html_extensions
+        } else {
+            crate::db::Settings::default().non_html_extensions
+        };
+        match pipeline::process_html_blocking(fetched_html, non_html_extensions).await {
             Ok(fetched) => {
                 state.events.push(
                     event_subject.as_str(),
