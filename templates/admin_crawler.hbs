@@ -213,7 +213,7 @@
                      class="form-control form-control-sm" value="{{batch_size}}">
             </div>
             <div class="col-6 col-md-3">
-              <label for="batch-timeout-hours" class="form-label hero-tagline small mb-1">Timeout (hours)</label>
+              <label for="batch-timeout-hours" class="form-label hero-tagline small mb-1">Batch timeout (hours) <a href="/admin/handbook#crawler-batch-processing" class="text-muted">(?)</a></label>
               <input type="number" min="1" step="1" id="batch-timeout-hours" name="batch_timeout_hours"
                      class="form-control form-control-sm" value="{{batch_timeout_hours}}">
             </div>
@@ -418,7 +418,7 @@
           <li><span>LLM_BACKEND</span><span>{{llm_backend}}</span></li>
           <li><span>LLM_API_KEY</span><span>{{#if env_llm_api_key_set}}found{{else}}<strong class="text-danger">empty</strong>{{/if}}</span></li>
           <li><span>LLM_MODEL</span><span>{{llm_model}}</span></li>
-          <li><span>LLM_TIMEOUT</span><span>{{llm_timeout_secs}}s</span></li>
+          <li><span>LLM_TIMEOUT <a href="/admin/handbook#crawler-llm-providers" class="text-muted">(?)</a></span><span>{{llm_timeout_secs}}s</span></li>
         </ul>
 
         <p class="hero-tagline small mb-1"><strong>Bulk indexing (crawler)</strong></p>
@@ -427,11 +427,17 @@
             <li><span>LLM_INDEX_BACKEND</span><span>{{llm_index_backend}}</span></li>
             <li><span>LLM_INDEX_API_KEY</span><span>{{#if env_llm_index_api_key_set}}found{{else}}<strong class="text-danger">empty</strong>{{/if}}</span></li>
             <li><span>LLM_INDEX_MODEL</span><span>{{llm_index_model}}</span></li>
-            <li><span>LLM_INDEX_TIMEOUT</span><span>{{llm_index_timeout_secs}}s</span></li>
+            <li><span>LLM_INDEX_TIMEOUT <a href="/admin/handbook#crawler-llm-providers" class="text-muted">(?)</a></span><span>{{llm_index_timeout_secs}}s</span></li>
           {{else}}
             <li><span>LLM_INDEX_*</span><span class="text-muted">not set</span></li>
           {{/if}}
         </ul>
+        <p class="text-muted small mb-3">
+          These two are per-HTTP-call timeouts (seconds) for a single LLM request, set via env vars —
+          not related to "Batch timeout" above, which is an hours-scale buffer/job staleness threshold,
+          editable without a redeploy. See <a href="/admin/handbook#crawler-timeouts">the handbook</a>
+          for all three timeouts in one place.
+        </p>
 
         <details>
           <summary class="hero-tagline small">Prompt schema preview</summary>

@@ -121,6 +121,30 @@ Proposed: pull the gating rules into one shared "is this queue allowed to
 advance right now" check instead of re-deriving it ad hoc every time a
 new global gate gets added.
 
+## Author/byline extraction fix
+
+Real bug report: an indexed article with a clear byline (e.g. "Posted on
+May 2, 2025 by Michael LaBossiere" on
+`https://aphilosopher.drmcl.com/2025/05/02/`) shows no author in the
+search result, even though the result-card template already renders
+`entities.authors` when it's populated — confirmed by code trace, so this
+is an extraction gap, not a display gap. Two generic (non-site-specific)
+candidate fixes, per the user's explicit constraint **"Avoid adding a site
+specific html tag for the author"**:
+
+- Standard `<meta name="author">` / JSON-LD `author` extraction from the
+  raw HTML before it's stripped for the LLM prompt.
+- A generic "By NAME" / "Posted ... by NAME" text-pattern match over the
+  cleaned document text.
+
+**Blocked**: direct fetch of the example URL fails in this sandbox both
+via `curl` (agent-proxy policy denial for non-allowlisted domains) and via
+`WebFetch` (genuine 403 from the site itself, likely bot-protection) — so
+the actual HTML/byline markup on that page hasn't been inspected yet.
+Needs either the user to paste the relevant HTML snippet, or some other
+way to inspect the page, before either candidate fix can be implemented
+correctly instead of guessed at.
+
 ## Hygiene / process
 
 - **Escape live-log event fields before `innerHTML` insertion.**

@@ -324,10 +324,29 @@
           call per page, immediately. On, pages are buffered instead and submitted together to the active
           LLM backend's async batch API (Anthropic, OpenAI, and Mistral all support this) once the buffer
           reaches <strong>batch size</strong> pages — or, if it's been waiting longer than
-          <strong>timeout</strong> hours without filling, submitted anyway at whatever size it has. A
-          batch job that fails, times out, or is missing a page from its results has that page pushed
-          back into the buffer for resubmission — it is not re-fetched, since the page content was
-          already captured; only the LLM step is retried.
+          <strong>batch timeout</strong> hours without filling, submitted anyway at whatever size it has.
+          The live event log's "submitting batch" entry says which of the two triggered it ("buffer full
+          (N pages)" vs. "buffer timeout forced").
+        </p>
+        <p class="hero-tagline small mb-0">
+          <strong>Batch timeout does double duty</strong> — the same number also caps how long an
+          already-submitted job is allowed to sit waiting for results: if a job hasn't come back within
+          that many hours of submission, it's treated as failed and its pages are pushed back into the
+          buffer for resubmission (the event log calls this one out separately as "in-flight batch job
+          timed out ... (no result from LLM backend)", distinct from "buffer timeout forced" above). A
+          batch job that fails outright, or comes back missing a page from its results, gets the same
+          treatment. Either way the page itself is never re-fetched — its content was already captured;
+          only the LLM step is retried.
+        </p>
+        <p class="hero-tagline small mb-0">
+          <strong>Interaction with pause</strong>: pausing the crawler stops <em>new</em> batch
+          submissions — pages already sitting in the buffer just keep accumulating (crawling for
+          <a href="#crawler-priority-seeding">priority seeds</a> still runs while paused, same as
+          always, and can keep adding to the buffer) without being sent off, even if the buffer fills or
+          the timeout elapses while paused. It does not touch jobs already submitted before the pause:
+          those keep polling for results and finish normally either way, since abandoning a job that's
+          already been billed for would waste it. Once resumed, a buffer sitting at or past the submit
+          threshold goes out on the very next tick.
         </p>
         <p class="hero-tagline small mb-0">
           The cost estimate prefers real observed data once available: once at least one page has
@@ -370,6 +389,26 @@
           once more than one page is analyzed within the provider's cache window (typically a few
           minutes); a genuinely one-off call pays a small premium on the first request instead.
         </p>
+
+        <h6 id="crawler-timeouts" class="mt-3">The three "timeout"s, side by side</h6>
+        <p class="hero-tagline small mb-0">
+          Three unrelated settings all get called some form of "timeout" — worth listing together once,
+          since they live in different places on the page and are easy to conflate:
+        </p>
+        <ul class="hero-tagline small mb-0">
+          <li><strong>Batch timeout (hours)</strong> — <a href="#crawler-batch-processing">batch
+            processing</a>'s one setting, doing two jobs: how long a partially-filled buffer waits before
+            submitting anyway, <em>and</em> how long an already-submitted job is allowed to sit waiting
+            for results before it's given up on and requeued. Admin-editable, takes effect immediately,
+            no redeploy.</li>
+          <li><strong>LLM_TIMEOUT</strong> (seconds) — the HTTP client timeout for a single interactive
+            <code>/api/analyze</code> request to the LLM backend. Set via environment variable only;
+            changing it requires a redeploy. Unrelated to batch processing.</li>
+          <li><strong>LLM_INDEX_TIMEOUT</strong> (seconds) — the same per-request HTTP timeout, but for
+            the separate bulk-indexing backend if one is configured (see
+            <a href="#crawler-llm-providers">LLM providers</a> below). Also env-only, also
+            redeploy-only.</li>
+        </ul>
 
         <h6 id="crawler-llm-providers" class="mt-3">LLM providers</h6>
         <p class="hero-tagline small mb-0">
