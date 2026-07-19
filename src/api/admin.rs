@@ -947,7 +947,17 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "db_configured": state.db.is_some(),
         "max_concurrent_domains": settings.max_concurrent_domains,
         "crawl_interval_secs": settings.crawl_interval_secs,
+        "effective_crawl_interval_secs": if settings.crawl_interval_secs > 0 {
+            settings.crawl_interval_secs
+        } else {
+            state.config.crawler.interval_secs
+        },
         "max_indexed_pages": settings.max_indexed_pages,
+        "effective_max_indexed_pages": if settings.max_indexed_pages > 0 {
+            settings.max_indexed_pages
+        } else {
+            state.config.crawler.max_indexed_pages
+        },
         "random_order": settings.random_order,
         "require_title": settings.require_title,
         "count_usable_only": settings.count_usable_only,
