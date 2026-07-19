@@ -269,8 +269,7 @@
               </label>
               <input type="number" min="0" step="1" id="min-content-words"
                      name="min_content_words" class="form-control form-control-sm"
-                     placeholder="{{env_min_content_words}} (env default)"
-                     value="{{#if min_content_words}}{{min_content_words}}{{/if}}">
+                     value="{{min_content_words}}">
               <p class="hero-tagline small mb-0 mt-1">
                 0 = use the MIN_CONTENT_WORDS env default (currently {{env_min_content_words}}). Below this,
                 a page is stored as link_only without spending an LLM call.
