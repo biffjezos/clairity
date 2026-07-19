@@ -186,7 +186,7 @@ impl RobotsCache {
 mod tests {
     use super::*;
 
-    const UA: &str = "clairity by hammeley.info";
+    const UA: &str = "clairity.hammeley.info";
 
     #[test]
     fn allows_everything_when_no_rules_apply() {

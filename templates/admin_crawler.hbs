@@ -229,7 +229,13 @@
             </div>
           </div>
           <p class="hero-tagline small mb-0">
-            {{#if estimated_cost_per_batch}}Est. cost per batch: ${{estimated_cost_per_batch}}{{else}}Est. cost per batch: —{{/if}}
+            {{#if estimated_cost_per_batch}}
+              Est. cost per batch: ${{estimated_cost_per_batch}}
+              {{#if cost_estimate_uses_real_data}}<span class="text-muted">(from actual usage so far)</span>
+              {{else}}<span class="text-muted">(projected - no real usage recorded yet)</span>{{/if}}
+            {{else}}
+              Est. cost per batch: —
+            {{/if}}
           </p>
         </div>
       </div>

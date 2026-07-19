@@ -330,13 +330,19 @@
           already captured; only the LLM step is retried.
         </p>
         <p class="hero-tagline small mb-0">
-          The cost estimate uses <a href="#fetching-max-content-words">max content words</a> as a
-          per-page input-token assumption and a fixed 500-token assumption for output; it only appears
-          once both a word cap and a price are set. With
-          <a href="#crawler-prompt-caching">prompt caching</a> also on, the estimate accounts for it:
-          only the first page in a batch pays full price for the shared schema+instructions prefix, every
-          subsequent page is estimated at the roughly 10% cache-read rate for that portion — each page's
-          own unique content is always full price, since that part is never cached.
+          The cost estimate prefers real observed data once available: once at least one page has
+          actually been analyzed, it computes average prompt/completion/cached tokens per page directly
+          from the accumulated request counters and projects the next batch's cost from those - this
+          deployment's real prompt overhead, document length, and cache hit rate, not a guess. The admin
+          page marks the figure "(from actual usage so far)" in that case. Before any real data exists (a
+          fresh deployment, or right after a
+          <a href="#admin-overview-crawler">counter reset</a>), it falls back to a synthetic projection
+          instead, marked "(projected - no real usage recorded yet)": <a href="#fetching-max-content-words">max
+          content words</a> as a per-page input-token assumption and a fixed 500-token assumption for
+          output. The synthetic path only appears once both a word cap and a price are set; with
+          <a href="#crawler-prompt-caching">prompt caching</a> also on, it further assumes only the first
+          page in a batch pays full price for the shared schema+instructions prefix, with every
+          subsequent page estimated at the roughly 10% cache-read rate for that portion.
         </p>
 
         <h6 id="crawler-document-types" class="mt-3">Document types</h6>
