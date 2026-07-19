@@ -113,20 +113,17 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
         state.config.crawler.max_indexed_pages
     };
 
-    // Deliberately not gated by `paused`, same reasoning as the
-    // priority queue below: pausing means "don't advance the regular
-    // queue," not "abandon batch jobs already submitted and awaiting
-    // results."
-    process_batches(state, db, &settings).await;
-
     // `max_indexed_pages` is now a hard ceiling checked before *any* new
-    // crawling starts - priority or regular alike. This used to sit after
-    // the priority-queue block specifically so a prioritized seed could
-    // finish even at/over the cap; that let a broad priority propagation
-    // mode (e.g. "seed + all links") index arbitrarily far past a
-    // configured cap with no ceiling at all, silently costing real money
-    // on real LLM calls the cap was supposed to bound. There is no longer
-    // any crawl path that bypasses this check.
+    // crawling starts - priority or regular alike, AND before any
+    // completed batch job gets written to the DB (see `process_batches`
+    // below). This used to sit after the priority-queue block, and before
+    // that, batch completion wasn't gated by it at all - either gap let a
+    // burst of previously-submitted batch jobs (submitted back when the
+    // corpus was still under cap, but completing all together later) dump
+    // thousands of pages into the DB in a single tick with zero regard for
+    // the cap, no matter how the interval or pause settings were tuned.
+    // There is no longer any crawl or batch-completion path that bypasses
+    // this check.
     let indexed_count = if settings.count_usable_only {
         db.count_usable().await
     } else {
@@ -139,7 +136,8 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
             return interval_secs;
         }
     };
-    if indexed_count >= max_indexed_pages {
+    let at_index_limit = indexed_count >= max_indexed_pages;
+    if at_index_limit {
         tracing::debug!(
             "Crawler paused: {} pages indexed, at max_indexed_pages={}",
             indexed_count,
@@ -157,10 +155,19 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
                 )),
             );
         }
-        return interval_secs;
-    }
-    if state.crawl_queue.set_at_index_limit(false) {
+    } else if state.crawl_queue.set_at_index_limit(false) {
         state.events.push("(crawler)", "crawler resumed: back under index limit", None);
+    }
+
+    // Submission is gated by `paused` (don't start new work), and both
+    // submission and *finishing* a completed batch are gated by
+    // `at_index_limit` (don't grow the corpus past the cap). Polling batch
+    // status and requeuing a genuinely stuck/timed-out batch still happen
+    // unconditionally either way - see `process_batches`'s own comments.
+    process_batches(state, db, &settings, at_index_limit).await;
+
+    if at_index_limit {
+        return interval_secs;
     }
 
     if paused {
@@ -773,9 +780,43 @@ async fn distribute_links(
     // even though there's no room to actively crawl it right now (see
     // `Store::store_link_stub_if_new`). Best-effort: a failure here doesn't
     // affect the crawl itself, so it's logged, not propagated.
-    for dropped_url in &report.dropped_queue_full_urls {
-        if let Err(e) = db.store_link_stub_if_new(dropped_url).await {
-            tracing::warn!("Failed to store link stub for {}: {}", dropped_url, e);
+    //
+    // This is bookkeeping, not a new crawl - but every stub is still a new
+    // DB document, and one page can drop dozens to hundreds of links at
+    // once when the queue is near full (seen in production: 12, 52, 91
+    // dropped links from three consecutive pages in the same tick). With
+    // no cap check here, that alone could blow the crawler well past
+    // `max_indexed_pages` inside a single already-permitted tick, even
+    // right after the tick-level check confirmed the corpus was under the
+    // cap - the tick-level check only bounds how many *pages* start being
+    // processed, not how many stub documents one page's dropped links can
+    // produce. One count check per page (not per dropped link) keeps this
+    // cheap while still bounding the overshoot to roughly one page's worth
+    // instead of unbounded.
+    if !report.dropped_queue_full_urls.is_empty() {
+        let max_indexed_pages = if settings.max_indexed_pages > 0 {
+            settings.max_indexed_pages
+        } else {
+            state.config.crawler.max_indexed_pages
+        };
+        let indexed_count = if settings.count_usable_only {
+            db.count_usable().await
+        } else {
+            db.count().await
+        };
+        let at_index_limit = indexed_count.map(|c| c >= max_indexed_pages).unwrap_or(false);
+        if at_index_limit {
+            tracing::debug!(
+                "Skipping {} link-only stub(s) for {}: at max_indexed_pages",
+                report.dropped_queue_full_urls.len(),
+                url
+            );
+        } else {
+            for dropped_url in &report.dropped_queue_full_urls {
+                if let Err(e) = db.store_link_stub_if_new(dropped_url).await {
+                    tracing::warn!("Failed to store link stub for {}: {}", dropped_url, e);
+                }
+            }
         }
     }
 
@@ -798,17 +839,20 @@ async fn distribute_links(
 /// `Settings.batch_processing_enabled` is on.
 ///
 /// Polling already-submitted (in-flight) jobs below is deliberately NOT
-/// gated by `paused` - same reasoning as the priority queue: pausing means
-/// "don't start new work," not "abandon jobs already paid for and in
-/// flight." Submitting a *new* job from the buffer, on the other hand, is a
-/// "future job" the user is explicitly pausing - so that part alone is
-/// skipped while paused, leaving the buffer to just keep accumulating (from
-/// priority-queue crawls, which also ignore pause) until either it's
-/// resumed or the buffer's timeout forces a submission anyway.
-async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::Settings) {
+/// gated by `paused` or `at_index_limit` - pausing/capping means "don't
+/// start new work," not "abandon jobs already paid for and in flight," and
+/// polling status alone doesn't write anything to the DB. *Submitting* a
+/// new job and *finishing* (writing to the DB) a completed one are each new
+/// growth of the corpus, though, so both of those are gated - submission by
+/// `paused`, and finishing by `at_index_limit` (a completed batch found
+/// while at the cap is left in place and simply re-polled next tick, not
+/// lost). A completed batch that was already fully paid for is exactly the
+/// kind of burst that can blow past `max_indexed_pages` in a single tick if
+/// nothing stops it - see the comment at this function's call site.
+async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::Settings, at_index_limit: bool) {
     let timeout = chrono::Duration::hours(settings.batch_timeout_hours.max(1) as i64);
 
-    if !state.crawl_queue.is_paused() {
+    if !state.crawl_queue.is_paused() && !at_index_limit {
         // Submit: the buffer is full, or (if not) the oldest pending page
         // has waited longer than the timeout - don't let a slow trickle of
         // pages sit forever just because a full batch never fills up. The
@@ -857,6 +901,14 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
     for batch_id in batch_ids {
         match backend.poll_batch(&batch_id).await {
             Ok(crate::llm::BatchStatus::Completed) => {
+                if at_index_limit {
+                    // Already paid for, but writing these to the DB now
+                    // would grow the corpus past the cap. Leave it in
+                    // `in_flight` - it gets re-polled (a cheap, harmless
+                    // status check) next tick and finished once the corpus
+                    // is back under the cap.
+                    continue;
+                }
                 for batch in state.batch_queue.take_matching(|b| b.batch_id == batch_id) {
                     state.events.push(
                         "(batch)",
