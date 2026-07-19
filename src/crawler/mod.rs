@@ -114,6 +114,13 @@ pub struct CrawlQueue {
     /// separate "auto-pause" needed, since this flag was never actually
     /// cleared in the first place.
     paused: AtomicBool,
+    /// Whether the crawler is currently blocked by `max_indexed_pages`
+    /// (distinct from `paused` above, which is an admin's own deliberate,
+    /// persisted choice - this is a transient, self-clearing condition
+    /// re-derived from the live document count every tick). Not persisted:
+    /// unlike `paused`, there's nothing to remember across a restart, since
+    /// it's recomputed fresh from the same count/cap check either way.
+    at_index_limit: AtomicBool,
 }
 
 impl CrawlQueue {
@@ -122,6 +129,7 @@ impl CrawlQueue {
             todo: Mutex::new(VecDeque::new()),
             seen: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
+            at_index_limit: AtomicBool::new(false),
         }
     }
 
@@ -135,6 +143,19 @@ impl CrawlQueue {
 
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Records whether this tick found the crawler blocked by
+    /// `max_indexed_pages`, returning the *previous* value so the caller
+    /// can tell whether this is a fresh transition (worth logging once) or
+    /// a state that was already true/false last tick (not worth repeating
+    /// every tick).
+    pub fn set_at_index_limit(&self, at_limit: bool) -> bool {
+        self.at_index_limit.swap(at_limit, Ordering::Relaxed)
+    }
+
+    pub fn is_at_index_limit(&self) -> bool {
+        self.at_index_limit.load(Ordering::Relaxed)
     }
 
     /// Mark a URL as seen (visited, errored, or otherwise handled).
@@ -941,6 +962,25 @@ mod tests {
         assert!(queue.is_paused());
         queue.resume();
         assert!(!queue.is_paused());
+    }
+
+    #[test]
+    fn set_at_index_limit_returns_the_previous_value_and_updates_is_at_index_limit() {
+        let queue = CrawlQueue::new();
+        assert!(!queue.is_at_index_limit());
+
+        // First transition into the limited state: previous value was false.
+        assert!(!queue.set_at_index_limit(true));
+        assert!(queue.is_at_index_limit());
+
+        // Staying in the limited state: previous value is now true, so a
+        // caller can tell this isn't a fresh transition worth logging again.
+        assert!(queue.set_at_index_limit(true));
+        assert!(queue.is_at_index_limit());
+
+        // Clearing it: previous value was true.
+        assert!(queue.set_at_index_limit(false));
+        assert!(!queue.is_at_index_limit());
     }
 
     #[test]

@@ -16,6 +16,11 @@ use std::sync::Mutex;
 struct RuleSet {
     /// (path prefix, is_allow) pairs.
     rules: Vec<(String, bool)>,
+    /// Whether this host actually served a robots.txt (vs one that's
+    /// missing/unfetchable, which produces this same empty,
+    /// allow-everything `RuleSet` by default - `found` is what lets a
+    /// caller tell those two cases apart).
+    found: bool,
 }
 
 impl RuleSet {
@@ -95,7 +100,18 @@ fn parse_robots_txt(body: &str, user_agent_token: &str) -> RuleSet {
 
     RuleSet {
         rules: chosen.map(|(_, rules)| rules.clone()).unwrap_or_default(),
+        found: false,
     }
+}
+
+/// Result of a robots.txt check for one URL - `found` is whether that host
+/// actually served a robots.txt at all (vs missing/unfetchable, which
+/// defaults to allow-everything per the spec), `allowed` is whether the
+/// crawl is actually permitted for this specific path.
+#[derive(Debug, Clone, Copy)]
+pub struct RobotsCheck {
+    pub found: bool,
+    pub allowed: bool,
 }
 
 /// Per-domain robots.txt cache. Fetches and parses a domain's robots.txt on
@@ -117,26 +133,31 @@ impl RobotsCache {
         }
     }
 
-    /// Whether `url` is allowed to be fetched, per that host's robots.txt.
-    /// A missing, unfetchable, or unparseable robots.txt is treated as
+    /// Whether `url` is allowed to be fetched, per that host's robots.txt,
+    /// and whether that host actually served one in the first place. A
+    /// missing, unfetchable, or unparseable robots.txt is treated as
     /// "allow everything" - the spec's own default when no rule applies.
-    pub async fn is_allowed(&self, url: &str) -> bool {
+    pub async fn check(&self, url: &str) -> RobotsCheck {
         let Ok(parsed) = url::Url::parse(url) else {
-            return true;
+            return RobotsCheck { found: false, allowed: true };
         };
         let Some(host) = parsed.host_str() else {
-            return true;
+            return RobotsCheck { found: false, allowed: true };
         };
         let origin = format!("{}://{}", parsed.scheme(), host);
 
         if let Some(rules) = self.cache.lock().unwrap().get(&origin) {
-            return rules.is_allowed(parsed.path());
+            return RobotsCheck {
+                found: rules.found,
+                allowed: rules.is_allowed(parsed.path()),
+            };
         }
 
         let rules = self.fetch_and_parse(&origin).await;
+        let found = rules.found;
         let allowed = rules.is_allowed(parsed.path());
         self.cache.lock().unwrap().insert(origin, rules);
-        allowed
+        RobotsCheck { found, allowed }
     }
 
     async fn fetch_and_parse(&self, origin: &str) -> RuleSet {
@@ -150,7 +171,10 @@ impl RobotsCache {
 
         match response {
             Ok(resp) if resp.status().is_success() => match resp.text().await {
-                Ok(body) => parse_robots_txt(&body, &self.user_agent),
+                Ok(body) => RuleSet {
+                    found: true,
+                    ..parse_robots_txt(&body, &self.user_agent)
+                },
                 Err(_) => RuleSet::default(),
             },
             _ => RuleSet::default(),

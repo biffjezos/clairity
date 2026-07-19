@@ -122,7 +122,7 @@
             </h6>
             <ul class="list-unstyled admin-kv">
               <li><span>Enabled</span><span>{{crawler_enabled}}</span></li>
-              <li><span>Status</span><span>{{#if crawler_paused}}paused{{else}}running{{/if}}</span></li>
+              <li><span>Status</span><span>{{#if crawler_at_index_limit}}paused (index limit reached){{else if crawler_paused}}paused{{else}}running{{/if}}</span></li>
               <li><span>Scope</span><span>{{crawler_scope}}</span></li>
               <li><span>Max indexed pages</span><span>{{max_indexed_pages}}</span></li>
               <li><span>Interval (s)</span><span>{{interval_secs}}</span></li>
@@ -138,6 +138,11 @@
                 <form method="post" action="/api/admin/crawler/resume">
                   <button class="btn btn-search btn-sm" type="submit">Resume crawler</button>
                 </form>
+                {{#if crawler_at_index_limit}}
+                  <span class="hero-tagline small align-self-center text-muted">
+                    Resuming won't help until max indexed pages is raised or documents are deleted.
+                  </span>
+                {{/if}}
               {{else}}
                 <form method="post" action="/api/admin/crawler/pause">
                   <button class="btn btn-outline-warning btn-sm" type="submit">Pause crawler</button>

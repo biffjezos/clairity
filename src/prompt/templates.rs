@@ -87,8 +87,13 @@ pub const INSTRUCTIONS: &str = r#"[INSTRUCTIONS]
    - If the text uses "we", "our", or "us", infer the owner as the first organization mentioned or the author.
    - Otherwise, leave as null.
 2a. For entities.authors vs entities.people:
-   - entities.authors: only the person/people who wrote this specific document (an explicit byline like
-     "By Jane Doe", or unambiguous first-person authorship). Leave as [] if no author is identifiable.
+   - entities.authors: the actual name(s) of the person/people who wrote this specific document -
+     inferred from an explicit byline ("By Jane Doe"), unambiguous first-person authorship, an
+     "About the author" section, page/site metadata, or other similarly reliable signals, even if
+     the name itself never appears verbatim in the main body text.
+   - Never put a generic placeholder like "the author", "The author of the blog", or "this blog's
+     author" into this field - that is not a name, it's a description of the field itself. If no
+     actual name can be reliably identified by any of the above, leave entities.authors as [].
    - entities.people: everyone else mentioned, referenced, quoted, or cited in the document. Do NOT
      duplicate the author(s) here - they belong in entities.authors only.
 3. For 'claims', include only assertions or arguments (e.g., "X is the best solution").
