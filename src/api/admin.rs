@@ -267,12 +267,12 @@ pub async fn seed_handler(
     } else {
         Vec::new()
     };
-    let priority_seed_mode = if let Some(db) = &state.db {
-        db.load_settings().await.unwrap_or_default().priority_seed_mode
+    let settings = if let Some(db) = &state.db {
+        db.load_settings().await.unwrap_or_default()
     } else {
-        "off".to_string()
+        crate::db::Settings::default()
     };
-    let prioritized = priority_seed_mode != "off";
+    let prioritized = settings.priority_seed_mode != "off";
 
     let mut to_queue = Vec::new();
     for candidate in &candidates {
@@ -300,7 +300,7 @@ pub async fn seed_handler(
         to_queue.push(normalized);
     }
 
-    let queued = if prioritized {
+    let (queued, dropped_queue_full) = if prioritized {
         // force_seed's own seen-clearing is specific to how it re-adds to
         // CrawlQueue's own todo list - replicate just the clearing part
         // here, since PriorityQueue::enqueue doesn't do it itself (it's a
@@ -310,16 +310,32 @@ pub async fn seed_handler(
                 state.crawl_queue.clear_seen(url);
             }
         }
-        for url in &to_queue {
-            state.priority_queue.enqueue(url, &state.crawl_queue);
-        }
-        to_queue.len()
+        let added = to_queue
+            .iter()
+            .filter(|url| state.priority_queue.enqueue(url, &state.crawl_queue, settings.max_queue_size))
+            .count();
+        (added, to_queue.len() - added)
     } else if force {
-        state.crawl_queue.force_seed(&to_queue)
+        let report = state.crawl_queue.force_seed(&to_queue, settings.max_queue_size);
+        (report.added, report.dropped_queue_full)
     } else {
-        state.crawl_queue.seed(&to_queue)
+        let report = state.crawl_queue.seed(&to_queue, settings.max_queue_size);
+        (report.added, report.dropped_queue_full)
     };
 
+    let mut detail = format!(
+        "{} queued, {} skipped (excluded or invalid{}) of {} submitted",
+        queued,
+        candidates.len() - queued - dropped_queue_full,
+        if force { "" } else { ", or already indexed" },
+        candidates.len()
+    );
+    if dropped_queue_full > 0 {
+        detail.push_str(&format!(
+            ", {} dropped (queue full at max_queue_size={})",
+            dropped_queue_full, settings.max_queue_size
+        ));
+    }
     state.events.push(
         "(admin)",
         match (prioritized, force) {
@@ -327,13 +343,7 @@ pub async fn seed_handler(
             (false, true) => "seeded queue (force re-index)",
             (false, false) => "seeded queue",
         },
-        Some(format!(
-            "{} queued, {} skipped (excluded or invalid{}) of {} submitted",
-            queued,
-            candidates.len() - queued,
-            if force { "" } else { ", or already indexed" },
-            candidates.len()
-        )),
+        Some(detail),
     );
 
     Redirect::to("/admin/settings")
@@ -972,6 +982,19 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         Vec::new()
     };
 
+    // Only relevant to "adaptive" word-cap mode - the pool alone (shown
+    // separately below) isn't the actual per-page allowance a crawl tick
+    // uses; nominal + pool is, and that sum isn't obvious without doing the
+    // arithmetic yourself (a page can be deferred for exceeding this exact
+    // number, so it's worth showing outright rather than implied).
+    let usable_document_count = if let Some(db) = &state.db {
+        db.count_usable().await.unwrap_or(0)
+    } else {
+        0
+    };
+    let effective_word_allowance =
+        pipeline::adaptive_allowance(settings.max_content_words, settings.adaptive_word_pool, usable_document_count);
+
     let estimated_cost_per_batch = estimated_batch_cost(&settings);
 
     let detect_aggregator_pages = matches!(settings.near_duplicate_detection.as_str(), "llm" | "both");
@@ -993,10 +1016,14 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         } else {
             state.config.crawler.max_indexed_pages
         },
+        "max_queue_size": settings.max_queue_size,
+        "max_queue_domains": settings.max_queue_domains,
+        "queue_len": state.crawl_queue.queue_len(),
         "random_order": settings.random_order,
         "require_title": settings.require_title,
         "count_usable_only": settings.count_usable_only,
         "respect_robots_txt": settings.respect_robots_txt,
+        "link_density_threshold": settings.link_density_threshold,
         "allowed_languages": settings.allowed_languages.join(", "),
         "max_content_words": settings.max_content_words,
         "oversized_action_is_truncate": settings.oversized_document_action == "truncate",
@@ -1020,6 +1047,10 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "max_content_words_mode_is_adaptive": settings.max_content_words_mode == "adaptive",
         "max_content_words_mode_is_fixed": settings.max_content_words_mode != "off" && settings.max_content_words_mode != "adaptive",
         "adaptive_word_pool": format!("{:.0}", settings.adaptive_word_pool),
+        "effective_word_allowance": effective_word_allowance,
+        "adaptive_pool_is_active": usable_document_count >= pipeline::ADAPTIVE_MIN_INDEXED_PAGES,
+        "adaptive_min_indexed_pages": pipeline::ADAPTIVE_MIN_INDEXED_PAGES,
+        "usable_document_count": usable_document_count,
         "batch_processing_enabled": settings.batch_processing_enabled,
         "batch_size": settings.batch_size,
         "batch_timeout_hours": settings.batch_timeout_hours,
@@ -1151,6 +1182,10 @@ pub struct CrawlerSettingsForm {
     #[serde(default)]
     pub max_indexed_pages: u64,
     #[serde(default)]
+    pub max_queue_size: usize,
+    #[serde(default)]
+    pub max_queue_domains: usize,
+    #[serde(default)]
     pub random_order: bool,
     #[serde(default)]
     pub require_title: bool,
@@ -1158,6 +1193,8 @@ pub struct CrawlerSettingsForm {
     pub count_usable_only: bool,
     #[serde(default)]
     pub respect_robots_txt: bool,
+    #[serde(default)]
+    pub link_density_threshold: f64,
     #[serde(default)]
     pub allowed_languages: String,
     pub max_content_words: usize,
@@ -1204,10 +1241,13 @@ pub async fn update_crawler_settings_handler(
         settings.max_concurrent_domains = form.max_concurrent_domains.max(1);
         settings.crawl_interval_secs = form.crawl_interval_secs;
         settings.max_indexed_pages = form.max_indexed_pages;
+        settings.max_queue_size = form.max_queue_size.max(1);
+        settings.max_queue_domains = form.max_queue_domains;
         settings.random_order = form.random_order;
         settings.require_title = form.require_title;
         settings.count_usable_only = form.count_usable_only;
         settings.respect_robots_txt = form.respect_robots_txt;
+        settings.link_density_threshold = form.link_density_threshold.max(0.0);
         settings.allowed_languages = form
             .allowed_languages
             .split(',')
@@ -1272,14 +1312,17 @@ pub async fn update_crawler_settings_handler(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
+                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, max_queue_size={}, max_queue_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, link_density_threshold={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
                     settings.max_concurrent_domains,
                     settings.crawl_interval_secs,
                     settings.max_indexed_pages,
+                    settings.max_queue_size,
+                    settings.max_queue_domains,
                     settings.random_order,
                     settings.require_title,
                     settings.count_usable_only,
                     settings.respect_robots_txt,
+                    settings.link_density_threshold,
                     settings.allowed_languages,
                     settings.max_content_words,
                     settings.oversized_document_action,

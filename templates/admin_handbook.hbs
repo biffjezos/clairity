@@ -36,9 +36,12 @@
 
     <h5 class="mb-1">Handbook</h5>
     <p class="hero-tagline small mb-4">
-      Full explanations for every setting on <a href="/admin/crawler">Crawl + Index</a> and
-      <a href="/admin/search">Search</a>, plus the <a href="/admin">Overview</a> dashboard - those pages
-      keep just labels and inputs; the reasoning lives here so they stay usable at a glance.
+      Reference for every setting on <a href="/admin/crawler">Crawl + Index</a>,
+      <a href="/admin/search">Search</a>, <a href="/admin/settings/ui">UI</a>, and
+      <a href="/admin/corpus">Corpus</a>, plus the <a href="/admin">Overview</a> dashboard.
+      Each entry states the default, what the setting controls, and its interaction with related
+      settings. <a href="#workflows">Workflows</a> below covers common multi-setting configurations
+      end to end.
     </p>
 
     <div class="card mb-4">
@@ -46,277 +49,402 @@
         <h6 class="card-subtitle mb-3">Overview</h6>
 
         <h6 id="admin-overview-database" class="mt-3">Database</h6>
-        <p class="hero-tagline small">
-          "Total documents" includes every stored page, including <code>link_only</code> ones (kept only
-          for their links - overview/list pages, titleless pages, or a filtered-out language). "Usable"
-          is what search actually draws from. MAX_INDEXED_PAGES counts only usable documents when "count
-          usable only" is on (see <a href="/admin/crawler">Crawl + Index</a>), otherwise every stored
-          document.
+        <p class="hero-tagline small mb-0">
+          <strong>Total documents</strong> counts every stored page, including <code>link_only</code>
+          ones (kept for their outbound links, never returned as a search result — see the "Post-analysis"
+          entries for what produces this status). <strong>Usable</strong> counts only
+          <code>status: indexed</code> pages, the set search actually draws from.
+          <a href="#crawler-max-indexed-pages">Max indexed pages</a> counts usable documents only when
+          <a href="#crawler-max-indexed-pages">count usable only</a> is on; otherwise it counts every
+          stored document, <code>link_only</code> included.
         </p>
 
         <h6 id="admin-overview-crawler" class="mt-3">Crawler controls</h6>
-        <p class="hero-tagline small">
-          Pausing freezes the <em>regular</em> queue in place - nothing is lost, the bot just stops
-          dequeuing from it until resumed. The priority queue is unaffected either way: an
-          admin-prioritized seed still gets crawled even while paused, and once it's done the bot goes
-          back to doing nothing - it never spills into the regular queue on its own. "Rebuild queue from
-          index" re-seeds the queue from links already found on indexed pages - use after a restart
-          instead of manually re-running /analyze.
+        <p class="hero-tagline small mb-0">
+          <strong>Pause</strong> freezes the regular queue: its contents and order are untouched, the bot
+          simply stops dequeuing from it. The priority queue is exempt — a prioritized seed still gets
+          crawled while paused, and once its backlog empties the bot returns to idling rather than
+          falling through into the regular queue. If the status shows <strong>"paused (index limit
+          reached)"</strong>, the crawler is blocked by
+          <a href="#crawler-max-indexed-pages">max indexed pages</a>, not the pause flag — clicking
+          Resume in that state reports why it still won't advance rather than pretending to fix it; raise
+          the limit or delete documents instead. <strong>Rebuild queue from index</strong> re-seeds the
+          in-memory queue from links already captured on indexed pages — use this after a restart instead
+          of re-running <code>/analyze</code> by hand; the queue itself does not survive a restart.
+        </p>
+
+        <h6 id="admin-overview-batch" class="mt-3">Batch pending / in flight</h6>
+        <p class="hero-tagline small mb-0">
+          Only meaningful when <a href="#crawler-batch-processing">batch processing</a> is on; shows
+          "inactive" otherwise. <strong>Pending</strong> is pages buffered locally, not yet submitted to
+          the LLM provider. <strong>In flight</strong> is the total page count across every batch job
+          already submitted and awaiting results — a count of pages, not of jobs, since one job can hold
+          up to <a href="#crawler-batch-processing">batch size</a> pages.
         </p>
 
         <h6 id="admin-overview-danger-zone" class="mt-3">Danger zone</h6>
-        <p class="hero-tagline small">
-          Permanently deletes every indexed page, resets the crawl queue, and (if semantic search is
-          configured) wipes its vector index too. There is no undo - the crawler will start
-          re-discovering pages from scratch on its next tick.
+        <p class="hero-tagline small mb-0">
+          Deletes every indexed page, resets the crawl queue, and — if semantic search is configured —
+          wipes its vector index. Irreversible. The crawler starts re-discovering pages from scratch on
+          its next tick.
         </p>
       </div>
     </div>
 
     <div class="card mb-4">
       <div class="card-body">
-        <h6 class="card-subtitle mb-3">Crawler</h6>
+        <h6 class="card-subtitle mb-3">Crawler — seeding &amp; scheduling</h6>
 
         <h6 id="crawler-seeding" class="mt-3">Seed new URLs to crawl</h6>
-        <p class="hero-tagline small">
-          One URL per line (or comma-separated). Excluded URLs are always skipped. "Skip already
-          indexed" leaves existing pages alone; "force re-index" deletes and re-crawls only the URLs
-          listed from scratch - it never touches the rest of the index. Either way this only queues
-          them - the crawler bot picks them up on its own schedule, no separate "start" needed. If
-          priority indexing is on, these jump ahead of the regular queue.
+        <p class="hero-tagline small mb-0">
+          One URL per line, or comma-separated. Excluded URLs (see
+          <a href="#crawler-exclusions">crawl exclusions</a>) are always dropped before queueing.
+          <strong>Skip already indexed</strong> leaves existing pages alone. <strong>Force
+          re-index</strong> deletes and re-crawls only the listed URLs from scratch; it never touches the
+          rest of the index. Either mode only queues the URLs — the background crawler bot picks them up
+          on its own schedule, there is no separate "start crawling" action. If
+          <a href="#crawler-priority-seeding">priority seeding</a> is anything other than "Off", these
+          jump ahead of the regular queue instead of entering it.
         </p>
 
         <h6 id="crawler-concurrency" class="mt-3">Concurrent indexing threads</h6>
-        <p class="hero-tagline small">
-          1 (default) = one URL per tick, original behavior. Higher = that many pages fetched and
-          processed concurrently each tick, each still touched at most once per tick. Prefers spreading
-          across distinct domains first, but fills any remaining slots with more URLs from an
-          already-picked domain if there aren't enough distinct ones queued - a single-site deep crawl
-          still gets the full configured concurrency, not just one page per tick. Each concurrent thread
-          independently checks batch processing below: if it's enabled, the thread hands its page to the
-          shared batch buffer instead of calling the LLM directly; if disabled, it analyzes immediately
-          after pre-processing, same as before this setting existed.
+        <p class="hero-tagline small mb-0">
+          <strong>Default: 1</strong> — one URL per tick. A higher value fetches and processes that many
+          pages concurrently each tick, still touching each page at most once per tick. Distinct domains
+          are preferred first; if there aren't enough distinct domains queued to fill every slot, the
+          remainder is filled with more URLs from an already-picked domain, so a single-site deep crawl
+          still gets the full configured concurrency rather than capping at one page per tick. Each
+          concurrent fetch independently checks <a href="#crawler-batch-processing">batch
+          processing</a>: enabled routes it to the shared batch buffer, disabled analyzes it immediately.
         </p>
 
         <h6 id="crawler-interval" class="mt-3">Seconds between crawl ticks</h6>
-        <p class="hero-tagline small">
-          0 (default) = not overridden here, uses the <code>CRAWL_INTERVAL_SECS</code> env var (needs a
-          redeploy to change). Any value above 0 overrides it live - takes effect starting the next tick,
-          no redeploy needed. Lower means more frequent fetches against whatever's queued; if a domain
-          rate-limits aggressively, a shorter interval combined with "random order" off (so the same
-          domain gets hit in the same relative position every tick) raises the odds of a 429.
+        <p class="hero-tagline small mb-0">
+          <strong>Default: 0</strong> — not overridden here, falls back to the
+          <code>CRAWL_INTERVAL_SECS</code> environment variable (requires a redeploy to change). Any
+          value above 0 overrides it live, effective from the next tick. Lowering this raises fetch
+          frequency against whatever's queued; combined with <a href="#crawler-random-order">random
+          order</a> off, the same domain gets hit in the same relative position every tick, which raises
+          the odds of a 429 from a site that rate-limits aggressively.
         </p>
 
-        <h6 id="crawler-max-indexed-pages" class="mt-3">Max indexed pages</h6>
-        <p class="hero-tagline small">
-          0 (default) = not overridden here, uses the <code>MAX_INDEXED_PAGES</code> env var (needs a
-          redeploy to change). Any value above 0 overrides it live - the crawler checks this every tick
-          and stops dequeuing new work once the indexed count (see "count usable only" above) reaches it,
-          without touching anything already indexed.
+        <h6 id="crawler-max-indexed-pages" class="mt-3">Max indexed pages / count usable only</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: 0</strong> — not overridden here, falls back to the
+          <code>MAX_INDEXED_PAGES</code> environment variable. Any value above 0 overrides it live. The
+          crawler checks this every tick and stops dequeuing new work from the <strong>regular</strong>
+          queue once the indexed count reaches it — already-indexed pages are never touched.
+          <strong>Priority-queue and batch-in-flight work is exempt</strong>: a priority seed still
+          finishes even after the cap is hit, same reasoning as it being exempt from pause, and an
+          already-submitted batch always finishes rather than being partially discarded — so the actual
+          document count can briefly exceed the cap by up to one batch's worth before the crawler stops
+          taking new regular-queue work. <strong>Count usable only</strong> (default off) changes what
+          "indexed count" means: on, it counts only <code>status: indexed</code> documents; off, it
+          counts every stored document including <code>link_only</code> ones. If you want this cap to
+          reflect actually-searchable results rather than total stored documents (thin-content skips,
+          near-duplicates, and titleless pages all count as stored but not usable), turn this on.
         </p>
 
-        <h6 id="crawler-languages" class="mt-3">Allowed languages</h6>
-        <p class="hero-tagline small">
-          Empty (default) = no filtering, every language is indexed. Otherwise, a page whose detected
-          language isn't in the list is stored as <code>link_only</code> - kept for its links, excluded
-          from search. A page whose language couldn't be determined is never filtered out by this.
+        <h6 id="crawler-queue-size" class="mt-3">Max queue size</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: 10,000.</strong> Hard cap on how many URLs the regular crawl queue (and,
+          separately, the priority queue) may hold in memory at once — bounds memory usage, not the
+          index. Distinct from <a href="#crawler-max-indexed-pages">max indexed pages</a>, which caps
+          documents actually stored: this caps <em>discovered-but-not-yet-crawled</em> URLs sitting in
+          the queue. Unlike some settings above, <code>0</code> is not "unlimited" here — it means the
+          queue can never hold anything, so it's floored to 1 wherever it's read. When the queue is full,
+          newly discovered links are dropped, not retried later; a live activity event logs how many were
+          dropped whenever this actually happens, so a queue silently at capacity doesn't look identical
+          to one with nothing left to discover.
         </p>
 
-        <h6 id="crawler-word-limit" class="mt-3">Max words in an extracted document / over-limit action</h6>
-        <p class="hero-tagline small">
-          0 = unlimited. Otherwise, a document whose cleaned text exceeds this many words is either
-          skipped (recommended - stored as <code>link_only</code>, keeps its links, spends no LLM call
-          on a document too big to judge reliably) or truncated to the limit and analyzed anyway. Only
-          the "over-limit action" applies in "Fixed" word cap mode below - "Adaptive" always defers
-          instead (see below), and "Off" never triggers this at all.
+        <h6 id="crawler-queue-domains" class="mt-3">Max distinct domains in queue</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: 0</strong> — no cap, domain diversity in the queue is unbounded. A positive
+          value stops the crawler admitting a link from a domain <em>not already represented</em> in the
+          queue once this many distinct domains are already queued; links from domains already in the
+          queue are still admitted freely. This throttles <em>breadth</em> without touching
+          <em>depth</em> — use it when a broad, shallow crawl across many low-value external domains is
+          starving progress on the sites you actually want fully indexed (symptom: the queue keeps
+          growing but few pages ever reach the batch buffer, because most of what's queued turns out
+          thin, disallowed, or otherwise unusable). Deliberate actions — an admin seed, or
+          <a href="#crawler-priority-seeding">priority-seed propagation</a> — always bypass this cap,
+          same as they bypass <a href="#crawler-max-indexed-pages">max indexed pages</a>.
+        </p>
+
+        <h6 id="crawler-allowed-languages" class="mt-3">Allowed languages</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: empty</strong> — no filtering, every detected language is indexed. Otherwise,
+          a page whose detected language isn't in the comma-separated list is stored as
+          <code>link_only</code>: kept for its links, excluded from search. A page whose language
+          couldn't be determined is never filtered out by this setting.
+        </p>
+
+        <h6 id="crawler-random-order" class="mt-3">Random order</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: off</strong> (strict FIFO). On, both <em>which domains</em> and <em>which
+          URL within each domain</em> get dequeued each tick are chosen at random, rather than queue
+          order. The queue's own contents and order are never touched either way — this only changes
+          which entry is picked next. Applies identically to the regular queue and the priority queue
+          (one shared setting, not two). Turning this on spreads load more evenly across whatever domains
+          are currently queued and reduces the odds of hammering one domain on consecutive ticks; leave
+          it off if you want a predictable, reproducible crawl order for debugging.
+        </p>
+
+        <h6 id="crawler-robots-txt" class="mt-3">Respect robots.txt</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: on.</strong> Off crawls without checking a domain's <code>robots.txt</code> at
+          all. When on, each domain's <code>robots.txt</code> is fetched and cached once per domain for
+          the process lifetime (not persisted across a restart). The live activity log records, for every
+          checked URL, whether a <code>robots.txt</code> was actually found for that host and whether
+          crawling was permitted — a missing or unfetchable <code>robots.txt</code> defaults to
+          allow-everything, per spec, and is logged as such rather than silently passing.
+        </p>
+
+        <h6 id="fetching-max-content-words" class="mt-3">Max words in an extracted document</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: 8000.</strong> <code>0</code> means unlimited. Applies to the cleaned text
+          after readability extraction, not raw HTML. Whether exceeding this cap skips or truncates the
+          document is controlled by <a href="#fetching-oversized-action">the over-limit action</a>, and
+          whether the cap applies at all — fixed, off, or pooled — is controlled by
+          <a href="#fetching-word-cap-mode">word cap mode</a>.
+        </p>
+
+        <h6 id="fetching-oversized-action" class="mt-3">When a document is over the limit</h6>
+        <ul class="hero-tagline small mb-0">
+          <li><strong>Skip analysis</strong> (default, recommended) — stored as <code>link_only</code>,
+            links kept, no LLM call spent on a document too large to judge reliably.</li>
+          <li><strong>Truncate and analyze anyway</strong> — cut to the word cap, then analyzed as
+            normal.</li>
+        </ul>
+        <p class="hero-tagline small mb-0">
+          Only applies in <strong>Fixed</strong> word cap mode. <strong>Adaptive</strong> mode always
+          defers instead of applying this action; <strong>Off</strong> never triggers it.
+        </p>
+
+        <h6 id="fetching-link-density" class="mt-3">Link density threshold</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: 0.0 (off).</strong> Checked immediately after the thin-content check, before
+          any LLM call: <code>(internal_links + external_links) / word_count</code>. A page whose ratio
+          exceeds this is judged link/menu-heavy — a category page, tag archive, or listing feed —
+          rather than real prose, and gets the same treatment as thin content: stored as
+          <code>link_only</code>, links kept and queued, no LLM call spent. This is a ratio, not a raw
+          link count, specifically so a long, well-cited article doesn't false-positive just for having
+          many citation links alongside substantial prose — an 800-word article with 30 citation links
+          is around <code>0.04</code>; a 300-word listing page with 80 links is around <code>0.27</code>.
+          Not empirically tuned against any specific corpus; watch <code>link_only</code> vs
+          <code>indexed</code> outcomes on <a href="/admin/corpus">Corpus</a> and adjust. A page skipped
+          this way logs <strong>"skipped: link-heavy content"</strong> in the live activity feed with the
+          actual ratio, distinct from <strong>"skipped: thin content"</strong> (word count alone) so the
+          two causes aren't conflated when diagnosing why a page didn't get indexed.
         </p>
 
         <h6 id="fetching-word-cap-mode" class="mt-3">Word cap mode</h6>
-        <ul class="hero-tagline small">
-          <li><strong>Fixed</strong> (default) - the max-words setting above is a hard per-page cap,
-            governed by the over-limit action.</li>
-          <li><strong>Off</strong> - no cap at all, the max-words value is ignored.</li>
-          <li><strong>Adaptive</strong> - a pooled budget: a shorter-than-average page's unused
-            allowance carries over to a later, longer one, so the corpus's long-run average per page
-            stays near the max-words target without rejecting every individually-long article outright.
-            Only takes effect once at least 100 pages are already indexed - before that it behaves
-            exactly like "Fixed", since there's too little data yet to safely hand out a bonus. A page
-            that doesn't fit even the pooled allowance is deferred (requeued so a future crawl tick can
-            retry it once the pool has recovered) rather than skipped or truncated. The current pool
-            size is shown next to the radio buttons whenever this mode is active.</li>
+        <ul class="hero-tagline small mb-0">
+          <li><strong>Fixed</strong> (default) — <a href="#fetching-max-content-words">max content
+            words</a> is a hard per-page cap, governed by
+            <a href="#fetching-oversized-action">the over-limit action</a>.</li>
+          <li><strong>Off</strong> — no cap; the max-words value is ignored entirely.</li>
+          <li><strong>Adaptive</strong> — a pooled budget: a shorter-than-average page's unused
+            allowance carries over to a later, longer one, so the corpus's long-run average stays near
+            the target without rejecting every long article outright. Only active once at least 100
+            usable pages are indexed; before that it behaves like Fixed, since there's too little data
+            to hand out a bonus safely. A page's real allowance is <strong>nominal + pool</strong>, not
+            the pool alone — the admin page shows this sum directly ("current allowance per page") once
+            active, rather than just the pool addend, since a page gets deferred for exceeding that
+            <em>sum</em>, not the pool by itself. The pool is capped at 10× the nominal value, so on a
+            corpus whose real pages run consistently shorter than the configured nominal, the pool climbs
+            to that ceiling almost immediately and stays pinned there — at that point the effective
+            allowance is nominal + (10 × nominal), meaning the cap is doing essentially nothing in
+            practice. If the pool is permanently maxed out, lower <a href="#fetching-max-content-words">max
+            content words</a> closer to your corpus's real average so the pool has genuine give-and-take
+            instead of sitting pinned at its ceiling. A page that doesn't fit even nominal + pool is
+            deferred — requeued for a later tick once the pool has recovered — rather than skipped or
+            truncated.</li>
         </ul>
 
-        <h6 id="crawler-batch-processing" class="mt-3">Batch processing</h6>
-        <p class="hero-tagline small">
-          When enabled, pages are buffered instead of analyzed one at a time, then submitted together
-          to the active LLM backend's async batch API (supported by Anthropic, OpenAI, and Mistral) once
-          the buffer reaches "batch size" pages - or, if it's been waiting longer than "timeout" without
-          filling up, submitted anyway at whatever size it's at. A batch job that fails, times out, or is
-          missing a page from its results has that page requeued for a normal crawl retry rather than
-          losing it. Off (default) analyzes each page synchronously as it's crawled, exactly like before
-          this setting existed. The cost estimate uses the max-words setting above as a per-page input
-          size assumption and a fixed 500-token assumption for the output, so it's only shown once both
-          a max-words cap and a price are set. When prompt caching (below) is also on, the estimate
-          accounts for it: only the first page in the batch pays full price for the shared
-          schema+instructions prefix, every page after is estimated at the ~10% cache-read rate for that
-          portion - each page's own unique content is still always full price, since that part is never
-          cached.
+        <h6 id="crawler-priority-seeding" class="mt-3">Priority indexing for new seeds</h6>
+        <p class="hero-tagline small mb-0">
+          Controls what happens when URLs are submitted via <a href="#crawler-seeding">seeding</a>. The
+          regular queue's own contents and order are never touched by this: a prioritized seed (and,
+          depending on the mode, its discovered links) lives in a separate queue that always drains
+          completely before the regular queue is touched at all — not just this tick's batch, every tick,
+          until empty. Switching back to "Off" only stops <em>new</em> URLs from being added; anything
+          already pending still finishes first. This setting ignores both
+          <a href="#admin-overview-crawler">pause</a> and
+          <a href="#crawler-max-indexed-pages">the index-limit cap</a>: a prioritized seed gets crawled
+          regardless of either, and once its backlog is empty the bot returns to respecting them for the
+          regular queue.
         </p>
-
-        <h6 id="crawler-toggles" class="mt-3">Random order / require title / count usable only / robots.txt</h6>
-        <ul class="hero-tagline small">
-          <li><strong>Random order</strong>: pick the next URL(s) to crawl at random (per domain) instead of
-            strict queue order. The queue's own order is never changed either way - only which entry
-            gets picked next.</li>
-          <li><strong>Require a title</strong> (default on): a titleless page is stored as
-            <code>link_only</code> instead of indexed. Off allows titleless pages to be indexed, shown as
-            "Untitled".</li>
-          <li><strong>Count usable only</strong>: MAX_INDEXED_PAGES counts only usable (indexed,
-            searchable) documents, not <code>link_only</code> ones kept solely for their links. Off
-            (default) counts every stored document.</li>
-          <li><strong>Respect robots.txt</strong> (default on): off crawls without checking it.</li>
-        </ul>
-
-        <h6 id="crawler-priority" class="mt-3">Priority indexing for new seeds</h6>
-        <p class="hero-tagline small">
-          Controls what happens when URLs are submitted via seeding. The regular queue's own contents
-          and order are never touched by this - a prioritized seed (and, depending on the mode, its
-          links) lives in a separate queue that's always drained completely before the regular queue is
-          touched at all. Switching back to "Off" only stops <em>new</em> URLs from being added to it -
-          anything already pending still finishes first. This also ignores the crawler's pause state
-          entirely: a prioritized seed still gets crawled even while the crawler is paused, and once its
-          backlog is empty the bot goes right back to sitting idle - it never falls through into the
-          regular queue on its own.
-        </p>
-        <ul class="hero-tagline small">
-          <li><strong>Off</strong> (default) - seeds go into the regular queue like any other URL.</li>
-          <li><strong>Seed only</strong> - just the submitted URL(s) jump the queue; links found while
-            crawling them go into the regular queue as usual.</li>
-          <li><strong>Seed + internal links</strong> - every internal link discovered while crawling a
-            prioritized page is prioritized too, recursively - seeding one page effectively finishes
-            indexing that whole site before the regular queue resumes.</li>
-          <li><strong>Seed + internal and external links</strong> - same, but links to other domains
-            discovered along the way are prioritized as well.</li>
+        <ul class="hero-tagline small mb-0">
+          <li><strong>Off</strong> (default) — seeds go into the regular queue like any other URL.</li>
+          <li><strong>Seed only</strong> — only the submitted URL(s) jump the queue; links discovered
+            while crawling them go into the regular queue as usual.</li>
+          <li><strong>Seed + internal links</strong> — every internal link discovered while crawling a
+            prioritized page is prioritized too, recursively. Seeding one page effectively finishes
+            indexing that entire site before the regular queue resumes. External links discovered along
+            the way still land in the regular queue, waiting there until the priority backlog empties.</li>
+          <li><strong>Seed + internal and external links</strong> — same, but links to other domains
+            discovered along the way are prioritized as well, recursively. Since this recursion has no
+            domain boundary, a richly-interlinked seed can keep the priority queue occupied indefinitely,
+            effectively meaning nothing ever reaches the regular queue — see
+            <a href="#workflow-priority-only">"only crawl explicit seeds"</a> below if that's the
+            intended outcome.</li>
         </ul>
 
         <h6 id="crawler-links" class="mt-3">Link discovery</h6>
-        <p class="hero-tagline small">
-          Controls how the crawler finds new URLs from a page it's just crawled.
-          <strong>Off</strong> (default) - today's original behavior: internal/external links scraped
-          from the page are queued exactly as they always have been; this setting plays no part.
+        <p class="hero-tagline small mb-0">
+          Controls how the crawler finds new URLs from a page it just crawled.
+          <strong>Off</strong> (default) is the original behavior: internal/external links scraped from
+          the page are queued as they always have been, and this setting plays no further part. Every
+          discovered link — from any mode — is filtered by file extension before being queued: PDFs,
+          images, archives, and other non-HTML resources are dropped outright, since feeding one through
+          readability/LLM analysis produces garbage at best and a wasted billed LLM call at worst (a
+          PDF's internal stream bytes can decode to enough plausible-looking text to clear the word-count
+          floor). <code>fetch_html</code> also rejects any response whose Content-Type isn't HTML,
+          catching an extensionless URL that still serves a non-HTML body.
         </p>
-        <ul class="hero-tagline small">
-          <li><strong>Sitemap only</strong> - the crawler queues URLs <em>only</em> from each domain's
+        <ul class="hero-tagline small mb-0">
+          <li><strong>Sitemap only</strong> — URLs are queued <em>only</em> from each domain's
             <code>/sitemap.xml</code> (fetched and cached once per domain, following one level of
-            <code>&lt;sitemapindex&gt;</code> nesting if present) - page links are <em>never</em> scraped
-            or queued in this mode, full stop. If a domain has no sitemap (missing, empty, or
-            unfetchable), <strong>zero</strong> URLs are discovered from it via crawling - there is
-            deliberately no fallback to page-link-scraping. Choose this only for domains you know publish
-            a complete sitemap; otherwise you'll get little to nothing from them.</li>
-          <li><strong>Sitemap + internal links</strong> - sitemap URLs are queued as additional seeds,
-            and normal internal-link scraping also continues unconditionally - its own permanent behavior
-            in this mode, present whether or not a sitemap exists for a given domain, not a fallback
-            triggered by sitemap absence.</li>
-          <li><strong>Sitemap + internal and external links</strong> - same, but external links are
+            <code>&lt;sitemapindex&gt;</code> nesting). Page links are never scraped or queued in this
+            mode, full stop. A domain with no sitemap (missing, empty, or unfetchable) yields
+            <strong>zero</strong> discovered URLs — there is deliberately no fallback to page scraping.
+            Choose this only for domains known to publish a complete sitemap.</li>
+          <li><strong>Sitemap + internal links</strong> — sitemap URLs are queued as additional seeds,
+            and internal-link scraping continues unconditionally, whether or not a given domain has a
+            sitemap.</li>
+          <li><strong>Sitemap + internal and external links</strong> — same, plus external links are
             scraped and queued too.</li>
         </ul>
 
-        <h6 id="crawler-near-duplicates" class="mt-3">Near-duplicate detection</h6>
-        <p class="hero-tagline small">
-          Checked once a page's analysis is complete, before it's stored - if flagged, it's downgraded from
-          <code>indexed</code> to <code>link_only</code> (still stored and crawled through for its links,
-          never a search result), the same treatment as thin/oversized content. This is a *prevention* gate
-          at index time, distinct from the duplicate-scan action on <code>/admin/corpus</code>, which finds
-          and cleans up duplicates already sitting in the corpus.
-        </p>
-        <p class="hero-tagline small">
-          A title match (exact, case-insensitive) against an already-indexed page always runs first,
-          regardless of which mode is selected below, including "Off" - it's a single indexed-field
-          database lookup, not an embedding or LLM call, so there's no cost to leaving it on. Catches
-          identical syndicated/reposted titles; deliberately exact-match rather than fuzzy, to keep false
-          positives low.
-        </p>
-        <ul class="hero-tagline small">
-          <li><strong>Off</strong> (default) - no embeddings/LLM check (title matching above still runs).</li>
-          <li><strong>Embeddings</strong> - embeds the new page and compares it against the nearest
-            already-indexed page in Qdrant; flags it if that similarity clears the threshold below.
-            Requires semantic search to be configured - a no-op otherwise. Catches pages whose *content*
-            converges on something already indexed even from a completely different URL (e.g. the same
-            book summarized on three different listicle pages) - the case that motivated adding this at
-            all. Costs one Voyage embedding call per page checked, on top of the one already spent when the
-            page is actually indexed.</li>
-          <li><strong>LLM</strong> - trusts a field the LLM itself judges during the same analysis call
-            that already runs for every page (<code>is_aggregator</code> - "is this a listicle/roundup
-            entry, not a standalone piece"). The corresponding prompt section is only ever sent when this
-            mode (or "Both") is selected - not unconditionally - so choosing "Off" or "Embeddings" costs
-            nothing extra in the prompt. Weaker at catching the exact "same book, three URLs" case than
-            embeddings (the LLM only sees the one excerpt it was given, not its siblings), but catches a
-            different thing: a listicle whose individual items *aren't* duplicates of each other, which
-            embeddings similarity wouldn't flag at all.</li>
-          <li><strong>Both</strong> - either check downgrades the page.</li>
-        </ul>
+        <h6 id="crawler-batch-processing" class="mt-3">Batch processing</h6>
         <p class="hero-tagline small mb-0">
-          Minimum similarity only matters for "Embeddings"/"Both". Deliberately much stricter than
-          <a href="/admin/search#search-similarity">minimum semantic similarity</a> (which asks "is this
-          related to the query at all") - this asks "is this essentially the same content as something we
-          already have," so <code>0.95</code> is a reasoned starting point closer to <code>1.0</code> than
-          to that setting's <code>0.4</code>. Watch actual near-duplicate pairs found via the
-          <code>/admin/corpus</code> duplicate scan and adjust.
+          <strong>Default: off</strong> — every page is analyzed synchronously as it's crawled, one LLM
+          call per page, immediately. On, pages are buffered instead and submitted together to the active
+          LLM backend's async batch API (Anthropic, OpenAI, and Mistral all support this) once the buffer
+          reaches <strong>batch size</strong> pages — or, if it's been waiting longer than
+          <strong>timeout</strong> hours without filling, submitted anyway at whatever size it has. A
+          batch job that fails, times out, or is missing a page from its results has that page pushed
+          back into the buffer for resubmission — it is not re-fetched, since the page content was
+          already captured; only the LLM step is retried.
+        </p>
+        <p class="hero-tagline small mb-0">
+          The cost estimate uses <a href="#fetching-max-content-words">max content words</a> as a
+          per-page input-token assumption and a fixed 500-token assumption for output; it only appears
+          once both a word cap and a price are set. With
+          <a href="#crawler-prompt-caching">prompt caching</a> also on, the estimate accounts for it:
+          only the first page in a batch pays full price for the shared schema+instructions prefix, every
+          subsequent page is estimated at the roughly 10% cache-read rate for that portion — each page's
+          own unique content is always full price, since that part is never cached.
         </p>
 
         <h6 id="crawler-document-types" class="mt-3">Document types</h6>
         <p class="hero-tagline small mb-0">
           The allowed values for the LLM-assigned <code>type</code> field, sent as part of the analysis
-          schema ("One of: news, blog, tutorial, ... or null"). Defaults to the original hardcoded list
-          (news, blog, tutorial, opinion, research, faq, other). Comma-separated, lowercased on save.
-          Only affects <em>future</em> analyses - a page already indexed keeps whatever type it was
-          assigned under the list in effect at the time; changing this list is a lag for the corpus, not
-          a retroactive relabeling. Leaving the field blank on save keeps the current list rather than
-          saving an empty one, since an empty list would leave the LLM with nothing to choose from.
+          schema ("One of: news, blog, tutorial, ... or null"). Defaults to
+          <code>news, blog, tutorial, opinion, research, faq, other</code>. Comma-separated, lowercased
+          on save. Only affects <em>future</em> analyses — a page already indexed keeps whatever type it
+          was assigned under the list in effect at the time; changing this list is not a retroactive
+          relabeling. Saving a blank field keeps the current list rather than emptying it, since an empty
+          list would leave the LLM nothing to choose from.
         </p>
 
         <h6 id="crawler-prompt-caching" class="mt-3">Prompt caching</h6>
         <p class="hero-tagline small mb-0">
-          Off (default) sends every analysis prompt uncached, identical to behavior before this setting
-          existed. On opts every page's schema+instructions prefix into provider-side caching - it's the
-          same for every page analyzed under the current document-types/near-duplicate-detection config,
-          so a cache hit is billed at a fraction of the price. How each backend handles it differs:
-          Anthropic gets an explicit <code>cache_control</code> marker on that exact prefix; Mistral gets
-          a fixed <code>prompt_cache_key</code> so its own prefix-matching groups every analysis call into
-          one cache scope; OpenAI ignores this setting entirely - its caching is fully automatic with no
-          opt-in to set, on or off. Applies to both the synchronous per-page path and batch submissions.
-          Worth it once more than one page is analyzed within the provider's cache window (typically a few
-          minutes) - a genuinely one-off call pays a small premium on that first request instead.
+          <strong>Default: off</strong> — every analysis prompt sent uncached. On, every page's
+          schema+instructions prefix opts into provider-side caching: it's identical for every page
+          analyzed under the current
+          <a href="#crawler-document-types">document types</a>/<a href="#crawler-near-duplicates">near-duplicate
+          detection</a> configuration, so a cache hit bills at a fraction of full price. Backend behavior
+          differs: Anthropic gets an explicit <code>cache_control</code> marker on that prefix; Mistral
+          gets a fixed <code>prompt_cache_key</code> so its prefix-matching groups every analysis call
+          into one cache scope; OpenAI ignores this setting — its caching is fully automatic, nothing to
+          opt into. Applies to both the synchronous per-page path and batch submissions. Worth enabling
+          once more than one page is analyzed within the provider's cache window (typically a few
+          minutes); a genuinely one-off call pays a small premium on the first request instead.
         </p>
 
         <h6 id="crawler-llm-providers" class="mt-3">LLM providers</h6>
-        <p class="hero-tagline small">
-          Three backends are supported: <strong>OpenAI</strong>, <strong>Anthropic</strong>, and
-          <strong>Mistral</strong>. Mistral's chat completions API is OpenAI-compatible, so it reuses the
-          OpenAI backend's request/response code with a different base URL rather than a separate
-          implementation - switching <code>LLM_BACKEND</code> to <code>mistral</code> (with a Mistral
-          <code>LLM_API_KEY</code> and a Mistral model name, e.g. <code>mistral-small-latest</code>) works
-          today with no code changes needed. There's no <code>LLM_URL</code> environment variable anywhere
-          in the app - each backend's API base URL is hardcoded, not configurable; only the backend choice
-          (<code>LLM_BACKEND</code>), model (<code>LLM_MODEL</code>), and key (<code>LLM_API_KEY</code>)
-          are.
+        <p class="hero-tagline small mb-0">
+          Three backends are supported: OpenAI, Anthropic, and Mistral. Mistral's chat completions API is
+          OpenAI-compatible and reuses the OpenAI backend's request/response code with a different base
+          URL, not a separate implementation — set <code>LLM_BACKEND=mistral</code> with a Mistral
+          <code>LLM_API_KEY</code> and model name (e.g. <code>mistral-small-latest</code>). There is no
+          <code>LLM_URL</code> environment variable anywhere in the app; each backend's API base URL is
+          hardcoded. Only backend choice (<code>LLM_BACKEND</code>), model (<code>LLM_MODEL</code>), and
+          key (<code>LLM_API_KEY</code>) are configurable.
         </p>
         <p class="hero-tagline small mb-0">
-          <code>LLM_*</code> configures the backend used for interactive <code>/api/analyze</code> calls -
-          always required for the app to start. <code>LLM_INDEX_*</code> optionally configures a
-          separate, typically cheaper, backend used only by the background crawler's bulk indexing calls
-          (e.g. a fast/cheap Mistral model for high-volume crawling while keeping a stronger model for
-          on-demand analysis) - unset means the crawler just reuses the interactive backend, identical to
-          behavior before this setting existed. The panel on <code>/admin/crawler</code> shows the current
-          backend/model for each and whether their required environment variables are present, without
-          ever displaying the actual key values.
+          <code>LLM_*</code> configures the backend used for interactive <code>/api/analyze</code>
+          calls — always required for the app to start. <code>LLM_INDEX_*</code> optionally configures a
+          separate backend used only by the background crawler's bulk indexing calls (e.g. a
+          cheaper/faster model for high-volume crawling, kept separate from a stronger model reserved for
+          on-demand analysis); unset means the crawler reuses the interactive backend. The panel on
+          <a href="/admin/crawler">Crawl + Index</a> shows the current backend/model for each and whether
+          their required environment variables are present, without ever displaying key values.
+        </p>
+
+        <h6 id="crawler-near-duplicates" class="mt-3">Near-duplicate detection</h6>
+        <p class="hero-tagline small mb-0">
+          Checked once a page's analysis completes, before it's stored. A flagged page is downgraded from
+          <code>indexed</code> to <code>link_only</code> — still stored and crawled through for its
+          links, never a search result — the same treatment as thin or oversized content. This is a
+          <em>prevention</em> gate at index time, distinct from the duplicate-scan action on
+          <a href="/admin/corpus">Corpus</a>, which finds and removes duplicates already sitting in the
+          corpus.
+        </p>
+        <p class="hero-tagline small mb-0">
+          An exact, case-insensitive title match against an already-indexed page always runs first,
+          regardless of the mode selected below — including "Off". It's a single indexed-field database
+          lookup, not an embedding or LLM call, so leaving it on costs nothing. Deliberately exact-match
+          rather than fuzzy, to keep false positives low; catches identical syndicated or reposted titles.
+        </p>
+        <ul class="hero-tagline small mb-0">
+          <li><strong>Off</strong> (default) — no embeddings/LLM check; title matching above still
+            runs.</li>
+          <li><strong>Embeddings</strong> — embeds the new page and compares it against the nearest
+            already-indexed page in Qdrant, flagging it if similarity clears the threshold below.
+            Requires semantic search to be configured; a no-op otherwise. Catches content that converges
+            on something already indexed even from a completely different URL (the same summary
+            republished across multiple listicle pages). Costs one additional Voyage embedding call per
+            page checked, on top of the one already spent when the page is indexed.</li>
+          <li><strong>LLM</strong> — reads a field the LLM already returns during the same analysis call
+            every page gets (<code>is_aggregator</code> — "is this a listicle/roundup entry, not a
+            standalone piece"). The corresponding prompt section is only sent when this mode or "Both" is
+            selected, so choosing "Off" or "Embeddings" adds nothing to the prompt. Weaker than embeddings
+            at the "same content, different URL" case (the LLM only sees the one excerpt it was given,
+            not its siblings), but catches something embeddings similarity misses entirely: a listicle
+            whose individual items aren't duplicates of each other.</li>
+          <li><strong>Both</strong> — either check downgrades the page.</li>
+        </ul>
+        <p class="hero-tagline small mb-0">
+          <strong>Minimum similarity</strong> only matters for Embeddings/Both. Deliberately much
+          stricter than <a href="#search-similarity">minimum semantic similarity</a> — that setting asks
+          "is this related to the query at all," this asks "is this essentially the same content as
+          something already indexed," so the default (<code>0.95</code>) sits close to <code>1.0</code>
+          rather than that setting's <code>0.4</code>. Tune against real near-duplicate pairs found via
+          the <a href="/admin/corpus/duplicates">corpus duplicate scan</a>.
+        </p>
+
+        <h6 id="post-analysis-require-title" class="mt-3">Require a title to index a page</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: on.</strong> A titleless page is stored as <code>link_only</code> instead of
+          <code>indexed</code>, since it can't be shown as a meaningful search result. Off allows
+          titleless pages to be indexed, shown as "Untitled".
         </p>
 
         <h6 id="crawler-exclusions" class="mt-3">Crawl exclusions</h6>
         <p class="hero-tagline small mb-0">
-          Any candidate URL containing one of these (case-insensitive) is never queued for crawling -
-          domains, path segments, anything, e.g. <code>cdn-cgi</code>, <code>wp-admin</code>,
-          <code>otherdomain.com</code>.
+          A candidate URL is dropped from crawling if it contains any configured pattern as a
+          case-insensitive substring, anywhere in the URL — domain, path segment, query string, no
+          restriction on where the match occurs. There is currently no wildcard or anchoring syntax:
+          <code>example.com</code> as a pattern also matches <code>notexample.com</code> and
+          <code>example.com.other-domain.net</code>, since both genuinely contain that substring. Until
+          more expressive pattern types exist, prefer a pattern specific enough to avoid unintended
+          matches — <code>://example.com/</code> instead of bare <code>example.com</code>, for
+          instance — and check the exclusion list after adding a new pattern if you're excluding
+          something with a common substring.
         </p>
       </div>
     </div>
@@ -327,22 +455,33 @@
 
         <h6 id="corpus-quality-buckets" class="mt-3">Quality distribution buckets</h6>
         <p class="hero-tagline small mb-0">
-          Quintiles - each bucket holds roughly a fifth of your indexed pages, labeled by its actual
-          <code>Quality::total()</code> range (not fixed cutoffs), so a tightly-clustered corpus still
-          shows structure instead of piling into one or two buckets. Use this alongside the "delete
-          low-quality pages" action to gauge where a threshold would land.
+          Quintiles — each bucket holds roughly a fifth of indexed pages, labeled by its actual
+          <code>Quality::total()</code> range rather than fixed cutoffs, so a tightly-clustered corpus
+          still shows structure instead of piling into one or two buckets. Use alongside
+          <a href="#corpus-bulk-cleanup">"delete indexed pages below quality"</a> to gauge where a
+          threshold would land before running it.
         </p>
 
-        <h6 id="corpus-delete-url-pattern" class="mt-3">Delete by URL pattern</h6>
+        <h6 id="corpus-bulk-cleanup" class="mt-3">Bulk cleanup</h6>
         <p class="hero-tagline small mb-0">
-          Narrower than "delete by domain" - matches any URL containing this text as a case-insensitive
-          substring (the same matching crawl exclusions use), so you can prune a specific low-value
-          path/section (e.g. a listicle or "best books in X" aggregator path that keeps producing
-          near-duplicate, low-signal entries) without touching the rest of that domain's otherwise-good
-          pages. Also adds the pattern as a crawl exclusion automatically, so the same URLs can't come
-          back on the next tick - a bare delete without that would only be final until the crawler
-          rediscovered the same path again.
+          All four actions delete matching pages and scrub them from other pages' link lists, so they
+          aren't rediscovered on the next crawl. There is no undo.
         </p>
+        <ul class="hero-tagline small mb-0">
+          <li><strong>Delete by domain</strong> — every page whose host matches exactly.</li>
+          <li id="corpus-delete-url-pattern"><strong>Delete by URL pattern</strong> — narrower than
+            domain: matches any URL containing this text as a case-insensitive substring (the same
+            matching <a href="#crawler-exclusions">crawl exclusions</a> use), so a specific low-value
+            path or section can be pruned without touching the rest of that domain. Also adds the pattern
+            as a crawl exclusion automatically — without that, the crawler would simply rediscover and
+            re-index the same URLs on a later tick.</li>
+          <li><strong>Delete indexed pages below quality</strong> — every <code>indexed</code> page whose
+            <code>Quality::total()</code> is below the threshold. Use
+            <a href="#corpus-quality-buckets">quality distribution buckets</a> above to pick a sensible
+            cutoff first.</li>
+          <li><strong>Delete pages not fetched in N days</strong> — every page whose
+            <code>fetched_at</code> is older than N days, regardless of quality or status.</li>
+        </ul>
       </div>
     </div>
 
@@ -351,157 +490,233 @@
         <h6 class="card-subtitle mb-3">Search</h6>
 
         <h6 id="search-algorithm" class="mt-3">Search algorithm</h6>
-        <p class="hero-tagline small">
-          "Both, combined" (recommended) combines keyword (MongoDB `$text`) and semantic (Qdrant) search:
-          each candidate is normalized to <code>0.0..1.0</code> relative to its own floor (see below) and
-          the strongest match this query actually found, then a page found by both sides takes the larger
-          of the two plus a small bonus for agreement (see "relevance" in the score display). This
-          replaced an earlier Reciprocal-Rank-Fusion scheme that ranked purely by list *position* and
-          discarded match strength entirely - which flattened an exact title match and a single incidental
-          word overlap to nearly the same tiny relevance number. "Keyword only" ignores semantic search
-          even if configured. "Semantic only" ignores keyword matching, but falls back to keyword
-          automatically if semantic search isn't configured, so it can't silently return zero results.
+        <p class="hero-tagline small mb-0">
+          <strong>Both, combined</strong> (default, recommended) runs keyword (MongoDB <code>$text</code>)
+          and semantic (Qdrant) search together: each candidate is normalized to <code>0.0..1.0</code>
+          relative to its own floor (see below) and the strongest match this query found, and a page
+          matched by both sides takes the larger of the two plus a small bonus for agreement (shown as
+          "relevance" in the score display). <strong>Keyword only</strong> ignores semantic search even
+          if configured. <strong>Semantic only</strong> ignores keyword matching, but falls back to
+          keyword automatically if semantic search isn't configured, so it can never silently return zero
+          results.
         </p>
 
         <h6 id="search-similarity" class="mt-3">Minimum semantic similarity</h6>
-        <p class="hero-tagline small">
-          Qdrant's nearest-neighbor search has no concept of "no good match" on its own - it always
-          returns the closest results available, however distant, so without a floor a query with
-          nothing genuinely relevant in the corpus still gets confidently-ranked, unrelated results (a
-          search about a sports rule surfacing an article about interpersonal boundaries, because both
-          texts touch the abstract concept of a "boundary"). Any semantic candidate below this
-          cosine-similarity score (roughly <code>-1.0..1.0</code>, in practice almost always positive) is
-          dropped before it's even considered a match. <code>0.4</code> is a reasoned starting point, not
-          empirically tuned against your corpus - turn on the score display on
-          <a href="/admin/settings/ui">the UI settings page</a>, watch the "semantic sim." badge on real
-          results, and adjust. <code>0.0</code> disables filtering entirely. Only affects the semantic
-          side - keyword matches are unaffected either way.
+        <p class="hero-tagline small mb-0">
+          <strong>Default: 0.4.</strong> Qdrant's nearest-neighbor search has no built-in concept of "no
+          good match" — it always returns the closest results available, however distant. Any semantic
+          candidate below this cosine-similarity score (range roughly <code>-1.0..1.0</code>, in practice
+          almost always positive) is dropped before being considered a match, so a query with nothing
+          genuinely relevant in the corpus doesn't surface confidently-ranked, unrelated results.
+          <code>0.0</code> disables the floor entirely. Not empirically tuned against any specific
+          corpus — enable the score display on <a href="/admin/settings/ui">UI settings</a>, watch the
+          "semantic sim." badge on real results, and adjust. Only affects the semantic side; keyword
+          matches are unaffected.
         </p>
 
         <h6 id="search-keyword-score" class="mt-3">Minimum keyword score</h6>
-        <p class="hero-tagline small">
-          The keyword-side counterpart to minimum semantic similarity, above - MongoDB's `$text` search
-          matches on <em>any</em> significant word shared with the query, anywhere across url/title/
-          summary/questions/answers/claims, with no built-in floor. Without this, a single incidental word
-          shared with one item deep in a `claims` list - not the title, not a real topical match - still
-          counted as "found," which is what let an unrelated query surface confident results. Unlike
-          cosine similarity's fixed <code>-1.0..1.0</code> scale, MongoDB's `textScore` has no universal
-          range - it depends on term frequency and field length, so this default (<code>5.0</code>) is
-          calibrated from a real observed gap, not a normalized threshold: genuinely relevant matches
-          scored <code>8.5..15.3</code> on one production corpus, incidental-word-only matches scored
-          <code>2.9..3.4</code> - both well clear of the original <code>1.0</code> default, which still let
-          those incidental matches through. Watch the "keyword score" badge in the score display and
-          adjust for your own corpus. <code>0.0</code> disables filtering entirely. A code-level default
-          only applies to a fresh settings document - if you've already saved search settings once, raise
-          this here directly rather than waiting on a redeploy.
+        <p class="hero-tagline small mb-0">
+          <strong>Default: 5.0.</strong> The keyword-side counterpart to
+          <a href="#search-similarity">minimum semantic similarity</a>. MongoDB's <code>$text</code>
+          search matches on any significant word shared with the query, anywhere across
+          url/title/summary/questions/answers/claims, with no built-in floor — a single incidental word
+          shared with one item deep in a <code>claims</code> list still counts as "found." Unlike cosine
+          similarity's fixed <code>-1.0..1.0</code> scale, MongoDB's <code>textScore</code> has no
+          universal range; it depends on term frequency and field length, so this default is calibrated
+          from observed behavior, not a normalized threshold. Watch the "keyword score" badge in the
+          score display and adjust for your own corpus. <code>0.0</code> disables the floor entirely.
         </p>
 
-        <h6 id="search-quality-boost" class="mt-3">Quality ranking boost</h6>
-        <p class="hero-tagline small">
-          Whether quality factors into ranking at all - see "ranking strategy" below for *how* it's
-          combined with relevance when this is on. Off ranks purely by relevance (keyword/semantic),
-          ignoring quality entirely.
+        <h6 id="search-quality-ranking" class="mt-3">Apply LLM-judged quality as a ranking boost</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: on.</strong> Whether quality factors into ranking at all — see
+          <a href="#search-ranking-strategy">ranking strategy</a> for how it combines with relevance when
+          this is on. Off ranks purely by relevance (keyword/semantic), ignoring quality entirely.
         </p>
 
         <h6 id="search-ranking-strategy" class="mt-3">Ranking strategy</h6>
-        <p class="hero-tagline small">
-          How relevance and quality combine into the number results are sorted by - only matters while
-          the quality boost above is on. In every mode, a page still has to clear the relevance floors
-          above to appear at all: a low-quality-but-relevant page can outrank a high-quality one, but a
-          page with <em>no</em> real relevance never shows up regardless of how good its quality is.
+        <p class="hero-tagline small mb-0">
+          How relevance and quality combine into the final ranking score — only matters while
+          <a href="#search-quality-ranking">the quality boost</a> is on. In every mode a page must still
+          clear the relevance floors above to appear at all: a low-quality-but-relevant page can outrank
+          a high-quality one, but a page with no real relevance never appears regardless of quality.
         </p>
-        <ul class="hero-tagline small">
-          <li><strong>Relevance first</strong> (default, safest) - quality can boost a result by at most
+        <ul class="hero-tagline small mb-0">
+          <li><strong>Relevance first</strong> (default, safest) — quality boosts a result by at most
             "overall influence" as a fraction of its own relevance. A clearly-more-relevant-but-mediocre
-            page can never be outranked by a less-relevant-but-excellent one; quality only reorders within
-            a relevance tier.</li>
-          <li><strong>Quality first</strong> - sorts primarily by quality; relevance only breaks close ties
-            within the same quality level. A high-quality page <em>can</em> outrank a more-relevant-but-
-            lower-quality one, as long as both cleared the relevance floors. Pick this when "is it good"
-            matters more to you than "is it the closest match."</li>
-          <li><strong>Fusion</strong> - a plain weighted average of normalized relevance and quality
-            ("overall influence" is read as quality's share of the blend here, e.g. <code>0.5</code> means
-            an even split). A middle ground: quality and relevance trade off against each other in either
-            direction, but neither strictly dominates the way it does in the other two modes.</li>
+            page can never be outranked by a less-relevant-but-excellent one; quality only reorders
+            within a relevance tier.</li>
+          <li><strong>Quality first</strong> — sorts primarily by quality; relevance only breaks close
+            ties within the same quality level. A high-quality page can outrank a more-relevant,
+            lower-quality one, as long as both cleared the relevance floors.</li>
+          <li><strong>Fusion</strong> — a plain weighted average of normalized relevance and quality
+            ("overall influence" reads as quality's share of the blend, e.g. <code>0.5</code> is an even
+            split). Neither dimension strictly dominates the way it does in the other two modes.</li>
         </ul>
 
-        <h6 id="search-weights" class="mt-3">Ranking weights</h6>
-        <p class="hero-tagline small">
-          Only matter while the quality boost above is on. Each weight scales that dimension's
-          contribution to the single quality number used in ranking - <code>1.0</code> is a
-          dimension's original, unweighted contribution; <code>0.0</code> excludes it from ranking
-          entirely (it's still shown on result cards either way, this only affects ranking). Weights may
-          be any sign, including negative - a negative weight flips a dimension's effect (e.g. a negative
-          weight on a penalty rewards it instead of docking it). The defaults aren't flat
-          <code>1.0</code> across the board: evidence quality and unsupported-claims penalty default
-          higher (<code>1.5</code>) since they're the most direct answer to "is this backed up," solving
-          quality defaults lower (<code>0.75</code>) since it doesn't apply to every document. Tune
-          freely - there's nothing special about these numbers beyond being a reasonable starting point.
-        </p>
-        <p class="hero-tagline small">
-          "Overall influence" is a different kind of number from the seven dimension weights below it -
-          not a document field, a pure ranking-algorithm setting: how much the whole quality number can
-          move a result's score, as a fraction of its relevance score.
-        </p>
-        <p class="hero-tagline small">
-          <strong>LLM-judged</strong> (answer/evidence/solving quality, unanswered/unsupported-claims
-          penalty): each is a real field the LLM returns for every document
-          (<code>quality.answer_quality</code>, etc. - see the prompt schema), a holistic 0.0-1.0 (or
-          -1.0-0.0 for the two penalties) judgment made with the whole document in view. Note "unanswered
-          penalty" is <em>not</em> a count of unanswered questions - it's the LLM's separate judgment of
-          how much it matters that they're unanswered, given what the document itself is trying to do.
+        <h6 id="search-ranking-weights" class="mt-3">Ranking weights</h6>
+        <p class="hero-tagline small mb-0">
+          Only matter while <a href="#search-quality-ranking">the quality boost</a> is on. Each weight
+          scales that dimension's contribution to the single quality number used in ranking:
+          <code>1.0</code> is unweighted, <code>0.0</code> excludes it from ranking (it's still shown on
+          result cards regardless). Weights may be negative — a negative weight on a penalty rewards it
+          instead of docking it. Defaults are not flat <code>1.0</code> across the board: evidence
+          quality and unsupported-claims penalty default to <code>1.5</code> as the most direct signal of
+          "is this backed up"; solving quality defaults to <code>0.75</code> since it doesn't apply to
+          every document.
         </p>
         <p class="hero-tagline small mb-0">
-          <strong>Derived, not LLM-judged</strong> (limitations/warnings/paywall/low-citations penalty):
-          the LLM never scores these directly - they're computed from other fields. Limitations/warnings
-          scale with how many items are in the document's <code>limitations</code>/<code>meta.warnings</code>
-          lists (-0.1 per item, capped at -1.0). Paywall is a flat -1.0 whenever
-          <code>is_paywalled</code> is true, 0.0 otherwise. Low-citations is a flat -0.3 only when
-          <code>citation_count</code> is exactly 0 - deliberately narrow, since plenty of legitimate
-          content (opinion, personal essays) cites nothing and isn't worse for it. All four default to
-          <code>0.0</code> (excluded) - cruder signals than the five LLM-judged dimensions above, and
-          for the latter two, ones that skew heavily by document type/genre, so turning them on is a
-          deliberate choice made after watching real corpus behavior.
+          <strong>Overall influence</strong> is a different kind of value from the seven dimension
+          weights below it — not a document field, a pure ranking-algorithm parameter controlling how
+          much the whole quality number can move a result's score, as a fraction of its relevance score.
+        </p>
+        <p class="hero-tagline small mb-0">
+          <strong>LLM-judged</strong> (answer/evidence/solving quality, unanswered/unsupported-claims
+          penalty) — each is a real field the LLM returns for every document
+          (<code>quality.answer_quality</code>, etc.), a holistic <code>0.0..1.0</code> (or
+          <code>-1.0..0.0</code> for the two penalties) judgment made with the whole document in view.
+          "Unanswered penalty" is not a raw count of unanswered questions — it's the LLM's judgment of how
+          much it matters that they're unanswered, given the document's own purpose.
+        </p>
+        <p class="hero-tagline small mb-0">
+          <strong>Derived, not LLM-judged</strong> (limitations/warnings/paywall/low-citations
+          penalty) — computed from other fields, not scored directly by the LLM. Limitations/warnings
+          scale with list length in <code>limitations</code>/<code>meta.warnings</code>
+          (<code>-0.1</code> per item, capped at <code>-1.0</code>). Paywall is a flat <code>-1.0</code>
+          when <code>is_paywalled</code> is true, <code>0.0</code> otherwise. Low-citations is a flat
+          <code>-0.3</code> only when <code>citation_count</code> is exactly 0 — deliberately narrow,
+          since plenty of legitimate content (opinion, personal essays) cites nothing without being
+          worse for it. All four default to <code>0.0</code> (excluded): cruder signals than the five
+          LLM-judged dimensions, and for the latter two, signals that skew heavily by document
+          type/genre — enabling them is a deliberate choice made after observing real corpus behavior.
         </p>
 
         <h6 id="search-focus" class="mt-3">Focus search on types / topics</h6>
         <p class="hero-tagline small mb-0">
-          Click to toggle a type or topic on/off. None selected (default) = no filtering, search draws
-          from the whole corpus. Otherwise, a page's type/topic must be one of the selected ones to
-          appear in search results - this never affects what gets crawled or indexed, so toggling doesn't
-          lose anything from the corpus, and doesn't apply to topic/type browsing (those are already an
-          explicit filter by definition).
-        </p>
-
-        <h6 id="ui-result-badges" class="mt-3">Result card badges</h6>
-        <p class="hero-tagline small mb-0">
-          Lives on <a href="/admin/settings/ui">the UI settings page</a> - which badges a search result
-          card shows to every visitor. Type/topic/confidence default on, everything else defaults off. Qualities/
-          penalties/limitations/warnings/paywall/citations, when any is enabled, are tucked behind a
-          small expand/collapse arrow next to the confidence badge rather than always shown, so a card
-          stays scannable with the detail still one click away. Paywall only ever renders when a page is
-          actually flagged paywalled (no badge otherwise); citations shows the raw count when present.
-        </p>
-
-        <h6 id="ui-landing-badges" class="mt-3">Landing page badges</h6>
-        <p class="hero-tagline small mb-0">
-          Lives on <a href="/admin/settings/ui">the UI settings page</a> - how many "Browse by type"/
-          "Browse by topic" badges the landing page shows, most-common first. A display cap only - the
-          full corpus stays fully searchable regardless of these numbers, this just controls how many
-          badges are worth showing at a glance. Applied *after* the search focus allow-list above, not
-          before: a type/topic that focus already excludes is dropped before counting even starts, so it
-          can never occupy one of these slots and silently push the true next-most-common one out - the
-          badges always show the top N of what focus actually allows, never the corpus-wide top N
-          filtered down afterward.
+          Click to toggle a type or topic on or off. None selected (default) means no filtering — search
+          draws from the whole corpus. Otherwise, a page's type/topic must be one of the selected values
+          to appear in results. Never affects what gets crawled or indexed, so toggling loses nothing
+          from the corpus, and doesn't apply to topic/type browsing on the landing page (those are
+          already an explicit filter by definition).
         </p>
 
         <h6 id="search-semantic-status" class="mt-3">Semantic search status / backfill</h6>
         <p class="hero-tagline small mb-0">
           When configured (Voyage embeddings + Qdrant vector search), new pages are embedded
-          automatically as they're indexed. "Backfill embeddings" is a one-time catch-up for pages
-          indexed before semantic search was configured - they have no vector yet, and the crawler never
-          revisits an already-indexed URL on its own. Safe to run more than once; already-embedded pages
-          are simply overwritten with the same vector.
+          automatically as they're indexed. <strong>Backfill embeddings</strong> is a one-time catch-up
+          for pages indexed before semantic search was configured — they have no vector yet, and the
+          crawler never revisits an already-indexed URL on its own. Safe to run more than once;
+          already-embedded pages are simply overwritten with the same vector.
+        </p>
+      </div>
+    </div>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <h6 class="card-subtitle mb-3">UI</h6>
+
+        <h6 id="ui-result-badges" class="mt-3">Result card badges</h6>
+        <p class="hero-tagline small mb-0">
+          Which badges a search result card shows to every visitor. Type/topic/confidence default on,
+          everything else defaults off. When any of qualities/penalties/limitations/warnings/paywall/
+          citations is enabled, it's tucked behind a small expand/collapse arrow next to the confidence
+          badge rather than always shown, so a card stays scannable with detail one click away. Paywall
+          only renders when a page is actually flagged paywalled; citations shows the raw count when
+          present.
+        </p>
+
+        <h6 id="ui-landing-badges" class="mt-3">Landing page badges</h6>
+        <p class="hero-tagline small mb-0">
+          How many "Browse by type"/"Browse by topic" badges the landing page shows, most-common first —
+          a display cap only, the full corpus stays searchable regardless of these numbers. Applied
+          <em>after</em> <a href="#search-focus">the search focus allow-list</a>, not before: a
+          type/topic that focus already excludes is dropped before counting starts, so it can never
+          occupy a slot and silently push the true next-most-common one out.
+        </p>
+      </div>
+    </div>
+
+    <div class="card mb-4">
+      <div class="card-body">
+        <h6 id="workflows" class="card-subtitle mb-3">Workflows</h6>
+        <p class="hero-tagline small">
+          Common multi-setting configurations, worked through end to end.
+        </p>
+
+        <h6 id="workflow-priority-then-random" class="mt-3">
+          Fully index a newly seeded site, then resume randomly crawling everything else
+        </h6>
+        <p class="hero-tagline small mb-0">
+          Set <a href="#crawler-priority-seeding">priority seeding</a> to <strong>"Seed + internal
+          links"</strong> and <a href="#crawler-random-order">random order</a> to on. Submit the site's
+          entry URL via <a href="#crawler-seeding">seed new URLs</a>. The priority queue drains
+          completely — every internal link discovered along the way keeps recursing through it — before
+          the regular queue is touched at all. External links discovered during that crawl land in the
+          regular queue and simply wait there, untouched, until the priority backlog empties. Once it
+          does, the regular queue resumes with full domain-random selection across whatever else is
+          queued. No further action needed; this is the steady-state behavior of the two settings
+          together, not a one-time sequence you have to babysit.
+        </p>
+
+        <h6 id="workflow-priority-only" class="mt-3">Only crawl explicitly seeded URLs, nothing automatic</h6>
+        <p class="hero-tagline small mb-0">
+          Set <a href="#crawler-priority-seeding">priority seeding</a> to <strong>"Seed + internal and
+          external links"</strong> and confirm the crawler's scope (<code>CRAWL_SCOPE</code>) includes
+          external domains. Every link discovered from a priority-origin page — internal or external —
+          recurses back into the priority queue rather than falling through to the regular queue, so
+          nothing is ever added to the regular queue once seeded this way. Only ever submit new work
+          through <a href="#crawler-seeding">seed new URLs</a>; anything queued this way stays fully
+          within the priority-driven graph traversal.
+        </p>
+
+        <h6 id="workflow-regular-only" class="mt-3">Keep seeding into the regular, randomized queue only</h6>
+        <p class="hero-tagline small mb-0">
+          Set <a href="#crawler-priority-seeding">priority seeding</a> to <strong>"Off"</strong>. Every
+          submitted seed, and every link it discovers, goes straight into the regular queue and is picked
+          up according to <a href="#crawler-random-order">random order</a> like everything else. This is
+          the setting to leave in place if you only occasionally want a priority override — remember to
+          switch it back to "Off" after a one-time priority seed, since it's a single setting governing
+          <em>every</em> future submission until changed again, not a per-submission choice.
+        </p>
+
+        <h6 id="workflow-diagnose-stuck" class="mt-3">Diagnose a crawler that looks stuck</h6>
+        <p class="hero-tagline small mb-0">
+          Check the live activity log on <a href="/admin">Overview</a> for the most recent relevant
+          event, in likely order of cause:
+        </p>
+        <ul class="hero-tagline small mb-0">
+          <li><strong>"crawler paused: index limit reached"</strong> — blocked by
+            <a href="#crawler-max-indexed-pages">max indexed pages</a>. Raise the limit, delete
+            documents, or enable <a href="#crawler-max-indexed-pages">count usable only</a> if the count
+            is inflated by <code>link_only</code> pages.</li>
+          <li><strong>"links dropped: queue limits"</strong> — <a href="#crawler-queue-size">max queue
+            size</a> or <a href="#crawler-queue-domains">max distinct domains in queue</a> is discarding
+            newly discovered links. Not necessarily a problem — it means the queue is full of legitimate
+            work — but raise the relevant cap if discovery should keep expanding.</li>
+          <li><strong>"skipped: robots.txt disallows"</strong> — the target host's <code>robots.txt</code>
+            forbids the path. Expected behavior with <a href="#crawler-robots-txt">respect robots.txt</a>
+            on; there's no override short of turning that setting off entirely.</li>
+          <li><strong>"skipped: link-heavy content"</strong> — <a href="#fetching-link-density">link
+            density threshold</a> judged the page a listing/menu page rather than an article. Lower the
+            threshold (or set it to <code>0</code> to disable) if legitimate content is being caught.</li>
+          <li><strong>"resume clicked: crawler still won't advance"</strong> — clicking Resume did not
+            actually unblock anything; the detail states whether it's the index limit or an empty queue.
+            An empty queue with nothing pending means there's simply nothing left to discover — seed a
+            new URL.</li>
+          <li>No recent events at all — check <a href="#admin-overview-crawler">whether the crawler is
+            enabled</a> (<code>CRAWLER_ENABLED</code>, a redeploy-only environment variable) and whether
+            a database is configured; neither is visible from the pause state alone.</li>
+        </ul>
+
+        <h6 id="workflow-exclusion-gotcha" class="mt-3">Excluding a domain without over-matching</h6>
+        <p class="hero-tagline small mb-0">
+          Because <a href="#crawler-exclusions">crawl exclusions</a> match as a plain substring, a
+          pattern like <code>example.com</code> also excludes <code>notexample.com</code> and
+          <code>example.com.mirror.net</code>. Use <code>://example.com/</code> (with the scheme
+          separator and a trailing slash) instead of the bare domain to anchor the match to an actual
+          host boundary. To exclude one path on a domain without affecting the rest of it, include enough
+          of the path to be unambiguous, e.g. <code>example.com/tag/</code> rather than just
+          <code>tag</code>.
         </p>
       </div>
     </div>

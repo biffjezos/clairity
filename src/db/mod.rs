@@ -285,6 +285,30 @@ pub struct Settings {
     /// `MAX_INDEXED_PAGES` env var (which needs a redeploy to change). Any
     /// value > 0 overrides it live, no redeploy needed.
     pub max_indexed_pages: u64,
+    /// Hard cap on how many URLs the regular crawl queue (and, separately,
+    /// the priority queue) may hold at once. Distinct from `max_indexed_pages`:
+    /// this bounds *discovered-but-not-yet-crawled* URLs sitting in memory,
+    /// not indexed documents. When the queue is at this size, newly
+    /// discovered links are dropped (not queued, not retried later) rather
+    /// than crawled eventually - a live event is logged whenever this
+    /// actually happens, so it isn't silent. `0` is not "unlimited" here
+    /// (unlike some other settings below) - it means the queue can never
+    /// hold anything, so it's clamped to a minimum of 1 wherever it's read.
+    /// Default `10_000` (the previous hardcoded constant).
+    pub max_queue_size: usize,
+    /// Cap on how many *distinct domains* the regular crawl queue may hold
+    /// links from at once. `0` (the default) means no cap - domain
+    /// diversity in the queue is unbounded, today's original behavior.
+    /// A positive value stops the crawler from admitting a link from a
+    /// domain *not already represented* in the queue once this many
+    /// distinct domains are already queued - links from domains already in
+    /// the queue are still admitted freely (this only throttles *breadth*,
+    /// not depth). Use this to stop a broad, shallow crawl across many
+    /// low-value external domains from starving deeper progress on the
+    /// sites you actually care about - narrow, deliberate actions (an
+    /// admin seed, or a `priority_seed_mode` propagation) always bypass
+    /// this cap, same as they bypass `max_indexed_pages`.
+    pub max_queue_domains: usize,
     /// When true, which URL(s) get dequeued each tick is chosen at random
     /// (per domain) rather than strict FIFO order. The queue's own order
     /// is never touched either way - this only changes *which* entry gets
@@ -304,6 +328,19 @@ pub struct Settings {
     /// When true (the default), the crawler fetches and respects each
     /// domain's robots.txt before crawling a page there.
     pub respect_robots_txt: bool,
+    /// Cheap arithmetic pre-filter, checked right after the thin-content
+    /// check and before any LLM call: `(internal_links + external_links) /
+    /// word_count`. A page whose ratio exceeds this is judged link/menu-heavy
+    /// (a category page, tag archive, or listing feed) rather than real
+    /// prose, and gets the same treatment as thin content - stored as
+    /// `link_only`, links kept and queued, no LLM call spent. `0.0` (the
+    /// default) disables this check entirely. A ratio, not a raw link
+    /// count, specifically so a long, well-cited article (many links, but
+    /// also many words) doesn't false-positive - a 800-word article with 30
+    /// citation links is ~0.04; a 300-word listing page with 80 links is
+    /// ~0.27. Not empirically tuned - watch `link_only` vs `indexed`
+    /// outcomes on `/admin/corpus` and adjust.
+    pub link_density_threshold: f64,
     /// If non-empty, only pages whose detected language is in this list are
     /// indexed as search results (others are stored as `link_only`, same
     /// treatment as a missing title). Empty (the default) means no
@@ -761,10 +798,13 @@ impl Default for Settings {
             max_concurrent_domains: 1,
             crawl_interval_secs: 0,
             max_indexed_pages: 0,
+            max_queue_size: 10_000,
+            max_queue_domains: 0,
             random_order: false,
             require_title: true,
             count_usable_only: false,
             respect_robots_txt: true,
+            link_density_threshold: 0.0,
             allowed_languages: Vec::new(),
             max_content_words: 8000,
             oversized_document_action: "skip".to_string(),
@@ -970,6 +1010,14 @@ impl Store {
                 .get_i64("max_indexed_pages")
                 .unwrap_or(defaults.max_indexed_pages as i64)
                 .max(0) as u64,
+            max_queue_size: doc
+                .get_i64("max_queue_size")
+                .unwrap_or(defaults.max_queue_size as i64)
+                .max(1) as usize,
+            max_queue_domains: doc
+                .get_i64("max_queue_domains")
+                .unwrap_or(defaults.max_queue_domains as i64)
+                .max(0) as usize,
             random_order: doc.get_bool("random_order").unwrap_or(defaults.random_order),
             require_title: doc.get_bool("require_title").unwrap_or(defaults.require_title),
             count_usable_only: doc
@@ -978,6 +1026,10 @@ impl Store {
             respect_robots_txt: doc
                 .get_bool("respect_robots_txt")
                 .unwrap_or(defaults.respect_robots_txt),
+            link_density_threshold: doc
+                .get_f64("link_density_threshold")
+                .unwrap_or(defaults.link_density_threshold)
+                .max(0.0),
             allowed_languages,
             max_content_words: doc
                 .get_i64("max_content_words")
@@ -1126,10 +1178,13 @@ impl Store {
                     "max_concurrent_domains": settings.max_concurrent_domains as i64,
                     "crawl_interval_secs": settings.crawl_interval_secs as i64,
                     "max_indexed_pages": settings.max_indexed_pages as i64,
+                    "max_queue_size": settings.max_queue_size as i64,
+                    "max_queue_domains": settings.max_queue_domains as i64,
                     "random_order": settings.random_order,
                     "require_title": settings.require_title,
                     "count_usable_only": settings.count_usable_only,
                     "respect_robots_txt": settings.respect_robots_txt,
+                    "link_density_threshold": settings.link_density_threshold,
                     "allowed_languages": settings.allowed_languages.join(", "),
                     "max_content_words": settings.max_content_words as i64,
                     "oversized_document_action": &settings.oversized_document_action,

@@ -234,6 +234,37 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
     interval_secs
 }
 
+/// Store a page as `link_only` without ever calling the LLM - shared by
+/// every pre-analysis skip gate (thin content, link-heavy content) in
+/// `crawl_one`. Still stored (not dropped) rather than left unrecorded:
+/// without a persistent record, this exact URL would get re-fetched from
+/// scratch every time some other page links to it again, since a restart
+/// wipes the in-memory seen-list and only an actual DB record survives
+/// that.
+async fn store_pre_analysis_link_only(
+    state: &SharedState,
+    db: &Store,
+    url: &str,
+    canonical_url: &str,
+    links: &crate::preprocessing::links::LinkSet,
+    settings: &crate::db::Settings,
+) {
+    let page = StoredPage::from_analysis(
+        canonical_url.to_string(),
+        DocumentAnalysis::default(),
+        links.internal.clone(),
+        links.external.clone(),
+        settings,
+    );
+    match db.upsert(&page).await {
+        Ok(()) => state.events.push(url, "stored in db (link_only)", None),
+        Err(e) => {
+            tracing::warn!("Failed to store link_only page {}: {}", canonical_url, e);
+            state.events.push(url, "store failed", Some(e));
+        }
+    }
+}
+
 /// Process a single already-dequeued URL: analyze it and store the result.
 /// `from_priority` is whether `url` itself came from `state.priority_queue`
 /// rather than the regular queue - see `distribute_links` for how that
@@ -279,12 +310,15 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     // `distribute_links`).
     if settings.crawl_link_mode != "off" {
         if let Some(sitemap_urls) = state.sitemap.discover(&url).await {
-            let added = state.crawl_queue.seed(&sitemap_urls);
-            state.events.push(
-                url.as_str(),
-                "sitemap discovered",
-                Some(format!("{} URL(s) found, {} newly queued", sitemap_urls.len(), added)),
-            );
+            let report = state.crawl_queue.seed(&sitemap_urls, settings.max_queue_size);
+            let mut detail = format!("{} URL(s) found, {} newly queued", sitemap_urls.len(), report.added);
+            if report.dropped_queue_full > 0 {
+                detail.push_str(&format!(
+                    ", {} dropped (queue full at max_queue_size={})",
+                    report.dropped_queue_full, settings.max_queue_size
+                ));
+            }
+            state.events.push(url.as_str(), "sitemap discovered", Some(detail));
         }
     }
 
@@ -312,7 +346,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
             // losing it for good.
             tracing::info!("Rate limited fetching {}, will retry later", url);
             state.events.push(url.as_str(), "rate limited: will retry later", None);
-            state.crawl_queue.force_seed(&[url.clone()]);
+            state.crawl_queue.force_seed(&[url.clone()], settings.max_queue_size);
             return Ok(());
         }
         Err(e) => {
@@ -388,7 +422,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     // that. Every other path below (thin content, oversized, batch-queued,
     // synchronously analyzed) shares this one call instead of each having
     // its own.
-    distribute_links(state, &fetched.links.internal, &fetched.links.external, from_priority, &settings);
+    distribute_links(state, &url, &fetched.links.internal, &fetched.links.external, from_priority, &settings);
 
     let document = Document {
         text: fetched.content,
@@ -423,21 +457,34 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
             "skipped: thin content",
             Some(format!("{} words", word_count)),
         );
+        store_pre_analysis_link_only(state, db, &url, &canonical_url, &fetched.links, &settings).await;
+        return Ok(());
+    }
 
-        let page = StoredPage::from_analysis(
-            canonical_url.clone(),
-            DocumentAnalysis::default(),
-            fetched.links.internal.clone(),
-            fetched.links.external.clone(),
-            &settings,
+    // Cheap arithmetic pre-filter for link/menu-heavy pages that clear the
+    // thin-content floor above but are still structurally a list of links
+    // rather than prose (category pages, tag archives, listing feeds) - see
+    // `Settings::link_density_threshold`. A ratio, not a raw link count, so
+    // a long, well-cited article doesn't false-positive just for having
+    // many citation links alongside its actual prose.
+    let link_count = fetched.links.internal.len() + fetched.links.external.len();
+    let link_density = link_count as f64 / word_count.max(1) as f64;
+    if settings.link_density_threshold > 0.0 && link_density > settings.link_density_threshold {
+        tracing::info!(
+            "Skipping {} ({} links / {} words = {:.2} ratio, above link_density_threshold={}) - storing as link_only, queuing its links",
+            url,
+            link_count,
+            word_count,
+            link_density,
+            settings.link_density_threshold
         );
-        match db.upsert(&page).await {
-            Ok(()) => state.events.push(url.as_str(), "stored in db (link_only)", None),
-            Err(e) => {
-                tracing::warn!("Failed to store thin-content page {}: {}", canonical_url, e);
-                state.events.push(url.as_str(), "store failed", Some(e));
-            }
-        }
+        state.stats.pages_skipped.fetch_add(1, Ordering::Relaxed);
+        state.events.push(
+            url.as_str(),
+            "skipped: link-heavy content",
+            Some(format!("{} links / {} words ({:.2} ratio)", link_count, word_count, link_density)),
+        );
+        store_pre_analysis_link_only(state, db, &url, &canonical_url, &fetched.links, &settings).await;
         return Ok(());
     }
 
@@ -474,9 +521,9 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
                 "deferred: over adaptive word budget",
                 Some(format!("{} words > current allowance {} - will retry later", word_count, effective_allowance)),
             );
-            state.crawl_queue.force_seed(&[canonical_url.clone()]);
+            state.crawl_queue.force_seed(&[canonical_url.clone()], settings.max_queue_size);
             if canonical_url != url {
-                state.crawl_queue.force_seed(&[url.clone()]);
+                state.crawl_queue.force_seed(&[url.clone()], settings.max_queue_size);
             }
             return Ok(());
         } else if settings.oversized_document_action == "truncate" {
@@ -500,21 +547,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
                 "skipped: oversized document",
                 Some(format!("{} words > max {}", word_count, effective_allowance)),
             );
-
-            let page = StoredPage::from_analysis(
-                canonical_url.clone(),
-                DocumentAnalysis::default(),
-                fetched.links.internal.clone(),
-                fetched.links.external.clone(),
-                &settings,
-            );
-            match db.upsert(&page).await {
-                Ok(()) => state.events.push(url.as_str(), "stored in db (link_only)", None),
-                Err(e) => {
-                    tracing::warn!("Failed to store oversized page {}: {}", canonical_url, e);
-                    state.events.push(url.as_str(), "store failed", Some(e));
-                }
-            }
+            store_pre_analysis_link_only(state, db, &url, &canonical_url, &fetched.links, &settings).await;
             return Ok(());
         }
     }
@@ -686,6 +719,7 @@ async fn finish_page(
 /// else goes into the regular queue exactly as it always has.
 fn distribute_links(
     state: &SharedState,
+    url: &str,
     internal: &[String],
     external: &[String],
     from_priority: bool,
@@ -703,16 +737,38 @@ fn distribute_links(
 
     let regular_internal: &[String] = if propagate_internal { &[] } else { internal };
     let regular_external: &[String] = if propagate_external { &[] } else { external };
-    state.crawl_queue.enqueue_links(regular_internal, regular_external, scope);
+    let report = state.crawl_queue.enqueue_links(
+        regular_internal,
+        regular_external,
+        scope,
+        settings.max_queue_size,
+        settings.max_queue_domains,
+    );
+    if report.dropped_queue_full > 0 || report.dropped_domain_cap > 0 {
+        let mut detail = Vec::new();
+        if report.dropped_queue_full > 0 {
+            detail.push(format!(
+                "{} dropped (queue full at max_queue_size={})",
+                report.dropped_queue_full, settings.max_queue_size
+            ));
+        }
+        if report.dropped_domain_cap > 0 {
+            detail.push(format!(
+                "{} dropped (new domain, at max_queue_domains={})",
+                report.dropped_domain_cap, settings.max_queue_domains
+            ));
+        }
+        state.events.push(url, "links dropped: queue limits", Some(detail.join(", ")));
+    }
 
     if propagate_internal && matches!(scope, CrawlScope::Internal | CrawlScope::Both) {
         for link in internal {
-            state.priority_queue.enqueue(link, &state.crawl_queue);
+            state.priority_queue.enqueue(link, &state.crawl_queue, settings.max_queue_size);
         }
     }
     if propagate_external && matches!(scope, CrawlScope::External | CrawlScope::Both) {
         for link in external {
-            state.priority_queue.enqueue(link, &state.crawl_queue);
+            state.priority_queue.enqueue(link, &state.crawl_queue, settings.max_queue_size);
         }
     }
 }

@@ -678,6 +678,8 @@ pub async fn analyze_handler(
                 &internal_links,
                 &external_links,
                 state.config.crawler.scope,
+                settings.max_queue_size,
+                settings.max_queue_domains,
             );
         }
     }
