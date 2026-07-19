@@ -1754,6 +1754,26 @@ pub async fn admin_search_handler(State(state): State<SharedState>) -> impl Into
     }
 }
 
+/// Tolerant integer deserializer for a form field whose HTML input may be
+/// left blank: an empty `<input type="number">` submits `name=` with no
+/// value, not an absent key - `#[serde(default)]` alone doesn't cover that
+/// case, since it only supplies a fallback when the key is missing
+/// entirely, not when it's present but empty (a bare `usize` deserializer
+/// rejects an empty string outright: "cannot parse integer from empty
+/// string", failing the *whole* form, not just this field). Blank means 0
+/// here, matching the "0 = fall back to a default elsewhere" convention
+/// every other optional numeric setting in this codebase already uses.
+fn deserialize_blank_as_zero<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer)?;
+    if s.trim().is_empty() {
+        return Ok(0);
+    }
+    s.trim().parse::<usize>().map_err(serde::de::Error::custom)
+}
+
 /// Form body for `POST /api/admin/crawler-settings`. Checkbox fields use
 /// `#[serde(default)]` because an unchecked HTML checkbox simply isn't
 /// submitted at all - its absence must mean `false`, not a parse error.
@@ -1781,7 +1801,7 @@ pub struct CrawlerSettingsForm {
     #[serde(default)]
     pub allowed_languages: String,
     pub max_content_words: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_blank_as_zero")]
     pub min_content_words: usize,
     #[serde(default)]
     pub oversized_document_action: String,
@@ -2258,7 +2278,7 @@ pub async fn update_ui_settings_handler(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_corpus_query_filter, estimated_batch_cost, form_values};
+    use super::{build_corpus_query_filter, estimated_batch_cost, form_values, CrawlerSettingsForm};
     use crate::api::{build_state, create_router};
     use crate::config::{AdminConfig, AppConfig};
     use crate::db::Settings;
@@ -2270,6 +2290,29 @@ mod tests {
 
     fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// Regression test: an empty `<input type="number" name="min_content_words">`
+    /// submits `min_content_words=` (present, empty), not an absent key -
+    /// this used to fail deserialization of the *entire* crawler-settings
+    /// form with "cannot parse integer from empty string" the moment that
+    /// field was left blank (which the admin_crawler.hbs template did by
+    /// design whenever the value was 0), blocking every other setting on
+    /// that page from being saved too.
+    #[test]
+    fn crawler_settings_form_accepts_an_empty_min_content_words_field() {
+        let body = "max_concurrent_domains=1&max_content_words=8000&\
+                     near_duplicate_similarity_threshold=0.85&min_content_words=";
+        let form: CrawlerSettingsForm = serde_urlencoded::from_str(body).unwrap();
+        assert_eq!(form.min_content_words, 0);
+    }
+
+    #[test]
+    fn crawler_settings_form_parses_a_real_min_content_words_value() {
+        let body = "max_concurrent_domains=1&max_content_words=8000&\
+                     near_duplicate_similarity_threshold=0.85&min_content_words=250";
+        let form: CrawlerSettingsForm = serde_urlencoded::from_str(body).unwrap();
+        assert_eq!(form.min_content_words, 250);
     }
 
     #[test]
