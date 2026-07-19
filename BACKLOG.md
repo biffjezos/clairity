@@ -123,32 +123,6 @@ already gets (see `store_pre_analysis_link_only` in `src/crawler/bot.rs`
 for the existing pattern), so the link survives (as a stub) even when
 there's no room to actively crawl it right now.
 
-## Crawl-queue persistence: incremental claim instead of full rebuild-on-startup
-
-The crawl queue already survives a restart today (`rebuild_queue_from_index`,
-called automatically at crawler startup in `src/crawler/bot.rs` since task
-#20) — it scans *every* stored document (`db.all_pages()`, indexed and
-`link_only` both) and re-enqueues their captured `internal_links`/
-`external_links`. So "losing the queue" isn't currently a real bug, but
-the mechanism has a scaling ceiling: it's a full unbounded corpus scan on
-every single startup, and it doesn't help with the queue-full-drop gap
-above (a link that was never stored anywhere can't be rediscovered by
-scanning stored documents).
-
-Proposed alternative, discussed but not designed further: store every
-newly-discovered link as its own `link_only`-style stub document
-immediately at discovery time (not just when a page is actually fetched),
-then refill the in-memory queue by claiming a bounded batch ("X links from
-Y documents") instead of scanning the whole corpus. This would also close
-the queue-full-drop gap above for free, since discovery-time storage and
-queue-full-drop storage become the same mechanism. Real cost, not yet
-weighed: this turns one DB write per crawled *page* into roughly one DB
-write per discovered *link* (could be a 10-50x increase in write volume),
-and it overloads `link_only`'s current meaning ("fetched, analyzed,
-excluded from search") with a second, different one ("discovered, never
-fetched") unless it gets a distinct status value. Needs a real design
-pass — not started.
-
 ## Document date/era extraction + recency ranking
 
 Real example: an indexed article titled "Is the Bush Administration

@@ -34,7 +34,10 @@
 
   <main class="container py-4 flex-grow-1">
 
-    <h5 class="mb-4">Corpus</h5>
+    <div class="d-flex justify-content-between align-items-center mb-4">
+      <h5 class="mb-0">Corpus</h5>
+      <a href="/admin/corpus/query" class="hero-tagline small">advanced query →</a>
+    </div>
 
     {{#unless db_configured}}
       <div class="card"><div class="card-body">
@@ -100,7 +103,7 @@
         <div class="col-md-6">
           <div class="card h-100">
             <div class="card-body">
-              <h6 class="card-subtitle mb-3">Languages</h6>
+              <h6 class="card-subtitle mb-3">Languages (indexed pages)</h6>
               {{#if by_language}}
                 <ul class="list-unstyled admin-kv">
                   {{#each by_language}}

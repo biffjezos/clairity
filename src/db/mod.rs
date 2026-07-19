@@ -768,6 +768,15 @@ pub struct Settings {
     /// were assigned under the list in effect at the time; it's a lag, not
     /// a retroactive relabeling.
     pub document_types: Vec<String>,
+    /// File extensions treated as confidently-non-HTML (see
+    /// `preprocessing::links::has_non_html_extension`) - dropped at every
+    /// link-discovery/seeding point rather than queued and wasted on a
+    /// fetch+LLM call. Defaults to the original hardcoded list
+    /// (`preprocessing::links::DEFAULT_NON_HTML_EXTENSIONS`). Same
+    /// empty-falls-back-to-default convention as `document_types`, for the
+    /// same reason: clearing this field by accident should not silently
+    /// let every PDF/image/etc. back into the crawl queue.
+    pub non_html_extensions: Vec<String>,
 }
 
 impl Settings {
@@ -865,6 +874,10 @@ impl Default for Settings {
             landing_page_types: Vec::new(),
             landing_page_topics: Vec::new(),
             document_types: crate::models::default_document_types(),
+            non_html_extensions: crate::preprocessing::links::DEFAULT_NON_HTML_EXTENSIONS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         }
     }
 }
@@ -1025,6 +1038,18 @@ impl Store {
             defaults.document_types.clone()
         } else {
             document_types
+        };
+        let non_html_extensions: Vec<String> = doc
+            .get_str("non_html_extensions")
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let non_html_extensions = if non_html_extensions.is_empty() {
+            defaults.non_html_extensions.clone()
+        } else {
+            non_html_extensions
         };
         Ok(Settings {
             max_concurrent_domains: doc
@@ -1197,6 +1222,7 @@ impl Store {
             landing_page_types,
             landing_page_topics,
             document_types,
+            non_html_extensions,
         })
     }
 
@@ -1263,6 +1289,7 @@ impl Store {
                     "landing_page_types": settings.landing_page_types.join(", "),
                     "landing_page_topics": settings.landing_page_topics.join(", "),
                     "document_types": settings.document_types.join(", "),
+                    "non_html_extensions": settings.non_html_extensions.join(", "),
                 } },
             )
             .upsert(true)
@@ -1587,6 +1614,31 @@ impl Store {
             }
         }
         Ok(urls)
+    }
+
+    /// Free-form filtered listing for `/admin/corpus/query` - `filter` is an
+    /// arbitrary Mongo query document built from admin-submitted per-field
+    /// criteria (see `admin::build_corpus_query_filter`), not user input
+    /// passed straight through. Same shape as `list_pages`, just with a
+    /// caller-supplied filter instead of the fixed `doc! {}`.
+    pub async fn query_pages(&self, filter: mongodb::bson::Document, limit: i64) -> Result<Vec<StoredPage>, String> {
+        let mut cursor = self
+            .pages
+            .find(filter)
+            .sort(doc! { "fetched_at": -1 })
+            .limit(limit)
+            .await
+            .map_err(|e| format!("Failed to query pages: {}", e))?;
+
+        let mut results = Vec::new();
+        while let Some(page) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read query results: {}", e))?
+        {
+            results.push(page);
+        }
+        Ok(results)
     }
 
     pub async fn list_pages(&self, limit: i64, skip: u64) -> Result<Vec<StoredPage>, String> {
@@ -1971,10 +2023,16 @@ impl Store {
             }
 
             if let Some(analysis) = &row.analysis {
-                if let Some(lang) = &analysis.language {
-                    *language_counts.entry(lang.to_lowercase()).or_insert(0) += 1;
-                }
+                // Indexed-only, same convention as `type_counts`/`topic_counts`
+                // just above and the "(indexed pages)" headings the admin
+                // template already uses for both - counting `link_only`
+                // pages here too used to make a working `allowed_languages`
+                // filter look broken, since a correctly-excluded non-English
+                // page still showed up in this breakdown.
                 if is_indexed {
+                    if let Some(lang) = &analysis.language {
+                        *language_counts.entry(lang.to_lowercase()).or_insert(0) += 1;
+                    }
                     quality_totals.push(analysis.quality.total());
 
                     if row.fetched_at < stale_cutoff {

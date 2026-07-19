@@ -263,6 +263,23 @@
             truncated.</li>
         </ul>
 
+        <h6 id="fetching-non-html-extensions" class="mt-3">Non-HTML file extensions to skip</h6>
+        <p class="hero-tagline small mb-0">
+          Comma-separated file extensions (with or without a leading dot) treated as confidently
+          non-HTML — a URL ending in one of these is dropped at every link-discovery/seeding point
+          (scraped page links, sitemap discovery, admin seeds, priority-queue propagation) before it can
+          ever be fetched or spend an LLM call. Default is a broad baseline covering documents, images,
+          archives, media, and web-infrastructure files (PDFs, images, zips, CSS/JS, fonts, etc.) — feeding
+          a PDF or image through readability/LLM analysis either fails outright or, worse for a PDF whose
+          internal stream bytes often decode to superficially plausible ASCII, produces enough garbage
+          "text" to pass the thin-content check and burn a real, billed call analyzing binary noise.
+          Saving a blank field keeps the current list rather than emptying it, same convention as
+          <a href="#crawler-document-types">document types</a> — clearing this by accident should not
+          silently let every PDF/image back into the crawl queue. Removing an extension from this list
+          only takes effect on links discovered <em>after</em> the change; nothing already skipped is
+          retroactively reconsidered.
+        </p>
+
         <h6 id="crawler-priority-seeding" class="mt-3">Priority indexing for new seeds</h6>
         <p class="hero-tagline small mb-0">
           Controls what happens when URLs are submitted via <a href="#crawler-seeding">seeding</a>. The
@@ -527,6 +544,23 @@
           <li><strong>Delete pages not fetched in N days</strong> — every page whose
             <code>fetched_at</code> is older than N days, regardless of quality or status.</li>
         </ul>
+
+        <h6 id="corpus-query" class="mt-3">Advanced query</h6>
+        <p class="hero-tagline small mb-0">
+          <a href="/admin/corpus/query">A dedicated page</a> for ad hoc filtering over a curated set of
+          document fields (URL, title, type, topic, word count, every quality dimension, promotional/
+          social-media scores, paywall/aggregator/overview flags, authors, and more) - the admin
+          equivalent of a database query builder, for questions bulk cleanup's four fixed actions can't
+          answer (e.g. "promotional &gt; 0.7 and title contains X"). Every filled-in field is AND-combined;
+          a blank field is ignored entirely, not treated as "match anything." Text fields match as a
+          case-insensitive <strong>contains</strong>, not exact equality - deliberately loose, so a
+          partial word or phrase still finds what you're looking for. Numeric fields take an operator
+          (&lt;, =, &gt;) plus a value. Boolean fields are a three-state toggle - True/False/Either, where
+          "Either" means the field isn't filtered on at all, not "match both true and false." Results are
+          capped at 200 and sorted newest-fetched-first; narrow the filter if you hit the cap. This is a
+          read-only view - deleting still happens from <a href="#corpus-bulk-cleanup">bulk cleanup</a> or
+          the URL-pattern action, not from this page.
+        </p>
       </div>
     </div>
 

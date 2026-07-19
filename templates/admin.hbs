@@ -269,16 +269,28 @@
       source.onerror = function () {
         indicator.textContent = 'reconnecting…';
       };
+      // Built via createElement/textContent, not innerHTML - event fields
+      // (especially `detail`) are free-text that can grow to include
+      // whatever a future skip/error path wants to say, and nothing should
+      // have to remember to escape it by hand at every call site that
+      // pushes an event.
+      var addField = function (row, className, text) {
+        var span = document.createElement('span');
+        span.className = className;
+        span.textContent = text;
+        row.appendChild(span);
+      };
       source.onmessage = function (e) {
         try {
           var event = JSON.parse(e.data);
           var row = document.createElement('div');
           row.className = 'admin-event-row admin-event-row-new';
-          row.innerHTML =
-            '<span class="admin-event-time">' + event.timestamp + '</span>' +
-            '<span class="admin-event-step">' + event.step + '</span>' +
-            '<span class="admin-event-url">' + event.url + '</span>' +
-            (event.detail ? '<span class="admin-event-detail">' + event.detail + '</span>' : '');
+          addField(row, 'admin-event-time', event.timestamp);
+          addField(row, 'admin-event-step', event.step);
+          addField(row, 'admin-event-url', event.url);
+          if (event.detail) {
+            addField(row, 'admin-event-detail', event.detail);
+          }
           log.prepend(row);
           while (log.children.length > 200) {
             log.removeChild(log.lastChild);

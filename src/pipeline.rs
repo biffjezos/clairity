@@ -173,8 +173,11 @@ pub async fn verify_and_prune_if_dead(
 /// admin pages, `/api/analyze`), making unrelated requests visibly stall
 /// while one page is being parsed. Every caller should use this, not
 /// `process_html` directly.
-pub async fn process_html_blocking(fetched: FetchedHtml) -> Result<FetchedPage, String> {
-    tokio::task::spawn_blocking(move || process_html(&fetched))
+pub async fn process_html_blocking(
+    fetched: FetchedHtml,
+    non_html_extensions: Vec<String>,
+) -> Result<FetchedPage, String> {
+    tokio::task::spawn_blocking(move || process_html(&fetched, &non_html_extensions))
         .await
         .map_err(|e| format!("Content extraction task panicked: {}", e))?
 }
@@ -182,11 +185,11 @@ pub async fn process_html_blocking(fetched: FetchedHtml) -> Result<FetchedPage, 
 /// Extract internal/external links from already-fetched HTML, then extract
 /// article content using readability (falling back to scraper, then raw
 /// tag-stripped HTML).
-pub fn process_html(fetched: &FetchedHtml) -> Result<FetchedPage, String> {
+pub fn process_html(fetched: &FetchedHtml, non_html_extensions: &[String]) -> Result<FetchedPage, String> {
     // Extract links from the raw HTML before readability strips everything
     // down to article content, resolving relative links against the actual
     // (post-redirect) location of the page.
-    let links = extract_links(&fetched.html, &fetched.resolved_url);
+    let links = extract_links(&fetched.html, &fetched.resolved_url, non_html_extensions);
 
     let content = extract_article_content(&fetched.html, &fetched.resolved_url)?;
 

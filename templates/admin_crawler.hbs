@@ -317,6 +317,13 @@
               </p>
             {{/if}}
           {{/if}}
+
+          <label for="non-html-extensions" class="form-label hero-tagline small mb-1 d-block mt-3">
+            Non-HTML file extensions to skip <a href="/admin/handbook#fetching-non-html-extensions" class="text-muted">(?)</a>
+          </label>
+          <input type="text" id="non-html-extensions" name="non_html_extensions"
+                 class="form-control form-control-sm" placeholder="e.g. pdf, jpg, zip"
+                 value="{{non_html_extensions}}">
         </div>
       </div>
 

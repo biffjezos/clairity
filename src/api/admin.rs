@@ -21,6 +21,7 @@ use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
 
 use crate::api::SharedState;
 use crate::pipeline;
+use mongodb::bson::doc;
 
 /// `GET /admin/login`: render the login form. 404s if the admin area isn't
 /// configured, same as every other admin route.
@@ -338,14 +339,18 @@ pub async fn seed_handler(
         }
         let added = to_queue
             .iter()
-            .filter(|url| state.priority_queue.enqueue(url, &state.crawl_queue, settings.max_queue_size))
+            .filter(|url| {
+                state
+                    .priority_queue
+                    .enqueue(url, &state.crawl_queue, settings.max_queue_size, &settings.non_html_extensions)
+            })
             .count();
         (added, to_queue.len() - added)
     } else if force {
-        let report = state.crawl_queue.force_seed(&to_queue, settings.max_queue_size);
+        let report = state.crawl_queue.force_seed(&to_queue, settings.max_queue_size, &settings.non_html_extensions);
         (report.added, report.dropped_queue_full)
     } else {
-        let report = state.crawl_queue.seed(&to_queue, settings.max_queue_size);
+        let report = state.crawl_queue.seed(&to_queue, settings.max_queue_size, &settings.non_html_extensions);
         (report.added, report.dropped_queue_full)
     };
 
@@ -571,6 +576,252 @@ pub async fn admin_corpus_duplicates_handler(State(state): State<SharedState>) -
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             eprintln!("Admin corpus duplicates template render failed: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+        }
+    }
+}
+
+/// How a `QueryField`'s value is compared - determines both which operator
+/// choices `admin_corpus_query.hbs` renders for it and how
+/// `build_corpus_query_filter` turns a submitted value into a Mongo
+/// criterion. All three are deliberately loose/permissive rather than exact
+/// - see each field's usage below.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryFieldKind {
+    /// Case-insensitive substring match (`$regex`), not equality - "contains"
+    /// rather than "equals" per the admin's request. Works the same way
+    /// against an array-of-string Mongo field (`entities.authors`, `claims`,
+    /// ...) as a plain string one: Mongo's `$regex` on an array field
+    /// matches if *any* element matches, which is exactly "contains" applied
+    /// to a list.
+    Str,
+    /// A single admin-chosen operator (`<`, `=`, `>`) plus a numeric value -
+    /// `$lt`/`$eq`/`$gt` against the field.
+    Num,
+    /// A three-state true/false/either toggle - "either" means this field is
+    /// left out of the filter entirely, not "match both", so leaving every
+    /// bool field untouched doesn't accidentally exclude documents where
+    /// it's unset (`None`/absent).
+    Bool,
+}
+
+/// One queryable document field: its Mongo dot-path, a display label, and
+/// how it's compared (see `QueryFieldKind`). Deliberately a curated subset
+/// of `StoredPage`/`DocumentAnalysis`'s full field set, not every single
+/// field - covers what an admin would plausibly want to filter the corpus
+/// by. `key` doubles as the HTML form field name prefix (see
+/// `admin_corpus_query_handler`), so it must stay unique and stable; a
+/// renamed `key` would silently stop matching old bookmarked/shared query
+/// URLs since they're plain query-string parameters keyed by this string.
+struct QueryField {
+    key: &'static str,
+    label: &'static str,
+    kind: QueryFieldKind,
+}
+
+const QUERY_FIELDS: &[QueryField] = &[
+    QueryField { key: "url", label: "URL", kind: QueryFieldKind::Str },
+    QueryField { key: "title", label: "Title", kind: QueryFieldKind::Str },
+    QueryField { key: "summary", label: "Summary", kind: QueryFieldKind::Str },
+    QueryField { key: "status", label: "Status", kind: QueryFieldKind::Str },
+    QueryField { key: "type", label: "Type", kind: QueryFieldKind::Str },
+    QueryField { key: "topic", label: "Topic", kind: QueryFieldKind::Str },
+    QueryField { key: "word_count", label: "Word count", kind: QueryFieldKind::Num },
+    QueryField { key: "reasoning_model", label: "Reasoning model", kind: QueryFieldKind::Str },
+    QueryField { key: "questions", label: "Questions", kind: QueryFieldKind::Str },
+    QueryField { key: "answers", label: "Answers", kind: QueryFieldKind::Str },
+    QueryField { key: "claims", label: "Claims", kind: QueryFieldKind::Str },
+    QueryField { key: "analysis.language", label: "Language", kind: QueryFieldKind::Str },
+    QueryField { key: "analysis.education_level", label: "Education level", kind: QueryFieldKind::Str },
+    QueryField { key: "analysis.stance", label: "Stance", kind: QueryFieldKind::Str },
+    QueryField { key: "analysis.promotional", label: "Promotional", kind: QueryFieldKind::Num },
+    QueryField { key: "analysis.is_social_media", label: "Social media", kind: QueryFieldKind::Num },
+    QueryField { key: "analysis.confidence", label: "Confidence", kind: QueryFieldKind::Num },
+    QueryField { key: "analysis.citation_count", label: "Citation count", kind: QueryFieldKind::Num },
+    QueryField { key: "analysis.is_overview_page", label: "Overview page", kind: QueryFieldKind::Bool },
+    QueryField { key: "analysis.is_paywalled", label: "Paywalled", kind: QueryFieldKind::Bool },
+    QueryField { key: "analysis.is_aggregator", label: "Aggregator", kind: QueryFieldKind::Bool },
+    QueryField { key: "analysis.limitations", label: "Limitations", kind: QueryFieldKind::Str },
+    QueryField { key: "analysis.meta.warnings", label: "Warnings", kind: QueryFieldKind::Str },
+    QueryField { key: "analysis.entities.authors", label: "Authors", kind: QueryFieldKind::Str },
+    QueryField {
+        key: "analysis.quality.answer_quality",
+        label: "Quality: answer",
+        kind: QueryFieldKind::Num,
+    },
+    QueryField {
+        key: "analysis.quality.evidence_quality",
+        label: "Quality: evidence",
+        kind: QueryFieldKind::Num,
+    },
+    QueryField {
+        key: "analysis.quality.solving_quality",
+        label: "Quality: solving",
+        kind: QueryFieldKind::Num,
+    },
+    QueryField {
+        key: "analysis.quality.unanswered_penalty",
+        label: "Quality: unanswered penalty",
+        kind: QueryFieldKind::Num,
+    },
+    QueryField {
+        key: "analysis.quality.unsupported_claims_penalty",
+        label: "Quality: unsupported claims penalty",
+        kind: QueryFieldKind::Num,
+    },
+];
+
+/// Build a Mongo filter document from `params` (raw submitted query-string
+/// values, keyed by each `QueryField::key` - see `admin_corpus_query_handler`)
+/// - one criterion per field that actually has a value, AND'ed together.
+/// A field left entirely blank contributes nothing, so submitting the form
+/// with everything empty matches the whole corpus (bounded by the caller's
+/// `limit`), same as browsing `/admin/corpus` itself.
+fn build_corpus_query_filter(
+    params: &std::collections::HashMap<String, String>,
+) -> mongodb::bson::Document {
+    let mut criteria = Vec::new();
+    for field in QUERY_FIELDS {
+        match field.kind {
+            QueryFieldKind::Str => {
+                let value = params.get(field.key).map(|s| s.trim()).unwrap_or("");
+                if !value.is_empty() {
+                    criteria.push(doc! {
+                        (field.key): { "$regex": value, "$options": "i" }
+                    });
+                }
+            }
+            QueryFieldKind::Num => {
+                let op_key = format!("{}_op", field.key);
+                let val_key = format!("{}_val", field.key);
+                let raw_val = params.get(&val_key).map(|s| s.trim()).unwrap_or("");
+                if let Ok(num) = raw_val.parse::<f64>() {
+                    let mongo_op = match params.get(&op_key).map(String::as_str) {
+                        Some("lt") => "$lt",
+                        Some("gt") => "$gt",
+                        _ => "$eq",
+                    };
+                    criteria.push(doc! { (field.key): { (mongo_op): num } });
+                }
+            }
+            QueryFieldKind::Bool => {
+                match params.get(field.key).map(String::as_str) {
+                    Some("true") => criteria.push(doc! { (field.key): true }),
+                    Some("false") => criteria.push(doc! { (field.key): false }),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if criteria.is_empty() {
+        doc! {}
+    } else {
+        doc! { "$and": criteria }
+    }
+}
+
+const CORPUS_QUERY_RESULT_LIMIT: i64 = 200;
+
+/// `GET /admin/corpus/query`: ad hoc AND-combined filtering over every
+/// queryable document field (see `QUERY_FIELDS`) - the admin equivalent of a
+/// database query builder, since there was previously no way to ask "show
+/// me pages where promotional > 0.7 and title contains X" without a direct
+/// Mongo shell. Every submitted filter value lives in the query string
+/// (`GET`, not `POST`), so a filtered view is bookmarkable/shareable, same
+/// as a search results page.
+pub async fn admin_corpus_query_handler(
+    State(state): State<SharedState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    let field_rows: Vec<serde_json::Value> = QUERY_FIELDS
+        .iter()
+        .map(|field| {
+            let is_str = field.kind == QueryFieldKind::Str;
+            let is_num = field.kind == QueryFieldKind::Num;
+            let is_bool = field.kind == QueryFieldKind::Bool;
+            serde_json::json!({
+                "key": field.key,
+                "label": field.label,
+                "is_str": is_str,
+                "is_num": is_num,
+                "is_bool": is_bool,
+                "str_value": if is_str { params.get(field.key).cloned().unwrap_or_default() } else { String::new() },
+                "num_op": if is_num { params.get(&format!("{}_op", field.key)).cloned().unwrap_or_else(|| "eq".to_string()) } else { String::new() },
+                "num_op_is_lt": params.get(&format!("{}_op", field.key)).map(String::as_str) == Some("lt"),
+                "num_op_is_gt": params.get(&format!("{}_op", field.key)).map(String::as_str) == Some("gt"),
+                "num_value": if is_num { params.get(&format!("{}_val", field.key)).cloned().unwrap_or_default() } else { String::new() },
+                "bool_value": if is_bool { params.get(field.key).cloned().unwrap_or_default() } else { String::new() },
+                "bool_is_true": params.get(field.key).map(String::as_str) == Some("true"),
+                "bool_is_false": params.get(field.key).map(String::as_str) == Some("false"),
+            })
+        })
+        .collect();
+
+    let has_any_filter = QUERY_FIELDS.iter().any(|field| match field.kind {
+        QueryFieldKind::Str => params.get(field.key).is_some_and(|v| !v.trim().is_empty()),
+        QueryFieldKind::Num => params
+            .get(&format!("{}_val", field.key))
+            .is_some_and(|v| !v.trim().is_empty()),
+        QueryFieldKind::Bool => params.get(field.key).is_some_and(|v| v == "true" || v == "false"),
+    });
+
+    let Some(db) = &state.db else {
+        let data = serde_json::json!({
+            "db_configured": false,
+            "field_rows": field_rows,
+            "git_commit": state.config.git_commit,
+        });
+        return match state.templates.render("admin_corpus_query", &data) {
+            Ok(html) => Html(html).into_response(),
+            Err(e) => {
+                eprintln!("Admin corpus query template render failed: {}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+            }
+        };
+    };
+
+    let (results, query_error) = if has_any_filter {
+        let filter = build_corpus_query_filter(&params);
+        match db.query_pages(filter, CORPUS_QUERY_RESULT_LIMIT).await {
+            Ok(pages) => (pages, None),
+            Err(e) => (Vec::new(), Some(e)),
+        }
+    } else {
+        (Vec::new(), None)
+    };
+
+    let result_rows: Vec<serde_json::Value> = results
+        .iter()
+        .map(|page| {
+            serde_json::json!({
+                "url": page.url,
+                "title": page.title.clone().unwrap_or_else(|| "(untitled)".to_string()),
+                "status": page.status,
+                "type": page.r#type,
+                "topic": page.topic,
+                "word_count": page.word_count,
+                "promotional": page.analysis.promotional,
+                "quality_total": format!("{:.2}", page.analysis.quality.total()),
+            })
+        })
+        .collect();
+
+    let data = serde_json::json!({
+        "db_configured": true,
+        "field_rows": field_rows,
+        "has_any_filter": has_any_filter,
+        "result_count": result_rows.len(),
+        "result_limit": CORPUS_QUERY_RESULT_LIMIT,
+        "hit_limit": result_rows.len() as i64 == CORPUS_QUERY_RESULT_LIMIT,
+        "results": result_rows,
+        "query_error": query_error,
+        "git_commit": state.config.git_commit,
+    });
+
+    match state.templates.render("admin_corpus_query", &data) {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            eprintln!("Admin corpus query template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -1103,6 +1354,7 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "near_duplicate_detection_is_both": settings.near_duplicate_detection == "both",
         "near_duplicate_similarity_threshold": settings.near_duplicate_similarity_threshold,
         "document_types": settings.document_types.join(", "),
+        "non_html_extensions": settings.non_html_extensions.join(", "),
         "llm_prompt_caching_enabled": settings.llm_prompt_caching_enabled,
         "max_content_words_mode_is_off": settings.max_content_words_mode == "off",
         "max_content_words_mode_is_adaptive": settings.max_content_words_mode == "adaptive",
@@ -1272,6 +1524,8 @@ pub struct CrawlerSettingsForm {
     #[serde(default)]
     pub document_types: String,
     #[serde(default)]
+    pub non_html_extensions: String,
+    #[serde(default)]
     pub max_content_words_mode: String,
     #[serde(default)]
     pub batch_processing_enabled: bool,
@@ -1354,6 +1608,15 @@ pub async fn update_crawler_settings_handler(
         if !document_types.is_empty() {
             settings.document_types = document_types;
         }
+        let non_html_extensions: Vec<String> = form
+            .non_html_extensions
+            .split(',')
+            .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !non_html_extensions.is_empty() {
+            settings.non_html_extensions = non_html_extensions;
+        }
         settings.max_content_words_mode = match form.max_content_words_mode.as_str() {
             "off" => "off",
             "adaptive" => "adaptive",
@@ -1374,7 +1637,7 @@ pub async fn update_crawler_settings_handler(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, max_queue_size={}, max_queue_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, link_density_threshold={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
+                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, max_queue_size={}, max_queue_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, link_density_threshold={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, non_html_extensions={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
                     settings.max_concurrent_domains,
                     settings.crawl_interval_secs,
                     settings.max_indexed_pages,
@@ -1394,6 +1657,7 @@ pub async fn update_crawler_settings_handler(
                     settings.near_duplicate_detection,
                     settings.near_duplicate_similarity_threshold,
                     settings.document_types,
+                    settings.non_html_extensions,
                     settings.batch_processing_enabled,
                     settings.batch_size,
                     settings.batch_timeout_hours,
@@ -1727,14 +1991,115 @@ pub async fn update_ui_settings_handler(
 
 #[cfg(test)]
 mod tests {
-    use super::{estimated_batch_cost, form_values};
+    use super::{build_corpus_query_filter, estimated_batch_cost, form_values};
     use crate::api::{build_state, create_router};
     use crate::config::{AdminConfig, AppConfig};
     use crate::db::Settings;
     use axum::body::Body;
     use axum::http::StatusCode;
     use http::Request;
+    use std::collections::HashMap;
     use tower::ServiceExt;
+
+    fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn corpus_query_filter_is_empty_when_nothing_is_submitted() {
+        let filter = build_corpus_query_filter(&HashMap::new());
+        assert_eq!(filter, mongodb::bson::doc! {});
+    }
+
+    #[test]
+    fn corpus_query_filter_str_field_is_a_case_insensitive_contains_match() {
+        let filter = build_corpus_query_filter(&params(&[("title", "Hello")]));
+        assert_eq!(
+            filter,
+            mongodb::bson::doc! { "$and": [
+                { "title": { "$regex": "Hello", "$options": "i" } },
+            ] }
+        );
+    }
+
+    #[test]
+    fn corpus_query_filter_num_field_defaults_to_eq_when_op_is_missing() {
+        let filter = build_corpus_query_filter(&params(&[("word_count_val", "500")]));
+        assert_eq!(
+            filter,
+            mongodb::bson::doc! { "$and": [
+                { "word_count": { "$eq": 500.0 } },
+            ] }
+        );
+    }
+
+    #[test]
+    fn corpus_query_filter_num_field_respects_gt_and_lt() {
+        let gt = build_corpus_query_filter(&params(&[
+            ("analysis.promotional_op", "gt"),
+            ("analysis.promotional_val", "0.7"),
+        ]));
+        assert_eq!(
+            gt,
+            mongodb::bson::doc! { "$and": [
+                { "analysis.promotional": { "$gt": 0.7 } },
+            ] }
+        );
+
+        let lt = build_corpus_query_filter(&params(&[
+            ("word_count_op", "lt"),
+            ("word_count_val", "100"),
+        ]));
+        assert_eq!(
+            lt,
+            mongodb::bson::doc! { "$and": [
+                { "word_count": { "$lt": 100.0 } },
+            ] }
+        );
+    }
+
+    #[test]
+    fn corpus_query_filter_num_field_with_unparseable_value_is_ignored() {
+        let filter = build_corpus_query_filter(&params(&[("word_count_val", "not-a-number")]));
+        assert_eq!(filter, mongodb::bson::doc! {});
+    }
+
+    #[test]
+    fn corpus_query_filter_bool_field_true_false_and_either() {
+        let true_filter = build_corpus_query_filter(&params(&[("analysis.is_paywalled", "true")]));
+        assert_eq!(
+            true_filter,
+            mongodb::bson::doc! { "$and": [{ "analysis.is_paywalled": true }] }
+        );
+
+        let false_filter = build_corpus_query_filter(&params(&[("analysis.is_paywalled", "false")]));
+        assert_eq!(
+            false_filter,
+            mongodb::bson::doc! { "$and": [{ "analysis.is_paywalled": false }] }
+        );
+
+        // Anything other than exactly "true"/"false" (including absent, or an
+        // empty string from the "Either" radio option) leaves the field out
+        // of the filter entirely - "either" must not become "match both".
+        let either_filter = build_corpus_query_filter(&params(&[("analysis.is_paywalled", "")]));
+        assert_eq!(either_filter, mongodb::bson::doc! {});
+    }
+
+    #[test]
+    fn corpus_query_filter_combines_multiple_fields_with_and() {
+        let filter = build_corpus_query_filter(&params(&[
+            ("title", "Hello"),
+            ("analysis.promotional_op", "gt"),
+            ("analysis.promotional_val", "0.7"),
+        ]));
+        assert_eq!(
+            filter,
+            mongodb::bson::doc! { "$and": [
+                { "title": { "$regex": "Hello", "$options": "i" } },
+                { "analysis.promotional": { "$gt": 0.7 } },
+            ] }
+        );
+    }
 
     /// An empty snapshot - forces `estimated_batch_cost` down the synthetic
     /// (no-real-data) path, matching every test below that isn't
