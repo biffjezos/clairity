@@ -279,6 +279,12 @@ pub struct Settings {
     /// site that rate-limits aggressively, especially with `random_order`
     /// off (same domain hit in the same relative order every tick).
     pub crawl_interval_secs: u64,
+    /// Cap on how many pages the crawler will index before pausing itself
+    /// (see `Settings.count_usable_only` for what "indexed" counts here).
+    /// `0` (the default) means "not overridden here" - falls back to the
+    /// `MAX_INDEXED_PAGES` env var (which needs a redeploy to change). Any
+    /// value > 0 overrides it live, no redeploy needed.
+    pub max_indexed_pages: u64,
     /// When true, which URL(s) get dequeued each tick is chosen at random
     /// (per domain) rather than strict FIFO order. The queue's own order
     /// is never touched either way - this only changes *which* entry gets
@@ -754,6 +760,7 @@ impl Default for Settings {
         Self {
             max_concurrent_domains: 1,
             crawl_interval_secs: 0,
+            max_indexed_pages: 0,
             random_order: false,
             require_title: true,
             count_usable_only: false,
@@ -872,6 +879,7 @@ impl Store {
             llm_prompt_tokens: doc.get_i64("llm_prompt_tokens").unwrap_or(0) as u64,
             llm_completion_tokens: doc.get_i64("llm_completion_tokens").unwrap_or(0) as u64,
             llm_cached_tokens: doc.get_i64("llm_cached_tokens").unwrap_or(0) as u64,
+            words_analyzed: doc.get_i64("words_analyzed").unwrap_or(0) as u64,
         })
     }
 
@@ -891,6 +899,7 @@ impl Store {
                     "llm_prompt_tokens": stats.llm_prompt_tokens as i64,
                     "llm_completion_tokens": stats.llm_completion_tokens as i64,
                     "llm_cached_tokens": stats.llm_cached_tokens as i64,
+                    "words_analyzed": stats.words_analyzed as i64,
                 } },
             )
             .upsert(true)
@@ -956,6 +965,10 @@ impl Store {
             crawl_interval_secs: doc
                 .get_i64("crawl_interval_secs")
                 .unwrap_or(defaults.crawl_interval_secs as i64)
+                .max(0) as u64,
+            max_indexed_pages: doc
+                .get_i64("max_indexed_pages")
+                .unwrap_or(defaults.max_indexed_pages as i64)
                 .max(0) as u64,
             random_order: doc.get_bool("random_order").unwrap_or(defaults.random_order),
             require_title: doc.get_bool("require_title").unwrap_or(defaults.require_title),
@@ -1112,6 +1125,7 @@ impl Store {
                 doc! { "$set": {
                     "max_concurrent_domains": settings.max_concurrent_domains as i64,
                     "crawl_interval_secs": settings.crawl_interval_secs as i64,
+                    "max_indexed_pages": settings.max_indexed_pages as i64,
                     "random_order": settings.random_order,
                     "require_title": settings.require_title,
                     "count_usable_only": settings.count_usable_only,

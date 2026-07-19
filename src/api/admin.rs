@@ -109,19 +109,20 @@ fn render_login_page(state: &SharedState, error: bool) -> axum::response::Respon
 pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl IntoResponse {
     let stats = state.stats.snapshot();
 
-    let (db_configured, total_document_count, usable_document_count, count_usable_only, recent_pages) =
+    let (db_configured, total_document_count, usable_document_count, count_usable_only, max_indexed_pages, recent_pages) =
         if let Some(db) = &state.db {
             let total = db.count().await.unwrap_or(0);
             let usable = db.count_usable().await.unwrap_or(0);
-            let count_usable_only = db
-                .load_settings()
-                .await
-                .map(|s| s.count_usable_only)
-                .unwrap_or(false);
+            let settings = db.load_settings().await.unwrap_or_default();
+            let max_indexed_pages = if settings.max_indexed_pages > 0 {
+                settings.max_indexed_pages
+            } else {
+                state.config.crawler.max_indexed_pages
+            };
             let pages = db.list_pages(10, 0).await.unwrap_or_default();
-            (true, Some(total), Some(usable), count_usable_only, pages)
+            (true, Some(total), Some(usable), settings.count_usable_only, max_indexed_pages, pages)
         } else {
-            (false, None, None, false, Vec::new())
+            (false, None, None, false, state.config.crawler.max_indexed_pages, Vec::new())
         };
 
     let recent_pages: Vec<serde_json::Value> = recent_pages
@@ -162,7 +163,7 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         "seen_len": state.crawl_queue.seen_len(),
         "verify_queue_len": state.verify_queue.len(),
         "priority_queue_len": state.priority_queue.len(),
-        "max_indexed_pages": state.config.crawler.max_indexed_pages,
+        "max_indexed_pages": max_indexed_pages,
         "interval_secs": state.config.crawler.interval_secs,
         "min_content_words": state.config.crawler.min_content_words,
         "api_auth_enabled": state.config.auth.enabled,
@@ -876,6 +877,48 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
     }
 }
 
+/// Rough est.: words -> tokens at ~1.3, a fixed assumption for the
+/// structured JSON analysis response's output size - `None` unless there's
+/// a real cap and a price entered, otherwise there's nothing meaningful to
+/// compute. When prompt caching is on, splits input tokens into the static
+/// schema+instructions prefix (shared by every page, so only the first page
+/// in the batch pays full price for it - every page after gets it at ~10%)
+/// and the per-page dynamic content (never cached, always full price) - see
+/// `prompt::PromptBuilder::cache_boundary` for what "static prefix" means
+/// here.
+fn estimated_batch_cost(settings: &crate::db::Settings) -> Option<String> {
+    if settings.max_content_words == 0 || settings.llm_price_per_million_input_tokens <= 0.0 {
+        return None;
+    }
+
+    let input_tokens_per_page = settings.max_content_words as f64 * 1.3;
+    let output_tokens_per_page = 500.0_f64;
+    let input_cost = if settings.llm_prompt_caching_enabled && settings.batch_size > 0 {
+        let analysis_config = crate::models::AnalysisConfig {
+            detect_aggregator_pages: matches!(settings.near_duplicate_detection.as_str(), "llm" | "both"),
+            document_types: settings.document_types.clone(),
+            ..Default::default()
+        };
+        // ~4 chars/token, a standard rough estimate for English text -
+        // separate from the words*1.3 heuristic above since this is
+        // measuring a fixed prefix's byte length, not word count.
+        let static_tokens = (crate::prompt::PromptBuilder::new().cache_boundary(&analysis_config) as f64 / 4.0)
+            .min(input_tokens_per_page);
+        let dynamic_tokens_per_page = (input_tokens_per_page - static_tokens).max(0.0);
+        let first_page_input_tokens = static_tokens + dynamic_tokens_per_page;
+        let cached_page_input_tokens = static_tokens * 0.1 + dynamic_tokens_per_page;
+        let total_input_tokens =
+            first_page_input_tokens + cached_page_input_tokens * (settings.batch_size as f64 - 1.0).max(0.0);
+        (total_input_tokens / 1_000_000.0) * settings.llm_price_per_million_input_tokens
+    } else {
+        (input_tokens_per_page * settings.batch_size as f64 / 1_000_000.0)
+            * settings.llm_price_per_million_input_tokens
+    };
+    let output_cost = (output_tokens_per_page * settings.batch_size as f64 / 1_000_000.0)
+        * settings.llm_price_per_million_output_tokens;
+    Some(format!("{:.4}", input_cost + output_cost))
+}
+
 /// `GET /admin/crawler`: seeding controls (with the force-reindex/
 /// skip-already-indexed choice), crawler-behavior settings, priority
 /// indexing, and crawl exclusions.
@@ -892,21 +935,7 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         Vec::new()
     };
 
-    // Rough est.: words -> tokens at ~1.3, a fixed assumption for the
-    // structured JSON analysis response's output size - shown only when
-    // there's a real cap and a price entered, otherwise there's nothing
-    // meaningful to compute.
-    let estimated_cost_per_batch = if settings.max_content_words > 0
-        && settings.llm_price_per_million_input_tokens > 0.0
-    {
-        let input_tokens_per_page = settings.max_content_words as f64 * 1.3;
-        let output_tokens_per_page = 500.0_f64;
-        let per_page_cost = (input_tokens_per_page / 1_000_000.0) * settings.llm_price_per_million_input_tokens
-            + (output_tokens_per_page / 1_000_000.0) * settings.llm_price_per_million_output_tokens;
-        Some(format!("{:.4}", per_page_cost * settings.batch_size as f64))
-    } else {
-        None
-    };
+    let estimated_cost_per_batch = estimated_batch_cost(&settings);
 
     let detect_aggregator_pages = matches!(settings.near_duplicate_detection.as_str(), "llm" | "both");
     let schema_preview = crate::prompt::preview_schema(&settings.document_types, detect_aggregator_pages);
@@ -916,6 +945,7 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "db_configured": state.db.is_some(),
         "max_concurrent_domains": settings.max_concurrent_domains,
         "crawl_interval_secs": settings.crawl_interval_secs,
+        "max_indexed_pages": settings.max_indexed_pages,
         "random_order": settings.random_order,
         "require_title": settings.require_title,
         "count_usable_only": settings.count_usable_only,
@@ -1072,6 +1102,8 @@ pub struct CrawlerSettingsForm {
     #[serde(default)]
     pub crawl_interval_secs: u64,
     #[serde(default)]
+    pub max_indexed_pages: u64,
+    #[serde(default)]
     pub random_order: bool,
     #[serde(default)]
     pub require_title: bool,
@@ -1124,6 +1156,7 @@ pub async fn update_crawler_settings_handler(
 
         settings.max_concurrent_domains = form.max_concurrent_domains.max(1);
         settings.crawl_interval_secs = form.crawl_interval_secs;
+        settings.max_indexed_pages = form.max_indexed_pages;
         settings.random_order = form.random_order;
         settings.require_title = form.require_title;
         settings.count_usable_only = form.count_usable_only;
@@ -1192,9 +1225,10 @@ pub async fn update_crawler_settings_handler(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, crawl_interval_secs={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
+                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
                     settings.max_concurrent_domains,
                     settings.crawl_interval_secs,
+                    settings.max_indexed_pages,
                     settings.random_order,
                     settings.require_title,
                     settings.count_usable_only,
@@ -1480,13 +1514,88 @@ pub async fn update_ui_settings_handler(
 
 #[cfg(test)]
 mod tests {
-    use super::form_values;
+    use super::{estimated_batch_cost, form_values};
     use crate::api::{build_state, create_router};
     use crate::config::{AdminConfig, AppConfig};
+    use crate::db::Settings;
     use axum::body::Body;
     use axum::http::StatusCode;
     use http::Request;
     use tower::ServiceExt;
+
+    #[test]
+    fn estimated_batch_cost_is_none_without_a_word_cap_or_price() {
+        assert!(estimated_batch_cost(&Settings::default()).is_none());
+        assert!(estimated_batch_cost(&Settings {
+            max_content_words: 1000,
+            ..Settings::default()
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn estimated_batch_cost_matches_the_flat_formula_when_caching_is_off() {
+        let settings = Settings {
+            max_content_words: 1000,
+            llm_price_per_million_input_tokens: 10.0,
+            llm_price_per_million_output_tokens: 30.0,
+            batch_size: 20,
+            llm_prompt_caching_enabled: false,
+            ..Settings::default()
+        };
+        // input: 1000 * 1.3 = 1300 tokens/page * 20 pages = 26000 tokens
+        // output: 500 tokens/page * 20 pages = 10000 tokens
+        let expected = (26_000.0 / 1_000_000.0) * 10.0 + (10_000.0 / 1_000_000.0) * 30.0;
+        assert_eq!(estimated_batch_cost(&settings), Some(format!("{:.4}", expected)));
+    }
+
+    #[test]
+    fn estimated_batch_cost_is_cheaper_with_caching_enabled() {
+        let base = Settings {
+            max_content_words: 1000,
+            llm_price_per_million_input_tokens: 10.0,
+            llm_price_per_million_output_tokens: 30.0,
+            batch_size: 20,
+            ..Settings::default()
+        };
+        let uncached = estimated_batch_cost(&Settings {
+            llm_prompt_caching_enabled: false,
+            ..base.clone()
+        })
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+        let cached = estimated_batch_cost(&Settings {
+            llm_prompt_caching_enabled: true,
+            ..base
+        })
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+        assert!(cached < uncached, "cached ({cached}) should be less than uncached ({uncached})");
+    }
+
+    #[test]
+    fn estimated_batch_cost_with_batch_size_one_never_applies_the_cache_discount() {
+        // Only one page - nothing else in the batch to benefit from the
+        // first page's cache write, so caching on/off should cost the same.
+        let base = Settings {
+            max_content_words: 1000,
+            llm_price_per_million_input_tokens: 10.0,
+            llm_price_per_million_output_tokens: 30.0,
+            batch_size: 1,
+            ..Settings::default()
+        };
+        let uncached = estimated_batch_cost(&Settings {
+            llm_prompt_caching_enabled: false,
+            ..base.clone()
+        });
+        let cached = estimated_batch_cost(&Settings {
+            llm_prompt_caching_enabled: true,
+            ..base
+        });
+        assert_eq!(uncached, cached);
+    }
 
     fn config_with_admin() -> AppConfig {
         AppConfig {

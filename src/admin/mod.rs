@@ -39,6 +39,11 @@ pub struct RequestStats {
     /// `Settings.llm_prompt_caching_enabled` is on and a call actually hit
     /// the cache.
     pub llm_cached_tokens: AtomicU64,
+    /// Cumulative word count of document content actually sent for LLM
+    /// analysis (the cleaned/extracted text, not the raw HTML) - lets an
+    /// admin sanity-check `llm_prompt_tokens` against a words-in number
+    /// they can reason about directly, independent of tokenizer specifics.
+    pub words_analyzed: AtomicU64,
 }
 
 /// A point-in-time snapshot of `RequestStats`, suitable for serializing (or
@@ -54,6 +59,7 @@ pub struct RequestStatsSnapshot {
     pub llm_prompt_tokens: u64,
     pub llm_completion_tokens: u64,
     pub llm_cached_tokens: u64,
+    pub words_analyzed: u64,
 }
 
 impl RequestStats {
@@ -72,6 +78,7 @@ impl RequestStats {
             llm_prompt_tokens: self.llm_prompt_tokens.load(Ordering::Relaxed),
             llm_completion_tokens: self.llm_completion_tokens.load(Ordering::Relaxed),
             llm_cached_tokens: self.llm_cached_tokens.load(Ordering::Relaxed),
+            words_analyzed: self.words_analyzed.load(Ordering::Relaxed),
         }
     }
 
@@ -89,6 +96,7 @@ impl RequestStats {
         self.llm_completion_tokens
             .store(snapshot.llm_completion_tokens, Ordering::Relaxed);
         self.llm_cached_tokens.store(snapshot.llm_cached_tokens, Ordering::Relaxed);
+        self.words_analyzed.store(snapshot.words_analyzed, Ordering::Relaxed);
     }
 
     /// Zero every counter - an admin-triggered reset (see
@@ -294,6 +302,15 @@ mod tests {
         assert_eq!(snapshot.llm_prompt_tokens, 200);
         assert_eq!(snapshot.llm_completion_tokens, 45);
         assert_eq!(snapshot.llm_cached_tokens, 90);
+    }
+
+    #[test]
+    fn words_analyzed_accumulates_across_calls() {
+        let stats = RequestStats::new();
+        stats.words_analyzed.fetch_add(150, Ordering::Relaxed);
+        stats.words_analyzed.fetch_add(300, Ordering::Relaxed);
+
+        assert_eq!(stats.snapshot().words_analyzed, 450);
     }
 
     #[test]

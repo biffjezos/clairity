@@ -107,6 +107,11 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
     } else {
         state.config.crawler.interval_secs
     };
+    let max_indexed_pages = if settings.max_indexed_pages > 0 {
+        settings.max_indexed_pages
+    } else {
+        state.config.crawler.max_indexed_pages
+    };
 
     // Deliberately not gated by `paused`, same reasoning as the
     // priority queue below: pausing means "don't advance the regular
@@ -126,11 +131,11 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
             return interval_secs;
         }
     };
-    if indexed_count >= state.config.crawler.max_indexed_pages {
+    if indexed_count >= max_indexed_pages {
         tracing::debug!(
-            "Crawler paused: {} pages indexed, at MAX_INDEXED_PAGES={}",
+            "Crawler paused: {} pages indexed, at max_indexed_pages={}",
             indexed_count,
-            state.config.crawler.max_indexed_pages
+            max_indexed_pages
         );
         return interval_secs;
     }
@@ -566,6 +571,15 @@ async fn finish_page(
 ) -> Result<(), String> {
     let url = &pending.url;
     let canonical_url = &pending.canonical_url;
+
+    // Counts toward the same `analyze_requests` counter `/api/analyze`
+    // increments - one LLM analysis was attempted for this page either
+    // way, whether it came in over the API or from the crawler (sync or
+    // batch). Incremented here rather than at each call site so both
+    // crawler paths only need to touch it once, in the one place they
+    // both funnel through.
+    state.stats.analyze_requests.fetch_add(1, Ordering::Relaxed);
+    state.stats.words_analyzed.fetch_add(pending.word_count as u64, Ordering::Relaxed);
 
     let raw = match raw_response {
         Ok(r) => r,
