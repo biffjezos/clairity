@@ -781,7 +781,11 @@
           <li><strong>"links dropped: queue limits"</strong> — <a href="#crawler-queue-size">max queue
             size</a> or <a href="#crawler-queue-domains">max distinct domains in queue</a> is discarding
             newly discovered links. Not necessarily a problem — it means the queue is full of legitimate
-            work — but raise the relevant cap if discovery should keep expanding.</li>
+            work — but raise the relevant cap if discovery should keep expanding. A link dropped for
+            queue-full specifically (not the domain cap) isn't lost outright: it gets a bare
+            <code>link_only</code> stub in the corpus (no title, no content — just a record that it was
+            discovered), so it's deduped instead of being re-offered and re-dropped every time another
+            page links to it, and it's findable later even though it was never actually crawled.</li>
           <li><strong>"skipped: robots.txt disallows"</strong> — the target host's <code>robots.txt</code>
             forbids the path. Expected behavior with <a href="#crawler-robots-txt">respect robots.txt</a>
             on; there's no override short of turning that setting off entirely.</li>

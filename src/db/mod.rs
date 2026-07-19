@@ -1466,6 +1466,49 @@ impl Store {
         Ok(())
     }
 
+    /// Store a bare "discovered but never fetched" stub for `url`, so a
+    /// link dropped for exceeding `Settings::max_queue_size` (see
+    /// `EnqueueReport::dropped_queue_full_urls`) survives - deduped,
+    /// findable - instead of vanishing with zero trace. Always
+    /// `STATUS_LINK_ONLY`, unconditionally: unlike `StoredPage::from_analysis`,
+    /// this doesn't derive status from `Settings::require_title`, since a
+    /// stub has no title/content at all and must never show up as a search
+    /// result regardless of that setting.
+    ///
+    /// A no-op if anything is already stored for `url` - `upsert`'s `$set`
+    /// would otherwise overwrite a real indexed page's content with this
+    /// empty stub, which is strictly worse than the drop it's meant to fix.
+    /// A small race remains (another task could store the real page between
+    /// this check and the write below), but a URL that was just dropped for
+    /// being over the queue cap - meaning it isn't in the queue at all -
+    /// being concurrently fetched by some other path in that same instant is
+    /// vanishingly unlikely, and this stub only ever writes `link_only`
+    /// content, never worse than what a genuine race would produce.
+    pub async fn store_link_stub_if_new(&self, url: &str) -> Result<(), String> {
+        if self.find_by_url(url).await?.is_some() {
+            return Ok(());
+        }
+        let stub = StoredPage {
+            url: url.to_string(),
+            title: None,
+            summary: None,
+            r#type: None,
+            topic: None,
+            questions: Vec::new(),
+            answers: Vec::new(),
+            claims: Vec::new(),
+            word_count: None,
+            reasoning_model: None,
+            analysis: crate::models::DocumentAnalysis::default(),
+            internal_links: Vec::new(),
+            external_links: Vec::new(),
+            fetched_at: Utc::now(),
+            status: STATUS_LINK_ONLY.to_string(),
+            score: None,
+        };
+        self.upsert(&stub).await
+    }
+
     /// Look up a page by URL. Used both as a cache and by the crawler's seen-check.
     pub async fn find_by_url(&self, url: &str) -> Result<Option<StoredPage>, String> {
         self.pages
