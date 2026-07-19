@@ -71,8 +71,13 @@ impl SitemapCache {
     /// sitemap exists or it couldn't be fetched/parsed) exactly once.
     pub async fn discover(&self, url: &str) -> Option<Vec<String>> {
         let parsed = url::Url::parse(url).ok()?;
-        let host = parsed.host_str()?;
-        let origin = format!("{}://{}", parsed.scheme(), host);
+        // Normalized (not just parsed) so `www.example.com` and
+        // `example.com` share one cache entry/one sitemap fetch, same as
+        // everywhere else host identity matters - see `normalize_url`'s own
+        // doc comment for why this isn't optional.
+        let normalized = crate::preprocessing::links::normalize_url(&parsed);
+        let host = normalized.host_str()?;
+        let origin = format!("{}://{}", normalized.scheme(), host);
 
         {
             let mut cache = self.cache.lock().unwrap();
