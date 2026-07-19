@@ -391,26 +391,39 @@
 
         <h6 id="llm-cost-budget" class="mt-3">LLM cost &amp; budget (on /admin/llm)</h6>
         <p class="hero-tagline small mb-0">
-          <strong>Pricing</strong> ($ per 1M input/output tokens) is purely informational — never sent to
-          any provider — and feeds every cost figure on the page. <strong>Max budget</strong> (USD, default
-          0 = unlimited) is a hard ceiling on cumulative LLM analysis spend: once crossed, the crawler tick
-          treats it exactly like <a href="#crawler-seeding">max indexed pages</a> - a hard stop applied
-          uniformly to the regular queue, the priority queue, and finishing already-completed batch jobs
-          alike, checked fresh every tick. A batch that finishes while over budget is left in place rather
-          than discarded - it's simply left unwritten until spend drops back under the budget (by raising
-          it, or resetting stats) or the budget is raised, then picked up on a later tick; nothing already
-          paid for is lost. <a href="/admin">The overview page</a> shows which cap (if either) is currently
-          binding.
+          <strong>Pricing</strong> (per 1M input/output tokens, in whatever currency your provider bills
+          you in - the app doesn't care which one, only that price and budget use the same unit) is purely
+          informational — never sent to any provider — and feeds every cost figure on the page.
+          <strong>Max budget</strong> (default 0 = unlimited) is a hard ceiling on LLM analysis spend
+          <em>since the budget was last reset</em> (see below): once crossed, the crawler tick treats it
+          exactly like <a href="#crawler-seeding">max indexed pages</a> - a hard stop applied uniformly to
+          the regular queue, the priority queue, and finishing already-completed batch jobs alike, checked
+          fresh every tick. A batch that finishes while over budget is left in place rather than discarded
+          - it's simply left unwritten until spend drops back under the budget or the budget is raised,
+          then picked up on a later tick; nothing already paid for is lost.
+          <a href="/admin">The overview page</a> shows which cap (if either) is currently binding.
+        </p>
+        <p class="hero-tagline small mb-0">
+          <strong>The budget clock resets every time you save this page, and every time you resume the
+          crawler</strong> - both are the admin explicitly saying "start counting from here." Without this,
+          a corpus with meaningful pre-existing usage would show as already over budget the instant any
+          budget was entered, since a raw all-time total would price every token ever analyzed at once,
+          not just future spend. Resuming after a budget-limit stop always resets it too, so raising the
+          budget or clicking "resume" is never blocked by past spend - each gives you a clean budget to
+          spend from that moment.
         </p>
         <p class="hero-tagline small mb-0">
           <strong>Spend tracking is exact, not estimated</strong>: it's a direct sum over the same
-          cumulative prompt/completion/cached token counters the batch-cost estimate below draws
-          averages from, computed fresh from real provider responses as they arrive - not a projection.
-          Because there's no per-call price history, changing the price fields retroactively re-prices
-          every token ever recorded, not just future ones - the same approximation the cost estimate
-          already makes when averaging. Spend tracking shares its counters with the request counters on
-          <a href="#admin-overview-crawler">the overview page</a>, so resetting stats there resets spend
-          back to zero too.
+          prompt/completion/cached token counters the batch-cost estimate below draws averages from,
+          computed fresh from real provider responses as they arrive - not a projection. Input tokens and
+          cached tokens are billed <em>independently</em>, not as a subset relationship (cached tokens are
+          <strong>not</strong> a portion of prompt tokens that gets subtracted out) - confirmed against a
+          real provider invoice, where cached tokens legitimately exceeded prompt tokens under heavy
+          <a href="#crawler-prompt-caching">prompt-cache</a> reuse, and the implied per-token price ratio
+          between the two only matched the documented ~10% cache discount when both were billed against
+          their own full counts. Because there's no per-call price history, changing the price fields
+          retroactively re-prices every token recorded since the last budget reset, not just future ones -
+          the same approximation the cost estimate already makes when averaging.
         </p>
         <p class="hero-tagline small mb-0">
           <strong>The "pages this budget affords" figure</strong> recalculates live in the browser as you

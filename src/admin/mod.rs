@@ -63,31 +63,76 @@ pub struct RequestStatsSnapshot {
 }
 
 impl RequestStatsSnapshot {
-    /// Total actual LLM spend implied by the cumulative token counters at
-    /// the given per-million prices - a direct sum over real,
-    /// already-accumulated usage from actual provider responses (see
-    /// `record_llm_usage`), not a projection. `0.0` if neither price is
-    /// entered. Used both to display spend-to-date on `/admin/llm` and to
-    /// enforce `Settings.llm_max_budget_usd` every crawler tick (see
+    /// LLM spend implied by token usage since a *baseline* snapshot of the
+    /// same three counters, at the given per-million prices - a direct sum
+    /// over real, already-accumulated usage from actual provider responses
+    /// (see `record_llm_usage`), not a projection. `0.0` if neither price
+    /// is entered. Used both to display spend-to-date on `/admin/llm` and
+    /// to enforce `Settings.llm_max_budget_usd` every crawler tick (see
     /// `crawler::bot::run_one_tick`).
     ///
-    /// Retroactively applies the *current* prices to *all* accumulated
-    /// tokens, including ones analyzed before the price was entered or last
-    /// changed - there's no per-call price history, so a price edit shifts
-    /// the reported total immediately rather than only affecting tokens
-    /// spent afterward. Same approximation `estimated_batch_cost` already
-    /// makes for its per-page average; this just sums instead of averaging.
-    /// Resetting stats (`/api/admin/stats/reset`) resets this back to zero
-    /// too, since it's entirely derived from these same counters.
-    pub fn cumulative_llm_cost_usd(&self, price_per_million_input: f64, price_per_million_output: f64) -> f64 {
+    /// The baseline - not the app's entire lifetime - is what
+    /// `Settings.llm_max_budget_usd` is measured from: see
+    /// `Settings.llm_budget_baseline_prompt_tokens` for why. Spend is
+    /// meant to cap starting from whenever the admin last told it to
+    /// (saving LLM settings, or resuming the crawler), not retroactively
+    /// price a corpus that already existed before any budget was
+    /// configured. `saturating_sub` guards against a baseline that's
+    /// somehow ahead of the current count (stats were reset after the
+    /// baseline was taken) - treated as zero spend since, not a negative
+    /// one. Pass `0, 0, 0` for the baseline to get all-time cumulative
+    /// spend instead.
+    ///
+    /// Retroactively applies the *current* prices to every token recorded
+    /// since the baseline, including ones analyzed before the price was
+    /// entered or last changed - there's no per-call price history, so a
+    /// price edit shifts the reported total immediately rather than only
+    /// affecting tokens spent afterward. Same approximation
+    /// `estimated_batch_cost` already makes for its per-page average; this
+    /// just sums instead of averaging. Resetting stats
+    /// (`/api/admin/stats/reset`) resets this back to zero too, since it's
+    /// entirely derived from these same counters.
+    ///
+    /// `llm_prompt_tokens` and `llm_cached_tokens` are billed
+    /// independently, not as a subset relationship (`llm_cached_tokens`
+    /// worth of tokens *within* `llm_prompt_tokens`) - confirmed against a
+    /// real Mistral invoice where `llm_cached_tokens` legitimately
+    /// exceeded `llm_prompt_tokens` for a workload with heavy prompt-cache
+    /// reuse, and the implied per-token price ratio between the two
+    /// categories matched the documented ~10% cache discount only when
+    /// both are billed against their own full counts, not when
+    /// `llm_cached_tokens` is subtracted out of `llm_prompt_tokens` first.
+    pub fn llm_cost_usd_since(
+        &self,
+        baseline_prompt_tokens: u64,
+        baseline_completion_tokens: u64,
+        baseline_cached_tokens: u64,
+        price_per_million_input: f64,
+        price_per_million_output: f64,
+    ) -> f64 {
+        Self::cost_from_tokens(
+            self.llm_prompt_tokens.saturating_sub(baseline_prompt_tokens),
+            self.llm_completion_tokens.saturating_sub(baseline_completion_tokens),
+            self.llm_cached_tokens.saturating_sub(baseline_cached_tokens),
+            price_per_million_input,
+            price_per_million_output,
+        )
+    }
+
+    fn cost_from_tokens(
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cached_tokens: u64,
+        price_per_million_input: f64,
+        price_per_million_output: f64,
+    ) -> f64 {
         if price_per_million_input <= 0.0 && price_per_million_output <= 0.0 {
             return 0.0;
         }
-        let fresh_tokens = (self.llm_prompt_tokens as f64 - self.llm_cached_tokens as f64).max(0.0);
-        let input_cost =
-            (fresh_tokens + self.llm_cached_tokens as f64 * 0.1) / 1_000_000.0 * price_per_million_input;
-        let output_cost = self.llm_completion_tokens as f64 / 1_000_000.0 * price_per_million_output;
-        input_cost + output_cost
+        let input_cost = prompt_tokens as f64 / 1_000_000.0 * price_per_million_input;
+        let cached_cost = cached_tokens as f64 / 1_000_000.0 * price_per_million_input * 0.1;
+        let output_cost = completion_tokens as f64 / 1_000_000.0 * price_per_million_output;
+        input_cost + cached_cost + output_cost
     }
 }
 
@@ -343,33 +388,111 @@ mod tests {
     }
 
     #[test]
-    fn cumulative_llm_cost_usd_is_zero_without_any_price_entered() {
+    fn llm_cost_usd_since_zero_baseline_is_zero_without_any_price_entered() {
         let snapshot = RequestStatsSnapshot {
             llm_prompt_tokens: 10_000,
             llm_completion_tokens: 5_000,
             ..Default::default()
         };
-        assert_eq!(snapshot.cumulative_llm_cost_usd(0.0, 0.0), 0.0);
+        assert_eq!(snapshot.llm_cost_usd_since(0, 0, 0, 0.0, 0.0), 0.0);
     }
 
     #[test]
-    fn cumulative_llm_cost_usd_sums_fresh_and_discounted_cached_input_plus_output() {
+    fn llm_cost_usd_since_zero_baseline_bills_prompt_and_cached_tokens_independently() {
         let snapshot = RequestStatsSnapshot {
             llm_prompt_tokens: 10_000,
-            llm_cached_tokens: 8_000, // fresh: 2_000, cached: 8_000 @ 10%
+            llm_cached_tokens: 8_000, // billed on top of prompt_tokens, not subtracted from it
             llm_completion_tokens: 5_000,
             ..Default::default()
         };
-        // input: (2_000 + 8_000*0.1) / 1e6 * 10.0 = 2_800/1e6 * 10.0
-        // output: 5_000 / 1e6 * 30.0
-        let expected = (2_800.0 / 1_000_000.0) * 10.0 + (5_000.0 / 1_000_000.0) * 30.0;
-        assert_eq!(snapshot.cumulative_llm_cost_usd(10.0, 30.0), expected);
+        // input: 10_000/1e6 * 10.0 = 0.1
+        // cached: 8_000/1e6 * 10.0 * 0.1 = 0.008
+        // output: 5_000/1e6 * 30.0 = 0.15
+        let expected = (10_000.0 / 1_000_000.0) * 10.0
+            + (8_000.0 / 1_000_000.0) * 10.0 * 0.1
+            + (5_000.0 / 1_000_000.0) * 30.0;
+        assert_eq!(snapshot.llm_cost_usd_since(0, 0, 0, 10.0, 30.0), expected);
     }
 
     #[test]
-    fn cumulative_llm_cost_usd_is_zero_with_no_usage_yet() {
+    fn llm_cost_usd_since_zero_baseline_handles_cached_tokens_exceeding_prompt_tokens() {
+        // Real-world case (confirmed against an actual Mistral invoice):
+        // heavy prompt-cache reuse can make cached_tokens exceed
+        // prompt_tokens, since they're independent counters, not a subset
+        // relationship. Must not panic, go negative, or clamp away real
+        // spend.
+        let snapshot = RequestStatsSnapshot {
+            llm_prompt_tokens: 7_906_965,
+            llm_completion_tokens: 1_546_478,
+            llm_cached_tokens: 8_321_280,
+            ..Default::default()
+        };
+        // Prices implied by the real invoice (EUR): input ~0.032379/1M,
+        // output ~0.278665/1M. cost should reproduce the real total
+        // (0.71614 EUR) closely - the small remaining gap is expected: our
+        // formula uses a flat 10% cache-discount approximation, while the
+        // real invoice implies Mistral's actual rate was closer to 10.83%
+        // for this workload.
+        let cost = snapshot.llm_cost_usd_since(0, 0, 0, 0.032379, 0.278665);
+        assert!((cost - 0.71614).abs() < 0.01, "expected ~0.71614, got {cost}");
+    }
+
+    #[test]
+    fn llm_cost_usd_since_zero_baseline_is_zero_with_no_usage_yet() {
         let snapshot = RequestStatsSnapshot::default();
-        assert_eq!(snapshot.cumulative_llm_cost_usd(10.0, 30.0), 0.0);
+        assert_eq!(snapshot.llm_cost_usd_since(0, 0, 0, 10.0, 30.0), 0.0);
+    }
+
+    #[test]
+    fn llm_cost_usd_since_ignores_usage_recorded_before_the_baseline() {
+        // A corpus that already had 10_000/8_000/5_000 tokens' worth of
+        // usage before the baseline was taken - a budget set now should
+        // see zero spend, not price the entire pre-existing corpus at
+        // once (the exact bug this method exists to avoid).
+        let snapshot = RequestStatsSnapshot {
+            llm_prompt_tokens: 10_000,
+            llm_cached_tokens: 8_000,
+            llm_completion_tokens: 5_000,
+            ..Default::default()
+        };
+        // (baseline_prompt, baseline_completion, baseline_cached), matching
+        // the method's parameter order - identical to the snapshot's own
+        // counts, so every delta is zero.
+        assert_eq!(snapshot.llm_cost_usd_since(10_000, 5_000, 8_000, 10.0, 30.0), 0.0);
+    }
+
+    #[test]
+    fn llm_cost_usd_since_counts_only_usage_past_the_baseline() {
+        // (prompt, completion, cached) baseline, matching the method's
+        // parameter order.
+        let baseline = (10_000u64, 5_000u64, 8_000u64);
+        // 1_000 more prompt tokens (all fresh, cached baseline unchanged),
+        // 500 more completion tokens, since the baseline was taken.
+        let snapshot = RequestStatsSnapshot {
+            llm_prompt_tokens: 11_000,
+            llm_cached_tokens: 8_000,
+            llm_completion_tokens: 5_500,
+            ..Default::default()
+        };
+        let expected = (1_000.0 / 1_000_000.0) * 10.0 + (500.0 / 1_000_000.0) * 30.0;
+        assert_eq!(
+            snapshot.llm_cost_usd_since(baseline.0, baseline.1, baseline.2, 10.0, 30.0),
+            expected
+        );
+    }
+
+    #[test]
+    fn llm_cost_usd_since_saturates_when_baseline_is_ahead_of_current_counts() {
+        // Stats got reset (e.g. via /api/admin/stats/reset) after the
+        // baseline was taken, so current counts are now lower - treated
+        // as zero spend since, not a negative one.
+        let snapshot = RequestStatsSnapshot {
+            llm_prompt_tokens: 100,
+            llm_cached_tokens: 0,
+            llm_completion_tokens: 50,
+            ..Default::default()
+        };
+        assert_eq!(snapshot.llm_cost_usd_since(10_000, 8_000, 5_000, 10.0, 30.0), 0.0);
     }
 
     #[test]

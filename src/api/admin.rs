@@ -142,7 +142,10 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
         } else {
             state.config.crawler.min_content_words
         };
-        let spent_so_far = stats.cumulative_llm_cost_usd(
+        let spent_so_far = stats.llm_cost_usd_since(
+            settings.llm_budget_baseline_prompt_tokens,
+            settings.llm_budget_baseline_completion_tokens,
+            settings.llm_budget_baseline_cached_tokens,
             settings.llm_price_per_million_input_tokens,
             settings.llm_price_per_million_output_tokens,
         );
@@ -1227,16 +1230,31 @@ pub async fn pause_crawler_handler(State(state): State<SharedState>) -> impl Int
 
 /// `POST /api/admin/crawler/resume`: resume a paused crawler bot. Clearing
 /// the pause flag doesn't guarantee the crawler will actually do anything
-/// on its next tick - it may still be blocked by `max_indexed_pages`, or
-/// simply have nothing queued - so this reports which of those is true
-/// right now instead of always logging a bare "resumed" that looks
-/// successful even when nothing is about to happen.
+/// on its next tick - it may still be blocked by `max_indexed_pages` or
+/// `llm_max_budget_usd`, or simply have nothing queued - so this reports
+/// which of those is true right now instead of always logging a bare
+/// "resumed" that looks successful even when nothing is about to happen.
+///
+/// Also resets the LLM budget baseline (see `reset_llm_budget_baseline`) -
+/// "resume" is the clearest "start spending again, starting now" signal
+/// there is, matching the natural workflow of pausing, deciding how much
+/// more to spend, then resuming.
 pub async fn resume_crawler_handler(State(state): State<SharedState>) -> impl IntoResponse {
     state.crawl_queue.resume();
     persist_crawler_paused(&state, false).await;
 
+    if let Some(db) = &state.db {
+        let mut settings = db.load_settings().await.unwrap_or_default();
+        reset_llm_budget_baseline(&mut settings, &state.stats.snapshot());
+        if let Err(e) = db.save_settings(&settings).await {
+            eprintln!("Failed to reset LLM budget baseline on resume: {}", e);
+        }
+    }
+
     let blocked_reason = if state.crawl_queue.is_at_index_limit() {
         Some("still blocked: max indexed pages limit reached - raise the limit or delete some documents".to_string())
+    } else if state.crawl_queue.is_at_budget_limit() {
+        Some("still blocked: LLM budget limit reached - raise the budget on /admin/llm".to_string())
     } else if state.priority_queue.len() == 0 && state.crawl_queue.queue_len() == 0 {
         Some("queue is empty - add a seed URL to give the crawler something to do".to_string())
     } else {
@@ -1330,7 +1348,11 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
 /// which is more accurate than guessing. The real-data path needs no
 /// separate caching-enabled branch: if caching is off, `llm_cached_tokens`
 /// is simply ~0 in the accumulated stats, and the formula degrades to the
-/// same thing a flat per-token price would give.
+/// same thing a flat per-token price would give. `avg_prompt_tokens` and
+/// `avg_cached_tokens` are billed independently (cached tokens are *not* a
+/// subset of prompt tokens - see
+/// `admin::RequestStatsSnapshot::cumulative_llm_cost_usd`'s doc comment
+/// for why, confirmed against a real provider invoice).
 ///
 /// Falls back to the synthetic estimate (`max_content_words * 1.3` as an
 /// assumed input-token count, a fixed 500-token output assumption, and a
@@ -1345,15 +1367,15 @@ fn estimated_batch_cost(settings: &crate::db::Settings, stats: &crate::admin::Re
     if has_real_data {
         let requests = stats.analyze_requests as f64;
         let avg_prompt_tokens = stats.llm_prompt_tokens as f64 / requests;
-        let avg_cached_tokens = (stats.llm_cached_tokens as f64 / requests).min(avg_prompt_tokens);
-        let avg_fresh_tokens = avg_prompt_tokens - avg_cached_tokens;
+        let avg_cached_tokens = stats.llm_cached_tokens as f64 / requests;
         let avg_completion_tokens = stats.llm_completion_tokens as f64 / requests;
 
-        let input_cost_per_page = (avg_fresh_tokens + avg_cached_tokens * 0.1) / 1_000_000.0
-            * settings.llm_price_per_million_input_tokens;
+        let input_cost_per_page = avg_prompt_tokens / 1_000_000.0 * settings.llm_price_per_million_input_tokens;
+        let cached_cost_per_page =
+            avg_cached_tokens / 1_000_000.0 * settings.llm_price_per_million_input_tokens * 0.1;
         let output_cost_per_page =
             avg_completion_tokens / 1_000_000.0 * settings.llm_price_per_million_output_tokens;
-        let total = (input_cost_per_page + output_cost_per_page) * settings.batch_size as f64;
+        let total = (input_cost_per_page + cached_cost_per_page + output_cost_per_page) * settings.batch_size as f64;
         return Some(format!("{:.4}", total));
     }
 
@@ -1388,8 +1410,9 @@ fn estimated_batch_cost(settings: &crate::db::Settings, stats: &crate::admin::Re
     Some(format!("{:.4}", input_cost + output_cost))
 }
 
-/// Real observed average per-page token usage - `(fresh_input_tokens,
-/// cached_input_tokens, completion_tokens, is_real_data)` - preferring
+/// Real observed average per-page token usage - `(billed_at_full_price,
+/// billed_at_cache_discount, completion_tokens, is_real_data)`, fed
+/// straight into `cost_per_page_usd`'s `(a + b * 0.1)` formula - preferring
 /// actual usage stats over a synthetic word-count guess, same "prefer real
 /// data" reasoning as `estimated_batch_cost` above. This is a steady-state
 /// per-page number for budget planning ("how many total pages can this
@@ -1400,6 +1423,15 @@ fn estimated_batch_cost(settings: &crate::db::Settings, stats: &crate::admin::Re
 /// very nearly every page once more than a handful have gone through -
 /// the correct long-run average, even though it disagrees with "the next
 /// batch's marginal cost" for a small `batch_size`.
+///
+/// For the real-data branch, `billed_at_full_price` is the average
+/// *total* prompt tokens (not prompt-minus-cached - cached tokens are
+/// billed independently, not a subset of prompt tokens; see
+/// `admin::RequestStatsSnapshot::cumulative_llm_cost_usd`'s doc comment).
+/// For the synthetic branch, it's the dynamic (never-cacheable) portion of
+/// a projected page, which is a genuinely different, already-disjoint
+/// quantity from the static (cacheable) portion - both branches happen to
+/// feed the same downstream `(a + b * 0.1)` formula correctly.
 fn estimated_tokens_per_page(
     settings: &crate::db::Settings,
     stats: &crate::admin::RequestStatsSnapshot,
@@ -1408,10 +1440,9 @@ fn estimated_tokens_per_page(
     if has_real_data {
         let requests = stats.analyze_requests as f64;
         let avg_prompt_tokens = stats.llm_prompt_tokens as f64 / requests;
-        let avg_cached_tokens = (stats.llm_cached_tokens as f64 / requests).min(avg_prompt_tokens);
-        let avg_fresh_tokens = avg_prompt_tokens - avg_cached_tokens;
+        let avg_cached_tokens = stats.llm_cached_tokens as f64 / requests;
         let avg_completion_tokens = stats.llm_completion_tokens as f64 / requests;
-        return (avg_fresh_tokens, avg_cached_tokens, avg_completion_tokens, true);
+        return (avg_prompt_tokens, avg_cached_tokens, avg_completion_tokens, true);
     }
     if settings.max_content_words == 0 {
         return (0.0, 0.0, 0.0, false);
@@ -1434,15 +1465,23 @@ fn estimated_tokens_per_page(
 }
 
 /// Dollar cost implied by a per-page token breakdown (see
-/// `estimated_tokens_per_page`) at the given prices. Shared by the
+/// `estimated_tokens_per_page`) at the given prices - `full_price_tokens`
+/// billed in full, `discounted_tokens` billed at the ~10% cache-discount
+/// rate, on top of (not subtracted from) `full_price_tokens`. Shared by the
 /// server-rendered initial estimate on `/admin/llm` and, in spirit, by the
 /// client-side recalculation as an admin edits the price/budget fields
 /// there (see the inline script in `admin_llm.hbs`, which reimplements
 /// this exact formula in JS against the same token numbers so the "pages
 /// this budget affords" estimate can react without a round trip - "no need
 /// to press save" to see it).
-fn cost_per_page_usd(fresh_tokens: f64, cached_tokens: f64, completion_tokens: f64, price_in: f64, price_out: f64) -> f64 {
-    let input_cost = (fresh_tokens + cached_tokens * 0.1) / 1_000_000.0 * price_in;
+fn cost_per_page_usd(
+    full_price_tokens: f64,
+    discounted_tokens: f64,
+    completion_tokens: f64,
+    price_in: f64,
+    price_out: f64,
+) -> f64 {
+    let input_cost = (full_price_tokens + discounted_tokens * 0.1) / 1_000_000.0 * price_in;
     let output_cost = completion_tokens / 1_000_000.0 * price_out;
     input_cost + output_cost
 }
@@ -1459,10 +1498,10 @@ pub async fn admin_llm_handler(State(state): State<SharedState>) -> impl IntoRes
     };
 
     let stats_snapshot = state.stats.snapshot();
-    let (avg_fresh_tokens, avg_cached_tokens, avg_completion_tokens, tokens_are_real_data) =
+    let (avg_full_price_tokens, avg_cached_tokens, avg_completion_tokens, tokens_are_real_data) =
         estimated_tokens_per_page(&settings, &stats_snapshot);
     let cost_per_page = cost_per_page_usd(
-        avg_fresh_tokens,
+        avg_full_price_tokens,
         avg_cached_tokens,
         avg_completion_tokens,
         settings.llm_price_per_million_input_tokens,
@@ -1470,7 +1509,10 @@ pub async fn admin_llm_handler(State(state): State<SharedState>) -> impl IntoRes
     );
     let has_cost_estimate = cost_per_page > 0.0;
     let pages_for_budget = if cost_per_page > 0.0 { (settings.llm_max_budget_usd / cost_per_page).floor() as u64 } else { 0 };
-    let spent_so_far = stats_snapshot.cumulative_llm_cost_usd(
+    let spent_so_far = stats_snapshot.llm_cost_usd_since(
+        settings.llm_budget_baseline_prompt_tokens,
+        settings.llm_budget_baseline_completion_tokens,
+        settings.llm_budget_baseline_cached_tokens,
         settings.llm_price_per_million_input_tokens,
         settings.llm_price_per_million_output_tokens,
     );
@@ -1492,7 +1534,10 @@ pub async fn admin_llm_handler(State(state): State<SharedState>) -> impl IntoRes
         // Raw per-page token estimate, for the client-side live calculator -
         // only the price/budget fields need to react instantly as an admin
         // types, and these numbers don't change without a page reload.
-        "avg_fresh_input_tokens": avg_fresh_tokens,
+        // Named `_fresh_` for historical reasons - see `cost_per_page_usd`'s
+        // doc comment for what these actually represent (full-price vs.
+        // cache-discounted, not prompt-minus-cached).
+        "avg_fresh_input_tokens": avg_full_price_tokens,
         "avg_cached_input_tokens": avg_cached_tokens,
         "avg_completion_tokens": avg_completion_tokens,
         "git_commit": state.config.git_commit,
@@ -1518,6 +1563,19 @@ pub struct LlmSettingsForm {
     pub llm_max_budget_usd: f64,
 }
 
+/// Snapshot the current cumulative token counters as the budget baseline -
+/// `Settings.llm_max_budget_usd` is measured from this point forward, not
+/// from the app's entire lifetime (see the field doc comments on
+/// `Settings.llm_budget_baseline_prompt_tokens`). Called whenever LLM
+/// settings are saved (a fresh "here's my budget" from the admin) and
+/// whenever the crawler is resumed (`resume_crawler_handler`) - both are a
+/// clear "start counting from here" signal.
+fn reset_llm_budget_baseline(settings: &mut crate::db::Settings, stats: &crate::admin::RequestStatsSnapshot) {
+    settings.llm_budget_baseline_prompt_tokens = stats.llm_prompt_tokens;
+    settings.llm_budget_baseline_completion_tokens = stats.llm_completion_tokens;
+    settings.llm_budget_baseline_cached_tokens = stats.llm_cached_tokens;
+}
+
 /// `POST /api/admin/llm-settings`: persist LLM pricing and the budget cap.
 /// Loads the existing document first and overlays just these fields - same
 /// "load whole document, overlay a subset" pattern as every other settings
@@ -1532,6 +1590,7 @@ pub async fn update_llm_settings_handler(
         settings.llm_price_per_million_input_tokens = form.llm_price_per_million_input_tokens.max(0.0);
         settings.llm_price_per_million_output_tokens = form.llm_price_per_million_output_tokens.max(0.0);
         settings.llm_max_budget_usd = form.llm_max_budget_usd.max(0.0);
+        reset_llm_budget_baseline(&mut settings, &state.stats.snapshot());
 
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save LLM settings: {}", e);
@@ -2278,7 +2337,9 @@ pub async fn update_ui_settings_handler(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_corpus_query_filter, estimated_batch_cost, form_values, CrawlerSettingsForm};
+    use super::{
+        build_corpus_query_filter, estimated_batch_cost, form_values, reset_llm_budget_baseline, CrawlerSettingsForm,
+    };
     use crate::api::{build_state, create_router};
     use crate::config::{AdminConfig, AppConfig};
     use crate::db::Settings;
@@ -2313,6 +2374,36 @@ mod tests {
                      near_duplicate_similarity_threshold=0.85&min_content_words=250";
         let form: CrawlerSettingsForm = serde_urlencoded::from_str(body).unwrap();
         assert_eq!(form.min_content_words, 250);
+    }
+
+    #[test]
+    fn reset_llm_budget_baseline_snapshots_current_token_counts() {
+        let mut settings = Settings::default();
+        let stats = crate::admin::RequestStatsSnapshot {
+            llm_prompt_tokens: 7_906_965,
+            llm_completion_tokens: 1_546_478,
+            llm_cached_tokens: 8_321_280,
+            ..Default::default()
+        };
+        reset_llm_budget_baseline(&mut settings, &stats);
+        assert_eq!(settings.llm_budget_baseline_prompt_tokens, 7_906_965);
+        assert_eq!(settings.llm_budget_baseline_completion_tokens, 1_546_478);
+        assert_eq!(settings.llm_budget_baseline_cached_tokens, 8_321_280);
+
+        // Spend measured from this baseline is zero until *more* usage
+        // accrues - this is exactly what makes saving LLM settings (or
+        // resuming the crawler) on a corpus with pre-existing usage not
+        // show as instantly over budget.
+        assert_eq!(
+            stats.llm_cost_usd_since(
+                settings.llm_budget_baseline_prompt_tokens,
+                settings.llm_budget_baseline_completion_tokens,
+                settings.llm_budget_baseline_cached_tokens,
+                10.0,
+                30.0,
+            ),
+            0.0
+        );
     }
 
     #[test]
@@ -2522,15 +2613,16 @@ mod tests {
         let stats = crate::admin::RequestStatsSnapshot {
             analyze_requests: 10,
             llm_prompt_tokens: 10_000, // 1000/page average
-            llm_cached_tokens: 8_000,  // 800/page average, 80% cache hit rate
+            llm_cached_tokens: 8_000,  // 800/page average, billed independently
             llm_completion_tokens: 5_000, // 500/page average
             ..Default::default()
         };
-        // Per page: fresh 200 + cached 800*0.1=80 -> 280 input tokens @ $10/M
-        //           + 500 output tokens @ $30/M
-        let input_cost_per_page = (280.0 / 1_000_000.0) * 10.0;
+        // Per page: 1000 prompt @ $10/M + 800 cached @ $10/M * 0.1 (billed
+        // on top of prompt, not subtracted from it) + 500 output @ $30/M
+        let input_cost_per_page = (1_000.0 / 1_000_000.0) * 10.0;
+        let cached_cost_per_page = (800.0 / 1_000_000.0) * 10.0 * 0.1;
         let output_cost_per_page = (500.0 / 1_000_000.0) * 30.0;
-        let expected = (input_cost_per_page + output_cost_per_page) * 2.0;
+        let expected = (input_cost_per_page + cached_cost_per_page + output_cost_per_page) * 2.0;
         assert_eq!(estimated_batch_cost(&settings, &stats), Some(format!("{:.4}", expected)));
     }
 

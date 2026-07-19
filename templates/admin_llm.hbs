@@ -42,8 +42,9 @@
 
     {{#if budget_at_limit}}
       <div class="alert alert-warning">
-        Crawler is currently paused: LLM budget limit reached (${{spent_so_far}} / ${{llm_max_budget_usd}}).
-        Raise the budget below, or wait for stats to reset, to resume.
+        Crawler is currently blocked: LLM budget limit reached ({{spent_so_far}} / {{llm_max_budget_usd}}).
+        Raise the budget below and save, or click "Resume crawler" on <a href="/admin">/admin</a> - either
+        restarts the budget clock from zero.
       </div>
     {{/if}}
 
@@ -98,18 +99,28 @@
           </p>
           <div class="row g-2 mb-2">
             <div class="col-6 col-md-3">
-              <label for="llm-max-budget" class="form-label hero-tagline small mb-1">Max budget (USD, 0 = unlimited)</label>
+              <label for="llm-max-budget" class="form-label hero-tagline small mb-1">Max budget (0 = unlimited)</label>
               <input type="number" min="0" step="0.01" id="llm-max-budget" name="llm_max_budget_usd"
                      class="form-control form-control-sm" value="{{llm_max_budget_usd}}">
             </div>
           </div>
           <p class="hero-tagline small mb-0">
+            Same unit as the pricing above (enter both in whatever currency your invoice uses - the math only
+            cares that they match, not what the unit is called).
+          </p>
+          <p class="hero-tagline small mb-0">
             This budget affords approximately <strong><span id="pages-for-budget">{{#if has_cost_estimate}}{{#if has_budget}}{{pages_for_budget}}{{else}}—{{/if}}{{else}}—{{/if}}</span></strong> pages
             at the current price and per-page estimate above - updates live as you edit the fields, no need to save first.
           </p>
           <p class="hero-tagline small mb-0">
-            Spent so far (at current pricing): ${{spent_so_far}}{{#if has_budget}} / ${{llm_max_budget_usd}}{{/if}}
-            <span class="text-muted">- shares the same counters as "reset stats" on <a href="/admin">/admin</a>; resetting stats resets this too.</span>
+            Spent since the budget was last (re)started: {{spent_so_far}}{{#if has_budget}} / {{llm_max_budget_usd}}{{/if}}
+          </p>
+          <p class="hero-tagline small mb-0">
+            <strong>The clock restarts every time you save this form, and every time you resume the crawler</strong>
+            (both are you telling it "start counting from here") - so raising the budget after it's been reached, or
+            hitting resume with a fresh number in mind, always gives you a clean {{llm_max_budget_usd}} to spend from
+            that moment, regardless of anything analyzed before. It never counts a pre-existing corpus's past spend
+            against a budget you've only just set.
           </p>
         </div>
       </div>
