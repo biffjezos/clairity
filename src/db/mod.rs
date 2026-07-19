@@ -427,18 +427,35 @@ pub struct Settings {
     /// Same idea as `llm_price_per_million_input_tokens`, for output
     /// tokens.
     pub llm_price_per_million_output_tokens: f64,
-    /// Hard ceiling on cumulative LLM analysis spend, in USD. `0.0` (the
-    /// default) means unlimited - no budget cap. Above `0.0`, the crawler
-    /// tick treats crossing this the same way it treats
-    /// `max_indexed_pages`: a hard stop applied uniformly to the regular
-    /// queue, the priority queue, and finishing completed batch jobs alike,
-    /// checked fresh every tick (see `crawler::bot::run_one_tick`). Spend
-    /// is computed directly from cumulative real token usage (see
-    /// `RequestStatsSnapshot::cumulative_llm_cost_usd`) at the two prices
-    /// above - not an estimate, and not reset by anything except the
-    /// admin's own "reset stats" action, which this shares its counters
-    /// with.
+    /// Hard ceiling on LLM analysis spend *since the budget baseline below
+    /// was last reset*, in USD. `0.0` (the default) means unlimited - no
+    /// budget cap. Above `0.0`, the crawler tick treats crossing this the
+    /// same way it treats `max_indexed_pages`: a hard stop applied
+    /// uniformly to the regular queue, the priority queue, and finishing
+    /// completed batch jobs alike, checked fresh every tick (see
+    /// `crawler::bot::run_one_tick`). Spend is computed directly from real
+    /// token usage (see `RequestStatsSnapshot::llm_cost_usd_since`) at the
+    /// two prices above - not an estimate.
     pub llm_max_budget_usd: f64,
+    /// Snapshot of `RequestStatsSnapshot.llm_prompt_tokens` at the moment
+    /// the budget baseline was last reset - together with the completion/
+    /// cached siblings below, this is what `llm_max_budget_usd` is
+    /// measured *from*, not the app's entire lifetime of usage. Without a
+    /// baseline, a corpus with meaningful pre-existing usage would show as
+    /// already over budget the instant any budget was entered (every
+    /// token ever analyzed would be priced against it at once), rather
+    /// than the intended "spend this much starting now." Reset to the
+    /// stats snapshot at that moment whenever LLM settings are saved on
+    /// `/admin/llm`, or the crawler is resumed via `/admin` - both are a
+    /// clear "start counting from here" signal from the admin. `0` (the
+    /// default) until the first reset.
+    pub llm_budget_baseline_prompt_tokens: u64,
+    /// Same idea as `llm_budget_baseline_prompt_tokens`, for
+    /// `llm_completion_tokens`.
+    pub llm_budget_baseline_completion_tokens: u64,
+    /// Same idea as `llm_budget_baseline_prompt_tokens`, for
+    /// `llm_cached_tokens`.
+    pub llm_budget_baseline_cached_tokens: u64,
     /// Whether analysis prompts opt into provider-side prompt caching, so
     /// repeated calls with the same `document_types`/prompt config are
     /// billed at a fraction of the price on a cache hit. `false` (the
@@ -868,6 +885,9 @@ impl Default for Settings {
             llm_price_per_million_input_tokens: 0.0,
             llm_price_per_million_output_tokens: 0.0,
             llm_max_budget_usd: 0.0,
+            llm_budget_baseline_prompt_tokens: 0,
+            llm_budget_baseline_completion_tokens: 0,
+            llm_budget_baseline_cached_tokens: 0,
             llm_prompt_caching_enabled: false,
             search_mode: "hybrid".to_string(),
             semantic_min_similarity: 0.4,
@@ -1184,6 +1204,18 @@ impl Store {
                 .get_f64("llm_max_budget_usd")
                 .unwrap_or(defaults.llm_max_budget_usd)
                 .max(0.0),
+            llm_budget_baseline_prompt_tokens: doc
+                .get_i64("llm_budget_baseline_prompt_tokens")
+                .unwrap_or(defaults.llm_budget_baseline_prompt_tokens as i64)
+                .max(0) as u64,
+            llm_budget_baseline_completion_tokens: doc
+                .get_i64("llm_budget_baseline_completion_tokens")
+                .unwrap_or(defaults.llm_budget_baseline_completion_tokens as i64)
+                .max(0) as u64,
+            llm_budget_baseline_cached_tokens: doc
+                .get_i64("llm_budget_baseline_cached_tokens")
+                .unwrap_or(defaults.llm_budget_baseline_cached_tokens as i64)
+                .max(0) as u64,
             llm_prompt_caching_enabled: doc
                 .get_bool("llm_prompt_caching_enabled")
                 .unwrap_or(defaults.llm_prompt_caching_enabled),
@@ -1318,6 +1350,9 @@ impl Store {
                     "llm_price_per_million_input_tokens": settings.llm_price_per_million_input_tokens,
                     "llm_price_per_million_output_tokens": settings.llm_price_per_million_output_tokens,
                     "llm_max_budget_usd": settings.llm_max_budget_usd,
+                    "llm_budget_baseline_prompt_tokens": settings.llm_budget_baseline_prompt_tokens as i64,
+                    "llm_budget_baseline_completion_tokens": settings.llm_budget_baseline_completion_tokens as i64,
+                    "llm_budget_baseline_cached_tokens": settings.llm_budget_baseline_cached_tokens as i64,
                     "llm_prompt_caching_enabled": settings.llm_prompt_caching_enabled,
                     "search_mode": &settings.search_mode,
                     "semantic_min_similarity": settings.semantic_min_similarity,

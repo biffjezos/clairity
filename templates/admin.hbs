@@ -143,7 +143,7 @@
               <li><span>Interval (s)</span><span>{{interval_secs}}</span></li>
               <li><span>Min content words</span><span>{{min_content_words}}</span></li>
               {{#if llm_max_budget_usd}}
-                <li><span>LLM budget spent</span><span id="crawler-llm-spent">${{llm_spent_so_far}} / ${{llm_max_budget_usd}}</span></li>
+                <li><span>LLM budget spent (since last reset)</span><span id="crawler-llm-spent">{{llm_spent_so_far}} / {{llm_max_budget_usd}}</span></li>
               {{/if}}
               <li><span>API auth enabled</span><span>{{api_auth_enabled}}</span></li>
               <li><span>Links pending verification</span><span id="crawler-verify-queue">{{verify_queue_len}}</span></li>
@@ -162,7 +162,7 @@
                   </span>
                 {{else if crawler_at_budget_limit}}
                   <span class="hero-tagline small align-self-center text-muted">
-                    Resuming won't help until the <a href="/admin/llm">LLM budget</a> is raised or stats are reset.
+                    Resuming resets the <a href="/admin/llm">LLM budget</a> clock, so it should unblock immediately.
                   </span>
                 {{/if}}
               {{else}}
@@ -351,7 +351,7 @@
             setText('crawler-batch-pending', d.batch_pending_len);
             setText('crawler-batch-inflight', d.batch_in_flight_len);
             if (d.llm_max_budget_usd) {
-              setText('crawler-llm-spent', '$' + d.llm_spent_so_far + ' / $' + d.llm_max_budget_usd);
+              setText('crawler-llm-spent', d.llm_spent_so_far + ' / ' + d.llm_max_budget_usd);
             }
 
             setText('counter-analyze-requests', d.stats.analyze_requests);

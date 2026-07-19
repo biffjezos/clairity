@@ -160,15 +160,20 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
     }
 
     // `llm_max_budget_usd` gets the exact same hard-ceiling treatment as
-    // `max_indexed_pages` above, checked fresh every tick against
-    // cumulative *real* spend (see `cumulative_llm_cost_usd` - summed
-    // directly from actual token usage already recorded from real LLM
-    // responses, not a projection). `0.0` means no budget configured, same
-    // "0 means unlimited" convention as everywhere else.
-    let cost_so_far = state
-        .stats
-        .snapshot()
-        .cumulative_llm_cost_usd(settings.llm_price_per_million_input_tokens, settings.llm_price_per_million_output_tokens);
+    // `max_indexed_pages` above, checked fresh every tick against real
+    // spend *since the budget baseline* (see `llm_cost_usd_since` -
+    // measured from whenever the admin last saved LLM settings or resumed
+    // the crawler, not the app's entire lifetime, so an existing corpus
+    // with meaningful prior usage doesn't show as instantly over budget
+    // the moment any price/budget is entered). `0.0` means no budget
+    // configured, same "0 means unlimited" convention as everywhere else.
+    let cost_so_far = state.stats.snapshot().llm_cost_usd_since(
+        settings.llm_budget_baseline_prompt_tokens,
+        settings.llm_budget_baseline_completion_tokens,
+        settings.llm_budget_baseline_cached_tokens,
+        settings.llm_price_per_million_input_tokens,
+        settings.llm_price_per_million_output_tokens,
+    );
     let at_budget_limit = settings.llm_max_budget_usd > 0.0 && cost_so_far >= settings.llm_max_budget_usd;
     if at_budget_limit {
         tracing::debug!(
