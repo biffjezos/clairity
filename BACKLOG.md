@@ -108,6 +108,84 @@ work. Highest-value-at-risk data in the whole in-memory-state set (see
 have the same non-persistence tradeoff but hold less unrecoverable value
 per entry).
 
+## Queue-full link drops leave no trace
+
+`CrawlQueue::enqueue_links` (`src/crawler/mod.rs`), when the queue is
+already at `max_queue_size`, just does `report.dropped_queue_full += 1;
+continue;` — the URL is discarded completely. Unlike every other "skip"
+path in this codebase (thin content, link-heavy content, non-English),
+nothing gets written to the DB and the URL isn't added to `seen` either.
+Two consequences: the link is permanently lost with no record it was ever
+discovered, and it isn't deduped — if another page links to the same URL
+later, it can be dropped again, silently, every time. Proposed fix: give a
+queue-full drop the same `link_only` DB record every other skip path
+already gets (see `store_pre_analysis_link_only` in `src/crawler/bot.rs`
+for the existing pattern), so the link survives (as a stub) even when
+there's no room to actively crawl it right now.
+
+## Crawl-queue persistence: incremental claim instead of full rebuild-on-startup
+
+The crawl queue already survives a restart today (`rebuild_queue_from_index`,
+called automatically at crawler startup in `src/crawler/bot.rs` since task
+#20) — it scans *every* stored document (`db.all_pages()`, indexed and
+`link_only` both) and re-enqueues their captured `internal_links`/
+`external_links`. So "losing the queue" isn't currently a real bug, but
+the mechanism has a scaling ceiling: it's a full unbounded corpus scan on
+every single startup, and it doesn't help with the queue-full-drop gap
+above (a link that was never stored anywhere can't be rediscovered by
+scanning stored documents).
+
+Proposed alternative, discussed but not designed further: store every
+newly-discovered link as its own `link_only`-style stub document
+immediately at discovery time (not just when a page is actually fetched),
+then refill the in-memory queue by claiming a bounded batch ("X links from
+Y documents") instead of scanning the whole corpus. This would also close
+the queue-full-drop gap above for free, since discovery-time storage and
+queue-full-drop storage become the same mechanism. Real cost, not yet
+weighed: this turns one DB write per crawled *page* into roughly one DB
+write per discovered *link* (could be a 10-50x increase in write volume),
+and it overloads `link_only`'s current meaning ("fetched, analyzed,
+excluded from search") with a second, different one ("discovered, never
+fetched") unless it gets a distinct status value. Needs a real design
+pass — not started.
+
+## Document date/era extraction + recency ranking
+
+Real example: an indexed article titled "Is the Bush Administration
+Imposing Fascism on the United States?" is almost certainly from the
+mid-2000s, but nothing in the pipeline captures that, so it can't be
+penalized for staleness or preferred for a query that's actually asking
+about that era. Proposed:
+
+- Add two fields to the analysis schema (`models/analysis.rs` + the LLM
+  prompt schema): `stated_date` (whatever explicit date the document
+  itself gives — byline, "last updated," visible text; null if none) and
+  `inferred_era` (the LLM's own best-guess year/period from internal
+  content clues — technology mentioned, events referenced, prices, who's
+  in office — computed **unconditionally**, not just as a fallback when
+  `stated_date` is missing).
+- **Anti-gaming check ("the fuse"), done in app code, not the LLM**:
+  compare the two. Some SEO sites bump a page's "last updated" timestamp
+  without changing the substance, faking freshness. If `stated_date` is
+  recent but `inferred_era` is much older (threshold TBD, a few years),
+  treat `inferred_era` as the real age for ranking and optionally apply an
+  explicit small penalty for the mismatch itself, since faking freshness
+  is itself a low-quality/manipulative signal worth remembering about the
+  domain generally.
+- **Ranking integration**: a new `ranking_weight_recency` setting, age
+  computed from whichever date wins the check above. Weighted harder for
+  `type == "news"` than for evergreen types (tutorial/reference/faq) — a
+  2019 tutorial barely matters, a 2003 news article matters a lot.
+  Simplest version: a flat recency weight plus a type multiplier for news
+  specifically, not a fully general per-type recency curve.
+- **Display**: likely worth a result-card badge showing the resolved date
+  (and a "dated"/mismatch flag), similar to the existing paywall/
+  confidence badges.
+- Related to the still-blocked author/byline extraction fix above —
+  `stated_date` extraction is the same kind of problem (find an explicit
+  signal in the raw HTML/text before it's stripped for the prompt), and
+  the two could plausibly be extracted together. Not yet built.
+
 ## Consolidate pause/cap/scope gating logic
 
 `crawl_queue`, `priority_queue`, `batch_queue`, and `verify_queue` each
