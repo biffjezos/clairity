@@ -343,6 +343,15 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         );
     }
 
+    // Distribute links as soon as they're known, not once analysis
+    // finishes - analysis can be deferred arbitrarily long (batch
+    // processing waits for `batch_size` pages or `batch_timeout_hours`),
+    // and there's no reason the crawl frontier should stall waiting on
+    // that. Every other path below (thin content, oversized, batch-queued,
+    // synchronously analyzed) shares this one call instead of each having
+    // its own.
+    distribute_links(state, &fetched.links.internal, &fetched.links.external, from_priority, &settings);
+
     let document = Document {
         text: fetched.content,
         url: Some(canonical_url.clone()),
@@ -391,14 +400,6 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
                 state.events.push(url.as_str(), "store failed", Some(e));
             }
         }
-
-        distribute_links(
-            state,
-            &fetched.links.internal,
-            &fetched.links.external,
-            from_priority,
-            &settings,
-        );
         return Ok(());
     }
 
@@ -476,14 +477,6 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
                     state.events.push(url.as_str(), "store failed", Some(e));
                 }
             }
-
-            distribute_links(
-                state,
-                &fetched.links.internal,
-                &fetched.links.external,
-                from_priority,
-                &settings,
-            );
             return Ok(());
         }
     }
@@ -516,7 +509,6 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         internal_links: fetched.links.internal.clone(),
         external_links: fetched.links.external.clone(),
         word_count,
-        from_priority,
         prompt: prompt_builder.build_prompt(&cleaned_document, &analysis_config),
         cache_boundary,
         queued_at: chrono::Utc::now(),
@@ -551,14 +543,18 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
 }
 
 /// Finish a page whose LLM analysis has come back - parse it, build the
-/// stored page, check for near-duplicates, persist it, embed it if
-/// indexed, and distribute its links. Shared by `crawl_one`'s synchronous
-/// path and `process_batches`' batch-result path so the two can't drift
-/// apart. `raw_response` is `Err` for a page whose LLM call itself failed
-/// (network/API error for the synchronous path; a per-item failure within
-/// an otherwise-successful batch job for the batch path). `usage` is
-/// recorded into `state.stats` regardless of whether parsing later fails -
-/// a badly-shaped response was still a real, billed call.
+/// stored page, check for near-duplicates, persist it, and embed it if
+/// indexed. Shared by `crawl_one`'s synchronous path and `process_batches`'
+/// batch-result path so the two can't drift apart. Does NOT distribute this
+/// page's links - that already happened at extraction time in `crawl_one`,
+/// before analysis was even attempted (see that function's own comment on
+/// why: analysis can be deferred arbitrarily long under batch processing,
+/// and the crawl frontier shouldn't stall waiting on it). `raw_response` is
+/// `Err` for a page whose LLM call itself failed (network/API error for the
+/// synchronous path; a per-item failure within an otherwise-successful
+/// batch job for the batch path). `usage` is recorded into `state.stats`
+/// regardless of whether parsing later fails - a badly-shaped response was
+/// still a real, billed call.
 async fn finish_page(
     state: &SharedState,
     db: &Store,
@@ -623,14 +619,6 @@ async fn finish_page(
             }
         }
     }
-
-    distribute_links(
-        state,
-        &pending.internal_links,
-        &pending.external_links,
-        pending.from_priority,
-        settings,
-    );
 
     Ok(())
 }

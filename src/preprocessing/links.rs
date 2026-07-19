@@ -39,6 +39,15 @@ fn is_tracking_param(key: &str) -> bool {
 /// tracking-only differences between two links to the same page don't
 /// produce duplicate index entries:
 /// - lowercases the host (`Example.com` and `example.com` are one host)
+/// - strips a leading `www.` (`www.example.com` and `example.com` are
+///   treated as the same site - true for the overwhelming majority of real
+///   sites, where `www.` is just an alias for the bare domain rather than a
+///   materially different origin. Without this, a site reachable at both
+///   forms gets crawled as two separate "domains": every page fetched
+///   twice under two different canonical URLs, sitemap.xml fetched twice,
+///   and `max_concurrent_domains`'s distinct-domain accounting doubled up
+///   for no reason - all of which was seen in production before this
+///   existed)
 /// - strips a default port (`:80` on http, `:443` on https)
 /// - collapses duplicate slashes in the path and strips a trailing slash
 ///   (except for the root path `/`) - `/post/` and `/post//` are the same
@@ -49,9 +58,12 @@ pub fn normalize_url(url: &Url) -> Url {
     let mut normalized = url.clone();
 
     if let Some(host) = url.host_str() {
-        let lower = host.to_lowercase();
-        if lower != host {
-            let _ = normalized.set_host(Some(&lower));
+        let mut canonical_host = host.to_lowercase();
+        if let Some(bare) = canonical_host.strip_prefix("www.") {
+            canonical_host = bare.to_string();
+        }
+        if canonical_host != host {
+            let _ = normalized.set_host(Some(&canonical_host));
         }
     }
 
@@ -197,6 +209,25 @@ mod tests {
     }
 
     #[test]
+    fn normalize_url_strips_leading_www() {
+        let url = Url::parse("https://www.example.com/post").unwrap();
+        assert_eq!(normalize_url(&url).as_str(), "https://example.com/post");
+    }
+
+    #[test]
+    fn normalize_url_treats_www_and_bare_domain_as_identical() {
+        let www = Url::parse("https://www.example.com/post").unwrap();
+        let bare = Url::parse("https://example.com/post").unwrap();
+        assert_eq!(normalize_url(&www), normalize_url(&bare));
+    }
+
+    #[test]
+    fn normalize_url_does_not_strip_a_non_www_subdomain() {
+        let url = Url::parse("https://www2.example.com/post").unwrap();
+        assert_eq!(normalize_url(&url).as_str(), "https://www2.example.com/post");
+    }
+
+    #[test]
     fn normalize_url_strips_default_ports() {
         let http = Url::parse("http://example.com:80/post").unwrap();
         assert_eq!(normalize_url(&http).as_str(), "http://example.com/post");
@@ -257,6 +288,18 @@ mod tests {
         assert_eq!(links.external.len(), 1);
         assert!(links.internal.contains(&"https://example.com/articles/two".to_string()));
         assert!(links.external.contains(&"https://other.com/page".to_string()));
+    }
+
+    #[test]
+    fn classifies_a_www_link_as_internal_to_a_bare_domain_base() {
+        // A link to the www. form of the same site a bare-domain page was
+        // fetched from should be internal, not external - both normalize
+        // to the same host, so they're the same domain.
+        let html = r#"<a href="https://www.example.com/about">Same site, www form</a>"#;
+
+        let links = extract_links(html, &base());
+        assert_eq!(links.internal, vec!["https://example.com/about".to_string()]);
+        assert!(links.external.is_empty());
     }
 
     #[test]

@@ -26,8 +26,6 @@ pub struct PendingPage {
     pub internal_links: Vec<String>,
     pub external_links: Vec<String>,
     pub word_count: usize,
-    /// Whether `url` came from the priority queue - see `distribute_links`.
-    pub from_priority: bool,
     /// The fully-built prompt, ready to submit - built once at buffering
     /// time rather than re-derived later, so a mid-buffer settings change
     /// (e.g. `document_types`) can't produce a mismatched prompt/schema
@@ -153,7 +151,6 @@ mod tests {
             internal_links: vec![],
             external_links: vec![],
             word_count: 100,
-            from_priority: false,
             prompt: "prompt".to_string(),
             cache_boundary: None,
             queued_at: Utc::now(),
