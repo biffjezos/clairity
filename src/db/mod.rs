@@ -352,6 +352,17 @@ pub struct Settings {
     /// Word-count ceiling on a cleaned document before it's sent to the
     /// LLM. 0 means unlimited. Applies to both `/analyze` and the crawler.
     pub max_content_words: usize,
+    /// Word-count floor a fetched, cleaned document must clear before the
+    /// crawler will spend an LLM call analyzing it - below this, it's
+    /// stored as `link_only` (still crawled for its links, never shown in
+    /// search) rather than analyzed. `0` (the default) means "not
+    /// overridden here" - falls back to the `MIN_CONTENT_WORDS` env var
+    /// (which needs a redeploy to change, default 100). Any value > 0
+    /// overrides it live, no redeploy needed - same pattern as
+    /// `max_indexed_pages`. Only applies to the crawler, not `/analyze`
+    /// (a direct `/analyze` call always analyzes whatever it's given,
+    /// thin or not).
+    pub min_content_words: usize,
     /// What to do when a document exceeds `max_content_words`: `"skip"`
     /// (the default and recommended choice) stores it as `link_only`
     /// without spending an LLM call - a partial-document analysis can be
@@ -416,6 +427,18 @@ pub struct Settings {
     /// Same idea as `llm_price_per_million_input_tokens`, for output
     /// tokens.
     pub llm_price_per_million_output_tokens: f64,
+    /// Hard ceiling on cumulative LLM analysis spend, in USD. `0.0` (the
+    /// default) means unlimited - no budget cap. Above `0.0`, the crawler
+    /// tick treats crossing this the same way it treats
+    /// `max_indexed_pages`: a hard stop applied uniformly to the regular
+    /// queue, the priority queue, and finishing completed batch jobs alike,
+    /// checked fresh every tick (see `crawler::bot::run_one_tick`). Spend
+    /// is computed directly from cumulative real token usage (see
+    /// `RequestStatsSnapshot::cumulative_llm_cost_usd`) at the two prices
+    /// above - not an estimate, and not reset by anything except the
+    /// admin's own "reset stats" action, which this shares its counters
+    /// with.
+    pub llm_max_budget_usd: f64,
     /// Whether analysis prompts opt into provider-side prompt caching, so
     /// repeated calls with the same `document_types`/prompt config are
     /// billed at a fraction of the price on a cache hit. `false` (the
@@ -835,6 +858,7 @@ impl Default for Settings {
             link_density_threshold: 0.0,
             allowed_languages: Vec::new(),
             max_content_words: 8000,
+            min_content_words: 0,
             oversized_document_action: "skip".to_string(),
             max_content_words_mode: "fixed".to_string(),
             adaptive_word_pool: 0.0,
@@ -843,6 +867,7 @@ impl Default for Settings {
             batch_timeout_hours: 24,
             llm_price_per_million_input_tokens: 0.0,
             llm_price_per_million_output_tokens: 0.0,
+            llm_max_budget_usd: 0.0,
             llm_prompt_caching_enabled: false,
             search_mode: "hybrid".to_string(),
             semantic_min_similarity: 0.4,
@@ -1095,6 +1120,10 @@ impl Store {
                 .get_i64("max_content_words")
                 .unwrap_or(defaults.max_content_words as i64)
                 .max(0) as usize,
+            min_content_words: doc
+                .get_i64("min_content_words")
+                .unwrap_or(defaults.min_content_words as i64)
+                .max(0) as usize,
             oversized_document_action: doc
                 .get_str("oversized_document_action")
                 .map(|s| s.to_string())
@@ -1125,6 +1154,10 @@ impl Store {
             llm_price_per_million_output_tokens: doc
                 .get_f64("llm_price_per_million_output_tokens")
                 .unwrap_or(defaults.llm_price_per_million_output_tokens)
+                .max(0.0),
+            llm_max_budget_usd: doc
+                .get_f64("llm_max_budget_usd")
+                .unwrap_or(defaults.llm_max_budget_usd)
                 .max(0.0),
             llm_prompt_caching_enabled: doc
                 .get_bool("llm_prompt_caching_enabled")
@@ -1250,6 +1283,7 @@ impl Store {
                     "link_density_threshold": settings.link_density_threshold,
                     "allowed_languages": settings.allowed_languages.join(", "),
                     "max_content_words": settings.max_content_words as i64,
+                    "min_content_words": settings.min_content_words as i64,
                     "oversized_document_action": &settings.oversized_document_action,
                     "max_content_words_mode": &settings.max_content_words_mode,
                     "adaptive_word_pool": settings.adaptive_word_pool,
@@ -1258,6 +1292,7 @@ impl Store {
                     "batch_timeout_hours": settings.batch_timeout_hours as i64,
                     "llm_price_per_million_input_tokens": settings.llm_price_per_million_input_tokens,
                     "llm_price_per_million_output_tokens": settings.llm_price_per_million_output_tokens,
+                    "llm_max_budget_usd": settings.llm_max_budget_usd,
                     "llm_prompt_caching_enabled": settings.llm_prompt_caching_enabled,
                     "search_mode": &settings.search_mode,
                     "semantic_min_similarity": settings.semantic_min_similarity,

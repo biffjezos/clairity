@@ -159,14 +159,42 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
         state.events.push("(crawler)", "crawler resumed: back under index limit", None);
     }
 
-    // Submission is gated by `paused` (don't start new work), and both
-    // submission and *finishing* a completed batch are gated by
-    // `at_index_limit` (don't grow the corpus past the cap). Polling batch
-    // status and requeuing a genuinely stuck/timed-out batch still happen
-    // unconditionally either way - see `process_batches`'s own comments.
-    process_batches(state, db, &settings, at_index_limit).await;
+    // `llm_max_budget_usd` gets the exact same hard-ceiling treatment as
+    // `max_indexed_pages` above, checked fresh every tick against
+    // cumulative *real* spend (see `cumulative_llm_cost_usd` - summed
+    // directly from actual token usage already recorded from real LLM
+    // responses, not a projection). `0.0` means no budget configured, same
+    // "0 means unlimited" convention as everywhere else.
+    let cost_so_far = state
+        .stats
+        .snapshot()
+        .cumulative_llm_cost_usd(settings.llm_price_per_million_input_tokens, settings.llm_price_per_million_output_tokens);
+    let at_budget_limit = settings.llm_max_budget_usd > 0.0 && cost_so_far >= settings.llm_max_budget_usd;
+    if at_budget_limit {
+        tracing::debug!(
+            "Crawler paused: ${:.4} spent, at llm_max_budget_usd=${:.2}",
+            cost_so_far,
+            settings.llm_max_budget_usd
+        );
+        if !state.crawl_queue.set_at_budget_limit(true) {
+            state.events.push(
+                "(crawler)",
+                "crawler paused: LLM budget limit reached",
+                Some(format!("${:.4} / ${:.2}", cost_so_far, settings.llm_max_budget_usd)),
+            );
+        }
+    } else if state.crawl_queue.set_at_budget_limit(false) {
+        state.events.push("(crawler)", "crawler resumed: back under LLM budget limit", None);
+    }
 
-    if at_index_limit {
+    // Either cap blocks the same way: no new crawling (priority or
+    // regular), and no writing a completed batch's pages to the DB. See
+    // `process_batches`'s own comments for why polling/timeout-requeue stay
+    // unconditional regardless.
+    let blocked = at_index_limit || at_budget_limit;
+    process_batches(state, db, &settings, blocked).await;
+
+    if blocked {
         return interval_secs;
     }
 
@@ -457,13 +485,18 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     // re-fetched from scratch every time some other page links to it again
     // (every crawl after a restart wipes the in-memory seen-list), and it
     // can never be found by find_by_url as already-handled.
+    let min_content_words = if settings.min_content_words > 0 {
+        settings.min_content_words
+    } else {
+        state.config.crawler.min_content_words
+    };
     let word_count = cleaned_document.text.split_whitespace().count();
-    if word_count < state.config.crawler.min_content_words {
+    if word_count < min_content_words {
         tracing::info!(
-            "Skipping {} ({} words after stripping, below MIN_CONTENT_WORDS={}) - storing as link_only, queuing its links",
+            "Skipping {} ({} words after stripping, below min_content_words={}) - storing as link_only, queuing its links",
             url,
             word_count,
-            state.config.crawler.min_content_words
+            min_content_words
         );
         state.stats.pages_skipped.fetch_add(1, Ordering::Relaxed);
         state.events.push(

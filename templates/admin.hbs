@@ -21,6 +21,7 @@
           <ul class="navbar-nav ms-md-auto">
             <li class="nav-item"><a href="/admin" class="nav-link hero-tagline">overview</a></li>
             <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawl + index</a></li>
+            <li class="nav-item"><a href="/admin/llm" class="nav-link hero-tagline">llm</a></li>
             <li class="nav-item"><a href="/admin/search" class="nav-link hero-tagline">search</a></li>
             <li class="nav-item"><a href="/admin/corpus" class="nav-link hero-tagline">corpus</a></li>
             <li class="nav-item"><a href="/admin/settings/ui" class="nav-link hero-tagline">ui</a></li>
@@ -136,11 +137,14 @@
             </h6>
             <ul class="list-unstyled admin-kv">
               <li><span>Enabled</span><span>{{crawler_enabled}}</span></li>
-              <li><span>Status</span><span id="crawler-status">{{#if crawler_at_index_limit}}paused (index limit reached){{else if crawler_paused}}paused{{else}}running{{/if}}</span></li>
+              <li><span>Status</span><span id="crawler-status">{{#if crawler_at_index_limit}}paused (index limit reached){{else if crawler_at_budget_limit}}paused (LLM budget limit reached){{else if crawler_paused}}paused{{else}}running{{/if}}</span></li>
               <li><span>Scope</span><span>{{crawler_scope}}</span></li>
               <li><span>Max indexed pages</span><span>{{max_indexed_pages}}</span></li>
               <li><span>Interval (s)</span><span>{{interval_secs}}</span></li>
               <li><span>Min content words</span><span>{{min_content_words}}</span></li>
+              {{#if llm_max_budget_usd}}
+                <li><span>LLM budget spent</span><span id="crawler-llm-spent">${{llm_spent_so_far}} / ${{llm_max_budget_usd}}</span></li>
+              {{/if}}
               <li><span>API auth enabled</span><span>{{api_auth_enabled}}</span></li>
               <li><span>Links pending verification</span><span id="crawler-verify-queue">{{verify_queue_len}}</span></li>
               <li><span>Priority queue</span><span id="crawler-priority-queue">{{priority_queue_len}}</span></li>
@@ -155,6 +159,10 @@
                 {{#if crawler_at_index_limit}}
                   <span class="hero-tagline small align-self-center text-muted">
                     Resuming won't help until max indexed pages is raised or documents are deleted.
+                  </span>
+                {{else if crawler_at_budget_limit}}
+                  <span class="hero-tagline small align-self-center text-muted">
+                    Resuming won't help until the <a href="/admin/llm">LLM budget</a> is raised or stats are reset.
                   </span>
                 {{/if}}
               {{else}}
@@ -334,12 +342,17 @@
 
             setText(
               'crawler-status',
-              d.crawler_at_index_limit ? 'paused (index limit reached)' : (d.crawler_paused ? 'paused' : 'running')
+              d.crawler_at_index_limit ? 'paused (index limit reached)'
+                : (d.crawler_at_budget_limit ? 'paused (LLM budget limit reached)'
+                : (d.crawler_paused ? 'paused' : 'running'))
             );
             setText('crawler-verify-queue', d.verify_queue_len);
             setText('crawler-priority-queue', d.priority_queue_len);
             setText('crawler-batch-pending', d.batch_pending_len);
             setText('crawler-batch-inflight', d.batch_in_flight_len);
+            if (d.llm_max_budget_usd) {
+              setText('crawler-llm-spent', '$' + d.llm_spent_so_far + ' / $' + d.llm_max_budget_usd);
+            }
 
             setText('counter-analyze-requests', d.stats.analyze_requests);
             setText('counter-search-requests', d.stats.search_requests);

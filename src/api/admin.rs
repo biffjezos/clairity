@@ -124,7 +124,10 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
         usable_document_count,
         count_usable_only,
         max_indexed_pages,
+        min_content_words,
         batch_processing_enabled,
+        llm_max_budget_usd,
+        spent_so_far,
     ) = if let Some(db) = &state.db {
         let total = db.count().await.unwrap_or(0);
         let usable = db.count_usable().await.unwrap_or(0);
@@ -134,16 +137,38 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
         } else {
             state.config.crawler.max_indexed_pages
         };
+        let min_content_words = if settings.min_content_words > 0 {
+            settings.min_content_words
+        } else {
+            state.config.crawler.min_content_words
+        };
+        let spent_so_far = stats.cumulative_llm_cost_usd(
+            settings.llm_price_per_million_input_tokens,
+            settings.llm_price_per_million_output_tokens,
+        );
         (
             true,
             Some(total),
             Some(usable),
             settings.count_usable_only,
             max_indexed_pages,
+            min_content_words,
             settings.batch_processing_enabled,
+            settings.llm_max_budget_usd,
+            spent_so_far,
         )
     } else {
-        (false, None, None, false, state.config.crawler.max_indexed_pages, false)
+        (
+            false,
+            None,
+            None,
+            false,
+            state.config.crawler.max_indexed_pages,
+            state.config.crawler.min_content_words,
+            false,
+            0.0,
+            0.0,
+        )
     };
 
     serde_json::json!({
@@ -164,6 +189,11 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
         // status *text* (checks `crawler_at_index_limit` first).
         "crawler_paused": state.crawl_queue.is_paused(),
         "crawler_at_index_limit": state.crawl_queue.is_at_index_limit(),
+        // Same idea as `crawler_at_index_limit`, for the LLM budget cap -
+        // see `crawler::bot::run_one_tick`.
+        "crawler_at_budget_limit": state.crawl_queue.is_at_budget_limit(),
+        "llm_max_budget_usd": llm_max_budget_usd,
+        "llm_spent_so_far": format!("{:.4}", spent_so_far),
         "crawler_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
         "queue_len": state.crawl_queue.queue_len(),
         "seen_len": state.crawl_queue.seen_len(),
@@ -175,7 +205,7 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
         "batch_in_flight_page_count": state.batch_queue.in_flight_page_count(),
         "max_indexed_pages": max_indexed_pages,
         "interval_secs": state.config.crawler.interval_secs,
-        "min_content_words": state.config.crawler.min_content_words,
+        "min_content_words": min_content_words,
         "api_auth_enabled": state.config.auth.enabled,
         "stats": stats,
     })
@@ -1317,6 +1347,169 @@ fn estimated_batch_cost(settings: &crate::db::Settings, stats: &crate::admin::Re
     Some(format!("{:.4}", input_cost + output_cost))
 }
 
+/// Real observed average per-page token usage - `(fresh_input_tokens,
+/// cached_input_tokens, completion_tokens, is_real_data)` - preferring
+/// actual usage stats over a synthetic word-count guess, same "prefer real
+/// data" reasoning as `estimated_batch_cost` above. This is a steady-state
+/// per-page number for budget planning ("how many total pages can this
+/// budget afford," long-run), not a next-batch projection: unlike
+/// `estimated_batch_cost` (which deliberately models one specific batch,
+/// where only its first page pays full price for a cached prefix and the
+/// rest get a discount), this assumes the static prefix is a cache hit on
+/// very nearly every page once more than a handful have gone through -
+/// the correct long-run average, even though it disagrees with "the next
+/// batch's marginal cost" for a small `batch_size`.
+fn estimated_tokens_per_page(
+    settings: &crate::db::Settings,
+    stats: &crate::admin::RequestStatsSnapshot,
+) -> (f64, f64, f64, bool) {
+    let has_real_data = stats.analyze_requests > 0 && stats.llm_prompt_tokens > 0;
+    if has_real_data {
+        let requests = stats.analyze_requests as f64;
+        let avg_prompt_tokens = stats.llm_prompt_tokens as f64 / requests;
+        let avg_cached_tokens = (stats.llm_cached_tokens as f64 / requests).min(avg_prompt_tokens);
+        let avg_fresh_tokens = avg_prompt_tokens - avg_cached_tokens;
+        let avg_completion_tokens = stats.llm_completion_tokens as f64 / requests;
+        return (avg_fresh_tokens, avg_cached_tokens, avg_completion_tokens, true);
+    }
+    if settings.max_content_words == 0 {
+        return (0.0, 0.0, 0.0, false);
+    }
+    let input_tokens_per_page = settings.max_content_words as f64 * 1.3;
+    let output_tokens_per_page = 500.0_f64;
+    if settings.llm_prompt_caching_enabled {
+        let analysis_config = crate::models::AnalysisConfig {
+            detect_aggregator_pages: matches!(settings.near_duplicate_detection.as_str(), "llm" | "both"),
+            document_types: settings.document_types.clone(),
+            ..Default::default()
+        };
+        let static_tokens = (crate::prompt::PromptBuilder::new().cache_boundary(&analysis_config) as f64 / 4.0)
+            .min(input_tokens_per_page);
+        let dynamic_tokens = (input_tokens_per_page - static_tokens).max(0.0);
+        (dynamic_tokens, static_tokens, output_tokens_per_page, false)
+    } else {
+        (input_tokens_per_page, 0.0, output_tokens_per_page, false)
+    }
+}
+
+/// Dollar cost implied by a per-page token breakdown (see
+/// `estimated_tokens_per_page`) at the given prices. Shared by the
+/// server-rendered initial estimate on `/admin/llm` and, in spirit, by the
+/// client-side recalculation as an admin edits the price/budget fields
+/// there (see the inline script in `admin_llm.hbs`, which reimplements
+/// this exact formula in JS against the same token numbers so the "pages
+/// this budget affords" estimate can react without a round trip - "no need
+/// to press save" to see it).
+fn cost_per_page_usd(fresh_tokens: f64, cached_tokens: f64, completion_tokens: f64, price_in: f64, price_out: f64) -> f64 {
+    let input_cost = (fresh_tokens + cached_tokens * 0.1) / 1_000_000.0 * price_in;
+    let output_cost = completion_tokens / 1_000_000.0 * price_out;
+    input_cost + output_cost
+}
+
+/// `GET /admin/llm`: LLM pricing, the budget cap, and a live cost/budget
+/// calculator. Split out from `/admin/crawler` (which keeps batch
+/// size/timeout - crawling mechanics, not cost) since this page is
+/// specifically about controlling LLM spend.
+pub async fn admin_llm_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let settings = if let Some(db) = &state.db {
+        db.load_settings().await.unwrap_or_default()
+    } else {
+        crate::db::Settings::default()
+    };
+
+    let stats_snapshot = state.stats.snapshot();
+    let (avg_fresh_tokens, avg_cached_tokens, avg_completion_tokens, tokens_are_real_data) =
+        estimated_tokens_per_page(&settings, &stats_snapshot);
+    let cost_per_page = cost_per_page_usd(
+        avg_fresh_tokens,
+        avg_cached_tokens,
+        avg_completion_tokens,
+        settings.llm_price_per_million_input_tokens,
+        settings.llm_price_per_million_output_tokens,
+    );
+    let has_cost_estimate = cost_per_page > 0.0;
+    let pages_for_budget = if cost_per_page > 0.0 { (settings.llm_max_budget_usd / cost_per_page).floor() as u64 } else { 0 };
+    let spent_so_far = stats_snapshot.cumulative_llm_cost_usd(
+        settings.llm_price_per_million_input_tokens,
+        settings.llm_price_per_million_output_tokens,
+    );
+
+    let data = serde_json::json!({
+        "db_configured": state.db.is_some(),
+        "llm_price_per_million_input_tokens": settings.llm_price_per_million_input_tokens,
+        "llm_price_per_million_output_tokens": settings.llm_price_per_million_output_tokens,
+        "llm_max_budget_usd": settings.llm_max_budget_usd,
+        "has_budget": settings.llm_max_budget_usd > 0.0,
+        "batch_size": settings.batch_size,
+        "estimated_cost_per_batch": estimated_batch_cost(&settings, &stats_snapshot),
+        "cost_estimate_uses_real_data": tokens_are_real_data,
+        "has_cost_estimate": has_cost_estimate,
+        "cost_per_page": format!("{:.6}", cost_per_page),
+        "pages_for_budget": pages_for_budget,
+        "spent_so_far": format!("{:.4}", spent_so_far),
+        "budget_at_limit": state.crawl_queue.is_at_budget_limit(),
+        // Raw per-page token estimate, for the client-side live calculator -
+        // only the price/budget fields need to react instantly as an admin
+        // types, and these numbers don't change without a page reload.
+        "avg_fresh_input_tokens": avg_fresh_tokens,
+        "avg_cached_input_tokens": avg_cached_tokens,
+        "avg_completion_tokens": avg_completion_tokens,
+        "git_commit": state.config.git_commit,
+    });
+
+    match state.templates.render("admin_llm", &data) {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            eprintln!("Admin LLM template render failed: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
+        }
+    }
+}
+
+/// Form body for `POST /api/admin/llm-settings`.
+#[derive(Debug, Deserialize)]
+pub struct LlmSettingsForm {
+    #[serde(default)]
+    pub llm_price_per_million_input_tokens: f64,
+    #[serde(default)]
+    pub llm_price_per_million_output_tokens: f64,
+    #[serde(default)]
+    pub llm_max_budget_usd: f64,
+}
+
+/// `POST /api/admin/llm-settings`: persist LLM pricing and the budget cap.
+/// Loads the existing document first and overlays just these fields - same
+/// "load whole document, overlay a subset" pattern as every other settings
+/// form here, so `/admin/crawler`'s batch size/timeout and everything else
+/// stay untouched.
+pub async fn update_llm_settings_handler(
+    State(state): State<SharedState>,
+    Form(form): Form<LlmSettingsForm>,
+) -> impl IntoResponse {
+    if let Some(db) = &state.db {
+        let mut settings = db.load_settings().await.unwrap_or_default();
+        settings.llm_price_per_million_input_tokens = form.llm_price_per_million_input_tokens.max(0.0);
+        settings.llm_price_per_million_output_tokens = form.llm_price_per_million_output_tokens.max(0.0);
+        settings.llm_max_budget_usd = form.llm_max_budget_usd.max(0.0);
+
+        if let Err(e) = db.save_settings(&settings).await {
+            eprintln!("Failed to save LLM settings: {}", e);
+        } else {
+            state.events.push(
+                "(admin)",
+                "LLM settings updated",
+                Some(format!(
+                    "llm_price_per_million_input_tokens={}, llm_price_per_million_output_tokens={}, llm_max_budget_usd={}",
+                    settings.llm_price_per_million_input_tokens,
+                    settings.llm_price_per_million_output_tokens,
+                    settings.llm_max_budget_usd,
+                )),
+            );
+        }
+    }
+    Redirect::to("/admin/llm")
+}
+
 /// `GET /admin/crawler`: seeding controls (with the force-reindex/
 /// skip-already-indexed choice), crawler-behavior settings, priority
 /// indexing, and crawl exclusions.
@@ -1345,10 +1538,6 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
     };
     let effective_word_allowance =
         pipeline::adaptive_allowance(settings.max_content_words, settings.adaptive_word_pool, usable_document_count);
-
-    let stats_snapshot = state.stats.snapshot();
-    let estimated_cost_per_batch = estimated_batch_cost(&settings, &stats_snapshot);
-    let cost_estimate_uses_real_data = stats_snapshot.analyze_requests > 0 && stats_snapshot.llm_prompt_tokens > 0;
 
     let detect_aggregator_pages = matches!(settings.near_duplicate_detection.as_str(), "llm" | "both");
     let schema_preview = crate::prompt::preview_schema(&settings.document_types, detect_aggregator_pages);
@@ -1379,6 +1568,8 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "link_density_threshold": settings.link_density_threshold,
         "allowed_languages": settings.allowed_languages.join(", "),
         "max_content_words": settings.max_content_words,
+        "min_content_words": settings.min_content_words,
+        "env_min_content_words": state.config.crawler.min_content_words,
         "oversized_action_is_truncate": settings.oversized_document_action == "truncate",
         "priority_seed_mode_is_off": settings.priority_seed_mode == "off",
         "priority_seed_mode_is_seed_only": settings.priority_seed_mode == "seed_only",
@@ -1408,10 +1599,6 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "batch_processing_enabled": settings.batch_processing_enabled,
         "batch_size": settings.batch_size,
         "batch_timeout_hours": settings.batch_timeout_hours,
-        "llm_price_per_million_input_tokens": settings.llm_price_per_million_input_tokens,
-        "llm_price_per_million_output_tokens": settings.llm_price_per_million_output_tokens,
-        "estimated_cost_per_batch": estimated_cost_per_batch,
-        "cost_estimate_uses_real_data": cost_estimate_uses_real_data,
         "schema_preview": schema_preview,
         "instructions_preview": instructions_preview,
         "llm_backend": format!("{:?}", state.config.llm.backend_type),
@@ -1554,6 +1741,8 @@ pub struct CrawlerSettingsForm {
     pub allowed_languages: String,
     pub max_content_words: usize,
     #[serde(default)]
+    pub min_content_words: usize,
+    #[serde(default)]
     pub oversized_document_action: String,
     #[serde(default)]
     pub priority_seed_mode: String,
@@ -1574,10 +1763,6 @@ pub struct CrawlerSettingsForm {
     pub batch_size: usize,
     #[serde(default)]
     pub batch_timeout_hours: u64,
-    #[serde(default)]
-    pub llm_price_per_million_input_tokens: f64,
-    #[serde(default)]
-    pub llm_price_per_million_output_tokens: f64,
     #[serde(default)]
     pub llm_prompt_caching_enabled: bool,
 }
@@ -1612,6 +1797,7 @@ pub async fn update_crawler_settings_handler(
             .filter(|s| !s.is_empty())
             .collect();
         settings.max_content_words = form.max_content_words;
+        settings.min_content_words = form.min_content_words;
         settings.oversized_document_action = if form.oversized_document_action == "truncate" {
             "truncate".to_string()
         } else {
@@ -1667,8 +1853,6 @@ pub async fn update_crawler_settings_handler(
         settings.batch_processing_enabled = form.batch_processing_enabled;
         settings.batch_size = form.batch_size.max(1);
         settings.batch_timeout_hours = form.batch_timeout_hours.max(1);
-        settings.llm_price_per_million_input_tokens = form.llm_price_per_million_input_tokens.max(0.0);
-        settings.llm_price_per_million_output_tokens = form.llm_price_per_million_output_tokens.max(0.0);
         settings.llm_prompt_caching_enabled = form.llm_prompt_caching_enabled;
 
         if let Err(e) = db.save_settings(&settings).await {
@@ -1678,7 +1862,7 @@ pub async fn update_crawler_settings_handler(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, max_queue_size={}, max_queue_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, link_density_threshold={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, non_html_extensions={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
+                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, max_queue_size={}, max_queue_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, link_density_threshold={}, allowed_languages={:?}, max_content_words={}, min_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, non_html_extensions={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
                     settings.max_concurrent_domains,
                     settings.crawl_interval_secs,
                     settings.max_indexed_pages,
@@ -1691,6 +1875,7 @@ pub async fn update_crawler_settings_handler(
                     settings.link_density_threshold,
                     settings.allowed_languages,
                     settings.max_content_words,
+                    settings.min_content_words,
                     settings.oversized_document_action,
                     settings.max_content_words_mode,
                     settings.priority_seed_mode,
