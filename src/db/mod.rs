@@ -1971,10 +1971,16 @@ impl Store {
             }
 
             if let Some(analysis) = &row.analysis {
-                if let Some(lang) = &analysis.language {
-                    *language_counts.entry(lang.to_lowercase()).or_insert(0) += 1;
-                }
+                // Indexed-only, same convention as `type_counts`/`topic_counts`
+                // just above and the "(indexed pages)" headings the admin
+                // template already uses for both - counting `link_only`
+                // pages here too used to make a working `allowed_languages`
+                // filter look broken, since a correctly-excluded non-English
+                // page still showed up in this breakdown.
                 if is_indexed {
+                    if let Some(lang) = &analysis.language {
+                        *language_counts.entry(lang.to_lowercase()).or_insert(0) += 1;
+                    }
                     quality_totals.push(analysis.quality.total());
 
                     if row.fetched_at < stale_cutoff {
