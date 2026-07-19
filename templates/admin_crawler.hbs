@@ -298,7 +298,18 @@
             <label class="form-check-label hero-tagline small" for="word-cap-mode-adaptive">Adaptive</label>
           </div>
           {{#if max_content_words_mode_is_adaptive}}
-            <p class="hero-tagline small mb-0">Current pool: {{adaptive_word_pool}} words</p>
+            {{#if adaptive_pool_is_active}}
+              <p class="hero-tagline small mb-0">
+                Current allowance per page: <strong>{{effective_word_allowance}}</strong> words
+                ({{max_content_words}} nominal + {{adaptive_word_pool}} pool)
+              </p>
+            {{else}}
+              <p class="hero-tagline small mb-0">
+                Pool not active yet ({{usable_document_count}} / {{adaptive_min_indexed_pages}} usable pages
+                indexed) - current allowance is just {{max_content_words}} nominal, same as Fixed mode.
+                Banked pool so far: {{adaptive_word_pool}} words.
+              </p>
+            {{/if}}
           {{/if}}
         </div>
       </div>

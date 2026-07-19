@@ -982,6 +982,19 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         Vec::new()
     };
 
+    // Only relevant to "adaptive" word-cap mode - the pool alone (shown
+    // separately below) isn't the actual per-page allowance a crawl tick
+    // uses; nominal + pool is, and that sum isn't obvious without doing the
+    // arithmetic yourself (a page can be deferred for exceeding this exact
+    // number, so it's worth showing outright rather than implied).
+    let usable_document_count = if let Some(db) = &state.db {
+        db.count_usable().await.unwrap_or(0)
+    } else {
+        0
+    };
+    let effective_word_allowance =
+        pipeline::adaptive_allowance(settings.max_content_words, settings.adaptive_word_pool, usable_document_count);
+
     let estimated_cost_per_batch = estimated_batch_cost(&settings);
 
     let detect_aggregator_pages = matches!(settings.near_duplicate_detection.as_str(), "llm" | "both");
@@ -1034,6 +1047,10 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "max_content_words_mode_is_adaptive": settings.max_content_words_mode == "adaptive",
         "max_content_words_mode_is_fixed": settings.max_content_words_mode != "off" && settings.max_content_words_mode != "adaptive",
         "adaptive_word_pool": format!("{:.0}", settings.adaptive_word_pool),
+        "effective_word_allowance": effective_word_allowance,
+        "adaptive_pool_is_active": usable_document_count >= pipeline::ADAPTIVE_MIN_INDEXED_PAGES,
+        "adaptive_min_indexed_pages": pipeline::ADAPTIVE_MIN_INDEXED_PAGES,
+        "usable_document_count": usable_document_count,
         "batch_processing_enabled": settings.batch_processing_enabled,
         "batch_size": settings.batch_size,
         "batch_timeout_hours": settings.batch_timeout_hours,

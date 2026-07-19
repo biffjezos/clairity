@@ -248,10 +248,19 @@
           <li><strong>Adaptive</strong> — a pooled budget: a shorter-than-average page's unused
             allowance carries over to a later, longer one, so the corpus's long-run average stays near
             the target without rejecting every long article outright. Only active once at least 100
-            pages are indexed; before that it behaves like Fixed, since there's too little data to hand
-            out a bonus safely. A page that doesn't fit even the pooled allowance is deferred — requeued
-            for a later tick once the pool has recovered — rather than skipped or truncated. Current pool
-            size is shown next to the radio buttons while this mode is active.</li>
+            usable pages are indexed; before that it behaves like Fixed, since there's too little data
+            to hand out a bonus safely. A page's real allowance is <strong>nominal + pool</strong>, not
+            the pool alone — the admin page shows this sum directly ("current allowance per page") once
+            active, rather than just the pool addend, since a page gets deferred for exceeding that
+            <em>sum</em>, not the pool by itself. The pool is capped at 10× the nominal value, so on a
+            corpus whose real pages run consistently shorter than the configured nominal, the pool climbs
+            to that ceiling almost immediately and stays pinned there — at that point the effective
+            allowance is nominal + (10 × nominal), meaning the cap is doing essentially nothing in
+            practice. If the pool is permanently maxed out, lower <a href="#fetching-max-content-words">max
+            content words</a> closer to your corpus's real average so the pool has genuine give-and-take
+            instead of sitting pinned at its ceiling. A page that doesn't fit even nominal + pool is
+            deferred — requeued for a later tick once the pool has recovered — rather than skipped or
+            truncated.</li>
         </ul>
 
         <h6 id="crawler-priority-seeding" class="mt-3">Priority indexing for new seeds</h6>
