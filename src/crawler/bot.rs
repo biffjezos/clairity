@@ -422,7 +422,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     // that. Every other path below (thin content, oversized, batch-queued,
     // synchronously analyzed) shares this one call instead of each having
     // its own.
-    distribute_links(state, &url, &fetched.links.internal, &fetched.links.external, from_priority, &settings);
+    distribute_links(state, db, &url, &fetched.links.internal, &fetched.links.external, from_priority, &settings).await;
 
     let document = Document {
         text: fetched.content,
@@ -717,8 +717,9 @@ async fn finish_page(
 /// as well would violate the promise that the regular queue's contents and
 /// order are never touched by a priority crawl in progress. Everything
 /// else goes into the regular queue exactly as it always has.
-fn distribute_links(
+async fn distribute_links(
     state: &SharedState,
+    db: &Store,
     url: &str,
     internal: &[String],
     external: &[String],
@@ -759,6 +760,16 @@ fn distribute_links(
             ));
         }
         state.events.push(url, "links dropped: queue limits", Some(detail.join(", ")));
+    }
+    // A queue-full drop would otherwise vanish with no trace and no dedup -
+    // store a link_only stub for each one so it's at least findable/known,
+    // even though there's no room to actively crawl it right now (see
+    // `Store::store_link_stub_if_new`). Best-effort: a failure here doesn't
+    // affect the crawl itself, so it's logged, not propagated.
+    for dropped_url in &report.dropped_queue_full_urls {
+        if let Err(e) = db.store_link_stub_if_new(dropped_url).await {
+            tracing::warn!("Failed to store link stub for {}: {}", dropped_url, e);
+        }
     }
 
     if propagate_internal && matches!(scope, CrawlScope::Internal | CrawlScope::Both) {

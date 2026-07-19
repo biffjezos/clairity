@@ -208,7 +208,6 @@ pub fn create_router(state: SharedState) -> Router {
         .route("/admin/settings", axum::routing::get(admin_settings_handler))
         .route("/admin/crawler", axum::routing::get(admin_crawler_handler))
         .route("/admin/search", axum::routing::get(admin_search_handler))
-        .route("/admin/handbook", axum::routing::get(admin_handbook_handler))
         .route("/admin/corpus", axum::routing::get(admin_corpus_handler))
         .route("/admin/corpus/duplicates", axum::routing::get(admin_corpus_duplicates_handler))
         .route("/admin/corpus/query", axum::routing::get(admin_corpus_query_handler))
@@ -313,7 +312,14 @@ pub fn create_router(state: SharedState) -> Router {
             "/admin/login",
             axum::routing::get(admin_login_page_handler).post(admin_login_handler),
         )
-        .route("/admin/logout", axum::routing::get(admin_logout_handler));
+        .route("/admin/logout", axum::routing::get(admin_logout_handler))
+        // The handbook is reference documentation for every admin setting,
+        // not admin-only data (it renders nothing but static text and the
+        // build's git_commit) - kept under the /admin/ path for continuity
+        // with every (?) link that already points at it, but deliberately
+        // public so it's useful to anyone curious about how ranking/
+        // crawling actually works, not just a logged-in admin.
+        .route("/admin/handbook", axum::routing::get(admin_handbook_handler));
 
     api_protected
         .merge(api_public)

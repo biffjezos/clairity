@@ -26,11 +26,18 @@ const MAX_VERIFY_QUEUE_SIZE: usize = 2_000;
 /// were actually added, and (if any) how many were dropped and why - so a
 /// caller can log something the admin will actually see, instead of a
 /// truncation happening in total silence.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnqueueReport {
     pub added: usize,
     /// Dropped because the queue was already at `Settings::max_queue_size`.
     pub dropped_queue_full: usize,
+    /// The specific URLs counted in `dropped_queue_full` - only ever
+    /// populated by `enqueue_links` (empty for `seed`/`force_seed`, which
+    /// have their own `max_size` handling and no caller currently needing
+    /// per-URL granularity there). Lets the caller store a `link_only` stub
+    /// for each one instead of losing it with no trace - see
+    /// `Store::store_link_stub_if_new`.
+    pub dropped_queue_full_urls: Vec<String>,
     /// Dropped because the URL's domain isn't already represented in the
     /// queue and `Settings::max_queue_domains` was already reached - see
     /// that field's doc comment. Always 0 for `seed`/`force_seed` and
@@ -221,11 +228,18 @@ impl CrawlQueue {
         let mut report = EnqueueReport::default();
 
         for url in candidates {
-            if todo.len() >= max_size.max(1) {
-                report.dropped_queue_full += 1;
+            // Checked before the queue-full gate below (reordered from a
+            // version that checked queue-full first): a URL that's already
+            // seen or already queued was never going to be added regardless
+            // of capacity, so counting it as "dropped for queue full" - and,
+            // worse, writing it a stub as if it were genuinely lost - would
+            // be wrong on both counts.
+            if seen.contains_key(url) || already_queued.contains(url) {
                 continue;
             }
-            if seen.contains_key(url) || already_queued.contains(url) {
+            if todo.len() >= max_size.max(1) {
+                report.dropped_queue_full += 1;
+                report.dropped_queue_full_urls.push(url.clone());
                 continue;
             }
             if max_domains > 0 {
@@ -770,6 +784,35 @@ mod tests {
         assert_eq!(report.dropped_queue_full, 1);
         assert_eq!(report.dropped_domain_cap, 0);
         assert_eq!(queue.queue_len(), 2);
+    }
+
+    #[test]
+    fn enqueue_links_collects_the_urls_dropped_for_queue_full() {
+        let queue = CrawlQueue::new();
+        let internal = strings(&["https://a.com/1", "https://a.com/2", "https://a.com/3"]);
+
+        let report = queue.enqueue_links(&internal, &[], CrawlScope::Internal, 2, 0);
+        assert_eq!(report.dropped_queue_full_urls, vec!["https://a.com/3".to_string()]);
+    }
+
+    #[test]
+    fn enqueue_links_does_not_count_an_already_queued_duplicate_as_a_queue_full_drop() {
+        let queue = CrawlQueue::new();
+        // Queue is already exactly at the cap with a.com/1 - re-offering it
+        // alongside a genuinely new URL should not count a.com/1 as a
+        // queue-full drop (it was never going to be added either way,
+        // regardless of capacity), only the new one.
+        queue.enqueue_links(&strings(&["https://a.com/1"]), &[], CrawlScope::Internal, 1, 0);
+
+        let report = queue.enqueue_links(
+            &strings(&["https://a.com/1", "https://b.com/1"]),
+            &[],
+            CrawlScope::Internal,
+            1,
+            0,
+        );
+        assert_eq!(report.dropped_queue_full, 1);
+        assert_eq!(report.dropped_queue_full_urls, vec!["https://b.com/1".to_string()]);
     }
 
     #[test]

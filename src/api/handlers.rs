@@ -679,13 +679,23 @@ pub async fn analyze_handler(
     if state.config.crawler.enabled {
         if let Some(url) = &request.document.url {
             state.crawl_queue.mark_seen(url);
-            state.crawl_queue.enqueue_links(
+            let report = state.crawl_queue.enqueue_links(
                 &internal_links,
                 &external_links,
                 state.config.crawler.scope,
                 settings.max_queue_size,
                 settings.max_queue_domains,
             );
+            // Same reasoning as the crawler's own distribute_links: a
+            // queue-full drop would otherwise vanish with no trace and no
+            // dedup - store a link_only stub for each one instead.
+            if let Some(db) = &state.db {
+                for dropped_url in &report.dropped_queue_full_urls {
+                    if let Err(e) = db.store_link_stub_if_new(dropped_url).await {
+                        eprintln!("Failed to store link stub for {}: {}", dropped_url, e);
+                    }
+                }
+            }
         }
     }
 

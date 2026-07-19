@@ -108,21 +108,6 @@ work. Highest-value-at-risk data in the whole in-memory-state set (see
 have the same non-persistence tradeoff but hold less unrecoverable value
 per entry).
 
-## Queue-full link drops leave no trace
-
-`CrawlQueue::enqueue_links` (`src/crawler/mod.rs`), when the queue is
-already at `max_queue_size`, just does `report.dropped_queue_full += 1;
-continue;` — the URL is discarded completely. Unlike every other "skip"
-path in this codebase (thin content, link-heavy content, non-English),
-nothing gets written to the DB and the URL isn't added to `seen` either.
-Two consequences: the link is permanently lost with no record it was ever
-discovered, and it isn't deduped — if another page links to the same URL
-later, it can be dropped again, silently, every time. Proposed fix: give a
-queue-full drop the same `link_only` DB record every other skip path
-already gets (see `store_pre_analysis_link_only` in `src/crawler/bot.rs`
-for the existing pattern), so the link survives (as a stub) even when
-there's no room to actively crawl it right now.
-
 ## Document date/era extraction + recency ranking
 
 Real example: an indexed article titled "Is the Bush Administration
@@ -197,33 +182,78 @@ Needs either the user to paste the relevant HTML snippet, or some other
 way to inspect the page, before either candidate fix can be implemented
 correctly instead of guessed at.
 
-## Hygiene / process
+## LLM-driven settings advisor
 
-- **Escape live-log event fields before `innerHTML` insertion.**
-  `admin.hbs`'s `EventSource.onmessage` builds `innerHTML` via raw string
-  concatenation, not `textContent`. Today's fields are mostly numeric/URL
-  values, but new `detail` strings get added freely (robots.txt status,
-  cache-limit reasons, resume diagnostics, link-density ratios) and
-  nothing currently stops a future one from embedding text that renders
-  as HTML in the admin's own browser.
-- **Add minimal CI.** No GitHub Actions (or equivalent) on this repo —
-  confirmed empty `get_check_runs` on every PR this entire project. A
-  direct push or a future contributor could land a broken build with
-  nothing catching it before `dev` auto-deploys. Proposed: a workflow
-  running `cargo build && cargo test` on every PR.
-- **Split `/admin/corpus`'s language breakdown into usable-vs-total.**
-  `Store::corpus_stats`'s `by_language` counts every stored document
-  (`raw.find(doc! {})`, no status filter), including `link_only` pages —
-  so a non-English page correctly excluded from search by
-  `allowed_languages` still shows up in that breakdown, which reads as
-  "the language filter isn't working" even when it is. Small, isolated
-  fix; offered but not yet confirmed/built.
-- **Make the non-HTML resource MIME filter admin-configurable.**
-  `preprocessing::links::NON_HTML_EXTENSIONS` is a hardcoded list (added
-  this session to stop PDFs/images/etc. from being queued and analyzed).
-  Correct as a baseline, but not currently exposed as a setting — if a
-  real PDF-extraction feature is ever built, there's no toggle to allow
-  that resource type back in without a code change.
+Idea: with ~90 settings across `/admin/crawler` and `/admin/search`
+(itself flagged in the "Settings UX overhaul" item above), have an LLM
+call analyze current operational stats and propose concrete setting
+changes, reviewed as an old/new diff before an admin applies them with
+one click - never auto-applied. Two distinct use cases raised, not
+necessarily one mechanism:
+
+- **Crawler tuning**: feed it live operational signals (batch
+  pending/in-flight counts, queue lengths, drop rates, adaptive word
+  pool state, cost-per-page) and ask it to suggest concrete setting
+  changes (e.g. `max_concurrent_domains`, `batch_size`,
+  `max_queue_size`) to address whatever looks constrained.
+- **Search-quality tuning**: harder, needs an actual evaluation loop, not
+  just a stats dump. Sketch: pull the current top types/topics, have the
+  LLM compose a handful of realistic queries against them, run those
+  queries through the real search path, have the LLM judge whether the
+  results look right, then propose either ranking-weight adjustments or
+  corpus gaps to fill (or domains to drop) based on what it saw.
+
+**Shared mechanism, once both are worked out**: bundle the relevant
+settings subset into a prompt with the stats/eval context, ask for a
+JSON object of proposed new values back, render an old-vs-new diff on an
+admin page, apply only on explicit confirm.
+
+**Open questions, not decided**:
+- Which settings are even eligible for the LLM to touch - all of them,
+  or a curated allow-list? (Almost certainly not ones with safety
+  implications like `max_indexed_pages` or exclusion patterns, without
+  more thought.)
+- Cost: this is an extra LLM call (or several, for the query-and-judge
+  loop) on top of the existing analysis/embedding calls - how often
+  would this realistically run, and does it need its own rate limit or
+  cooldown?
+- What's actually sent as "current statistics" - needs a concrete list,
+  not just "the stats," especially for the crawler-tuning half.
+- The search-quality half's query-and-judge loop is real, unbuilt
+  machinery (compose queries → run them → have the LLM evaluate its own
+  search results) - significantly more work than the crawler-tuning half
+  alone. Could ship as two separate features on two different timelines
+  rather than one.
+
+Not started - raised as an idea, needs a real design pass before
+building either half.
+
+## Paid-tier: on-demand article summarization
+
+Idea: for paid customers, a button on a search result that sends the
+article for LLM summarization on demand ("click instead of reading the
+whole thing") and returns the summary inline, rather than relying on the
+summary already generated at index time.
+
+**Blocking gap, not yet resolved**: there is currently no concept of a
+"paid customer" anywhere in this codebase - `Settings.api_auth_enabled`/
+access tokens (see `src/admin/mod.rs`) gate API quota, not payment tiers,
+and there's no billing integration at all. This feature can't be scoped
+concretely until that distinction exists (a new user/tier model, or at
+minimum a new token flag) - a real prerequisite, not just a detail to
+fill in later.
+
+Also open: is this meant to produce a *different* summary than the one
+already stored from indexing (e.g. more detail, request-time freshness,
+answering a specific question about the article), or literally the same
+summary already sitting in `DocumentAnalysis.summary` re-served behind a
+paywall? If the latter, no new LLM call is needed at all - just gating an
+existing field. If the former, this is a real on-demand `/api/analyze`-
+style call per click, with its own cost/latency/rate-limit questions
+(same category of concern as the settings-advisor idea above).
+
+Not started - needs the payment-tier question answered before this can
+be scoped as an actual implementation plan.
 
 ## Deferred design questions (from the numbered task list)
 

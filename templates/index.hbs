@@ -107,6 +107,13 @@
                                 aria-label="Show more detail badges" title="Show more">▾</button>
                       {{/if}}
                     </div>
+                    {{#if this.admin_score}}
+                      <div class="mb-2" title="Admin-only - never shown to a regular visitor">
+                        <span class="badge badge-confidence me-1">relevance {{this.admin_score.relevance}}</span>
+                        <span class="badge badge-confidence me-1">quality {{this.admin_score.quality}}</span>
+                        <span class="badge badge-confidence me-1">overall {{this.admin_score.overall}}</span>
+                      </div>
+                    {{/if}}
                     {{#if ../has_expandable_badges}}
                       <div class="mb-2 quality-row" id="quality-{{@index}}">
                         {{#if ../show_badge_qualities}}
