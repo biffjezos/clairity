@@ -631,9 +631,14 @@ pub struct Settings {
     /// added to that queue - whatever's already pending in it still gets
     /// processed before the regular queue resumes.
     ///
-    /// Respects `crawler_paused` same as the regular queue - see that
-    /// field's doc comment. A seed added while the crawler is paused sits
-    /// in this queue but doesn't get crawled until resumed; once resumed it
+    /// Respects `crawler_paused` and `max_indexed_pages` same as the
+    /// regular queue - a seed added while paused, or while already at the
+    /// index cap, sits in this queue without being crawled until whichever
+    /// condition cleared. Both used to be bypassed here deliberately ("a
+    /// prioritized seed should finish no matter what"), which let a broad
+    /// propagation mode (`"seed_and_all_links"`) index arbitrarily far past
+    /// a configured `max_indexed_pages` with no ceiling at all - a real,
+    /// costly bug, not a feature. Once either condition clears, this queue
     /// still drains completely before the regular queue is touched, exactly
     /// as described above.
     pub priority_seed_mode: String,

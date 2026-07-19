@@ -152,7 +152,17 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
         "usable_document_count": usable_document_count,
         "count_usable_only": count_usable_only,
         "crawler_enabled": state.config.crawler.enabled,
-        "crawler_paused": state.crawl_queue.is_paused() || state.crawl_queue.is_at_index_limit(),
+        // Deliberately just `is_paused()`, not OR'd with `is_at_index_limit()` -
+        // this field alone decides which button the template shows
+        // (Pause vs. Resume). Conflating the two meant that whenever the
+        // crawler was blocked by the index cap (a transient, self-clearing
+        // condition, not an admin's deliberate choice), the template only
+        // ever rendered "Resume crawler" - the "Pause crawler" button
+        // never appeared at all, so there was no way to actually engage
+        // the real pause flag. The two conditions are surfaced as separate
+        // fields; `admin.hbs` already combines them correctly for the
+        // status *text* (checks `crawler_at_index_limit` first).
+        "crawler_paused": state.crawl_queue.is_paused(),
         "crawler_at_index_limit": state.crawl_queue.is_at_index_limit(),
         "crawler_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
         "queue_len": state.crawl_queue.queue_len(),
