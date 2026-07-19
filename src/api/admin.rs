@@ -915,6 +915,7 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
     let data = serde_json::json!({
         "db_configured": state.db.is_some(),
         "max_concurrent_domains": settings.max_concurrent_domains,
+        "crawl_interval_secs": settings.crawl_interval_secs,
         "random_order": settings.random_order,
         "require_title": settings.require_title,
         "count_usable_only": settings.count_usable_only,
@@ -1069,6 +1070,8 @@ pub async fn admin_search_handler(State(state): State<SharedState>) -> impl Into
 pub struct CrawlerSettingsForm {
     pub max_concurrent_domains: usize,
     #[serde(default)]
+    pub crawl_interval_secs: u64,
+    #[serde(default)]
     pub random_order: bool,
     #[serde(default)]
     pub require_title: bool,
@@ -1120,6 +1123,7 @@ pub async fn update_crawler_settings_handler(
         let mut settings = db.load_settings().await.unwrap_or_default();
 
         settings.max_concurrent_domains = form.max_concurrent_domains.max(1);
+        settings.crawl_interval_secs = form.crawl_interval_secs;
         settings.random_order = form.random_order;
         settings.require_title = form.require_title;
         settings.count_usable_only = form.count_usable_only;
@@ -1188,8 +1192,9 @@ pub async fn update_crawler_settings_handler(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
+                    "max_concurrent_domains={}, crawl_interval_secs={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
                     settings.max_concurrent_domains,
+                    settings.crawl_interval_secs,
                     settings.random_order,
                     settings.require_title,
                     settings.count_usable_only,

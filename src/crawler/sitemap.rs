@@ -74,8 +74,18 @@ impl SitemapCache {
         let host = parsed.host_str()?;
         let origin = format!("{}://{}", parsed.scheme(), host);
 
-        if self.cache.lock().unwrap().contains_key(&origin) {
-            return None;
+        {
+            let mut cache = self.cache.lock().unwrap();
+            if cache.contains_key(&origin) {
+                return None;
+            }
+            // Reserve this origin immediately, before the network round-trip
+            // below - otherwise several concurrent same-domain crawls (see
+            // `CrawlQueue::dequeue_batch_distinct_domains`'s same-domain
+            // fill) can all pass the check above while the first fetch is
+            // still in flight, and each redundantly fetch sitemap.xml for a
+            // domain that's only supposed to ever be checked once.
+            cache.insert(origin.clone(), Vec::new());
         }
 
         let urls = self.fetch_and_parse(&origin).await;

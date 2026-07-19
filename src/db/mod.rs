@@ -264,9 +264,21 @@ pub struct Settings {
     /// How many distinct domains the crawler bot may process concurrently
     /// per tick. 1 (the default) reproduces the original behavior - one
     /// URL, whichever domain it's from, per tick. N > 1 lets up to N
-    /// different domains be crawled in the same tick, each still touched
-    /// at most once per tick (i.e. at most once per CRAWL_INTERVAL_SECS).
+    /// pages be fetched concurrently each tick - preferring distinct
+    /// domains, but filling remaining slots with more URLs from an
+    /// already-picked domain if there aren't enough distinct ones queued
+    /// (see `CrawlQueue::dequeue_batch_distinct_domains`), so a
+    /// single-site deep crawl still gets full concurrency.
     pub max_concurrent_domains: usize,
+    /// Seconds to wait between crawl ticks. `0` (the default) means "not
+    /// overridden here" - falls back to the `CRAWL_INTERVAL_SECS` env var
+    /// (which needs a redeploy to change). Any value > 0 overrides it live,
+    /// no redeploy needed - clamped to a 1s minimum so this can never
+    /// produce a busy-loop. Lowering this raises fetch frequency against
+    /// whatever domains are queued, which raises the odds of a 429 from a
+    /// site that rate-limits aggressively, especially with `random_order`
+    /// off (same domain hit in the same relative order every tick).
+    pub crawl_interval_secs: u64,
     /// When true, which URL(s) get dequeued each tick is chosen at random
     /// (per domain) rather than strict FIFO order. The queue's own order
     /// is never touched either way - this only changes *which* entry gets
@@ -741,6 +753,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             max_concurrent_domains: 1,
+            crawl_interval_secs: 0,
             random_order: false,
             require_title: true,
             count_usable_only: false,
@@ -940,6 +953,10 @@ impl Store {
                 .get_i64("max_concurrent_domains")
                 .unwrap_or(defaults.max_concurrent_domains as i64)
                 .max(1) as usize,
+            crawl_interval_secs: doc
+                .get_i64("crawl_interval_secs")
+                .unwrap_or(defaults.crawl_interval_secs as i64)
+                .max(0) as u64,
             random_order: doc.get_bool("random_order").unwrap_or(defaults.random_order),
             require_title: doc.get_bool("require_title").unwrap_or(defaults.require_title),
             count_usable_only: doc
@@ -1094,6 +1111,7 @@ impl Store {
                 doc! { "_id": SETTINGS_DOC_ID },
                 doc! { "$set": {
                     "max_concurrent_domains": settings.max_concurrent_domains as i64,
+                    "crawl_interval_secs": settings.crawl_interval_secs as i64,
                     "random_order": settings.random_order,
                     "require_title": settings.require_title,
                     "count_usable_only": settings.count_usable_only,

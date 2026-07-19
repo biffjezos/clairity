@@ -88,12 +88,23 @@
 
         <h6 id="crawler-concurrency" class="mt-3">Concurrent indexing threads</h6>
         <p class="hero-tagline small">
-          1 (default) = one URL per tick, original behavior. Higher = that many pages (each from a
-          different domain) fetched and processed concurrently each tick, each still touched at most
-          once per tick. Each concurrent thread independently checks batch processing below: if it's
-          enabled, the thread hands its page to the shared batch buffer instead of calling the LLM
-          directly; if disabled, it analyzes immediately after pre-processing, same as before this
-          setting existed.
+          1 (default) = one URL per tick, original behavior. Higher = that many pages fetched and
+          processed concurrently each tick, each still touched at most once per tick. Prefers spreading
+          across distinct domains first, but fills any remaining slots with more URLs from an
+          already-picked domain if there aren't enough distinct ones queued - a single-site deep crawl
+          still gets the full configured concurrency, not just one page per tick. Each concurrent thread
+          independently checks batch processing below: if it's enabled, the thread hands its page to the
+          shared batch buffer instead of calling the LLM directly; if disabled, it analyzes immediately
+          after pre-processing, same as before this setting existed.
+        </p>
+
+        <h6 id="crawler-interval" class="mt-3">Seconds between crawl ticks</h6>
+        <p class="hero-tagline small">
+          0 (default) = not overridden here, uses the <code>CRAWL_INTERVAL_SECS</code> env var (needs a
+          redeploy to change). Any value above 0 overrides it live - takes effect starting the next tick,
+          no redeploy needed. Lower means more frequent fetches against whatever's queued; if a domain
+          rate-limits aggressively, a shorter interval combined with "random order" off (so the same
+          domain gets hit in the same relative position every tick) raises the odds of a 429.
         </p>
 
         <h6 id="crawler-languages" class="mt-3">Allowed languages</h6>

@@ -77,6 +77,15 @@
                      class="form-control form-control-sm" placeholder="e.g. en, de"
                      value="{{allowed_languages}}">
             </div>
+            <div class="col-md-6">
+              <label for="crawl-interval-secs" class="form-label hero-tagline small mb-1">
+                Seconds between crawl ticks <a href="/admin/handbook#crawler-interval" class="text-muted">(?)</a>
+              </label>
+              <input type="number" min="0" step="1" id="crawl-interval-secs"
+                     name="crawl_interval_secs" class="form-control form-control-sm"
+                     placeholder="0 = use CRAWL_INTERVAL_SECS"
+                     value="{{crawl_interval_secs}}">
+            </div>
           </div>
 
           <hr class="my-3">
