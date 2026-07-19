@@ -30,10 +30,16 @@ pub async fn health_handler() -> impl IntoResponse {
 /// it's possible to verify the bot is actually doing something instead of
 /// guessing from the outside.
 pub async fn crawler_status_handler(State(state): State<SharedState>) -> impl IntoResponse {
-    let indexed_count = if let Some(db) = &state.db {
-        db.count().await.ok()
+    let (indexed_count, max_indexed_pages) = if let Some(db) = &state.db {
+        let settings = db.load_settings().await.unwrap_or_default();
+        let max_indexed_pages = if settings.max_indexed_pages > 0 {
+            settings.max_indexed_pages
+        } else {
+            state.config.crawler.max_indexed_pages
+        };
+        (db.count().await.ok(), max_indexed_pages)
     } else {
-        None
+        (None, state.config.crawler.max_indexed_pages)
     };
 
     (
@@ -44,7 +50,7 @@ pub async fn crawler_status_handler(State(state): State<SharedState>) -> impl In
             "queue_len": state.crawl_queue.queue_len(),
             "seen_len": state.crawl_queue.seen_len(),
             "indexed_count": indexed_count,
-            "max_indexed_pages": state.config.crawler.max_indexed_pages,
+            "max_indexed_pages": max_indexed_pages,
             "scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
             "interval_secs": state.config.crawler.interval_secs,
         })),
@@ -575,6 +581,7 @@ pub async fn analyze_handler(
     {
         Ok(outcome) => {
             state.stats.record_llm_usage(outcome.usage.as_ref());
+            state.stats.words_analyzed.fetch_add(word_count as u64, Ordering::Relaxed);
             outcome
         }
         Err(e) => {

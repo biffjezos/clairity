@@ -107,6 +107,14 @@
           domain gets hit in the same relative position every tick) raises the odds of a 429.
         </p>
 
+        <h6 id="crawler-max-indexed-pages" class="mt-3">Max indexed pages</h6>
+        <p class="hero-tagline small">
+          0 (default) = not overridden here, uses the <code>MAX_INDEXED_PAGES</code> env var (needs a
+          redeploy to change). Any value above 0 overrides it live - the crawler checks this every tick
+          and stops dequeuing new work once the indexed count (see "count usable only" above) reaches it,
+          without touching anything already indexed.
+        </p>
+
         <h6 id="crawler-languages" class="mt-3">Allowed languages</h6>
         <p class="hero-tagline small">
           Empty (default) = no filtering, every language is indexed. Otherwise, a page whose detected
@@ -148,7 +156,11 @@
           losing it. Off (default) analyzes each page synchronously as it's crawled, exactly like before
           this setting existed. The cost estimate uses the max-words setting above as a per-page input
           size assumption and a fixed 500-token assumption for the output, so it's only shown once both
-          a max-words cap and a price are set.
+          a max-words cap and a price are set. When prompt caching (below) is also on, the estimate
+          accounts for it: only the first page in the batch pays full price for the shared
+          schema+instructions prefix, every page after is estimated at the ~10% cache-read rate for that
+          portion - each page's own unique content is still always full price, since that part is never
+          cached.
         </p>
 
         <h6 id="crawler-toggles" class="mt-3">Random order / require title / count usable only / robots.txt</h6>
