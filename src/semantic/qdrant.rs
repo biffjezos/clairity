@@ -266,22 +266,32 @@ impl QdrantStore {
         Err(format!("Qdrant batch delete HTTP {}: {}", status, body))
     }
 
-    /// Delete and recreate the collection, wiping every vector - used by
+    /// Delete every point in the collection, wiping every vector - used by
     /// the admin "wipe index" action to keep Qdrant in sync with MongoDB.
+    /// Deliberately NOT delete-then-recreate-the-collection: that's a
+    /// cluster-management operation requiring "global" API key access on
+    /// Qdrant Cloud (same reasoning as `ensure_collection`'s doc comment),
+    /// which a collection-scoped key can't do - seen in production as a 403
+    /// "Global access is required". Deleting by an empty filter (Qdrant
+    /// treats a filter with no conditions as matching every point) is a
+    /// per-collection points operation instead, so a collection-scoped key
+    /// can do it, and the collection itself never needs recreating.
     pub async fn delete_all(&self) -> Result<(), String> {
         let response = self
             .client
-            .delete(self.collection_url())
+            .post(format!("{}/points/delete?wait=true", self.collection_url()))
             .header("api-key", &self.api_key)
+            .json(&serde_json::json!({ "filter": {} }))
             .send()
             .await
-            .map_err(|e| format!("Qdrant delete-collection request failed: {}", e))?;
-        if !response.status().is_success() && response.status() != reqwest::StatusCode::NOT_FOUND {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(format!("Qdrant delete-collection HTTP {}: {}", status, body));
+            .map_err(|e| format!("Qdrant delete-all-points request failed: {}", e))?;
+
+        if response.status().is_success() {
+            return Ok(());
         }
-        self.ensure_collection().await
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        Err(format!("Qdrant delete-all-points HTTP {}: {}", status, body))
     }
 
     /// Nearest-neighbor search: returns `(url, similarity)` pairs, most
