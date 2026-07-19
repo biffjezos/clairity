@@ -495,16 +495,10 @@ pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl Into
 
     const TOP_DOMAINS: usize = 25;
     const TOP_LANGUAGES: usize = 15;
-    // Unlike domains/languages, types/topics were never capped at all -
-    // by_type/by_topic grew without bound as the LLM assigned more distinct
-    // free-form values over the corpus's lifetime, making these two cards
-    // on /admin/corpus grow indefinitely.
-    const TOP_TYPES: usize = 30;
-    const TOP_TOPICS: usize = 30;
     const STALE_DAYS: i64 = 30;
 
     let stats = db
-        .corpus_stats(TOP_DOMAINS, TOP_LANGUAGES, TOP_TYPES, TOP_TOPICS, STALE_DAYS)
+        .corpus_stats(TOP_DOMAINS, TOP_LANGUAGES, STALE_DAYS)
         .await
         .unwrap_or(crate::db::CorpusStats {
             total: 0,

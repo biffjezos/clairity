@@ -1955,8 +1955,6 @@ impl Store {
         &self,
         top_domains: usize,
         top_languages: usize,
-        top_types: usize,
-        top_topics: usize,
         stale_days: i64,
     ) -> Result<CorpusStats, String> {
         #[derive(Deserialize)]
@@ -2110,13 +2108,16 @@ impl Store {
         by_language.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         by_language.truncate(top_languages);
 
+        // Deliberately unbounded, unlike by_domain/by_language above - an
+        // admin genuinely wants to see the full type/topic breakdown, not a
+        // top-N sample of it. The card that renders this scrolls within a
+        // fixed height instead (see .admin-kv in style.scss) rather than
+        // the data itself being cut.
         let mut by_type: Vec<(String, u64)> = type_counts.into_iter().collect();
         by_type.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        by_type.truncate(top_types);
 
         let mut by_topic: Vec<(String, u64)> = topic_counts.into_iter().collect();
         by_topic.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        by_topic.truncate(top_topics);
 
         let word_count_stats = if word_counts.is_empty() {
             None
