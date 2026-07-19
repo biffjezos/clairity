@@ -1616,6 +1616,31 @@ impl Store {
         Ok(urls)
     }
 
+    /// Free-form filtered listing for `/admin/corpus/query` - `filter` is an
+    /// arbitrary Mongo query document built from admin-submitted per-field
+    /// criteria (see `admin::build_corpus_query_filter`), not user input
+    /// passed straight through. Same shape as `list_pages`, just with a
+    /// caller-supplied filter instead of the fixed `doc! {}`.
+    pub async fn query_pages(&self, filter: mongodb::bson::Document, limit: i64) -> Result<Vec<StoredPage>, String> {
+        let mut cursor = self
+            .pages
+            .find(filter)
+            .sort(doc! { "fetched_at": -1 })
+            .limit(limit)
+            .await
+            .map_err(|e| format!("Failed to query pages: {}", e))?;
+
+        let mut results = Vec::new();
+        while let Some(page) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read query results: {}", e))?
+        {
+            results.push(page);
+        }
+        Ok(results)
+    }
+
     pub async fn list_pages(&self, limit: i64, skip: u64) -> Result<Vec<StoredPage>, String> {
         let mut cursor = self
             .pages

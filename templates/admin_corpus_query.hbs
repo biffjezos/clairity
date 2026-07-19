@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clairity — Admin Corpus Query</title>
+  <link href="/static/bootstrap.min.css?v={{git_commit}}" rel="stylesheet">
+  <link href="/static/style.css?v={{git_commit}}" rel="stylesheet">
+</head>
+<body class="d-flex flex-column min-vh-100">
+
+  <header>
+    <nav class="navbar navbar-expand-md">
+      <div class="container">
+        <a class="navbar-brand" href="/">CLAIRITY</a>
+        <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#adminNav"
+                aria-controls="adminNav" aria-expanded="false" aria-label="Toggle navigation">
+          <span class="navbar-toggler-icon"></span>
+        </button>
+        <div class="collapse navbar-collapse" id="adminNav">
+          <ul class="navbar-nav ms-md-auto">
+            <li class="nav-item"><a href="/admin" class="nav-link hero-tagline">overview</a></li>
+            <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawl + index</a></li>
+            <li class="nav-item"><a href="/admin/search" class="nav-link hero-tagline">search</a></li>
+            <li class="nav-item"><a href="/admin/corpus" class="nav-link hero-tagline">corpus</a></li>
+            <li class="nav-item"><a href="/admin/settings/ui" class="nav-link hero-tagline">ui</a></li>
+            <li class="nav-item"><a href="/admin/handbook" class="nav-link hero-tagline">handbook</a></li>
+            <li class="nav-item"><a href="/admin/logout" class="nav-link hero-tagline">log out</a></li>
+          </ul>
+        </div>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container py-4 flex-grow-1">
+
+    <div class="d-flex justify-content-between align-items-center mb-4">
+      <h5 class="mb-0">Corpus — Query <a href="/admin/handbook#corpus-query" class="text-muted">(?)</a></h5>
+      <a href="/admin/corpus" class="hero-tagline small">← back to corpus</a>
+    </div>
+
+    {{#unless db_configured}}
+      <div class="card"><div class="card-body">
+        <p class="hero-tagline mb-0">Database not configured.</p>
+      </div></div>
+    {{else}}
+
+      <p class="hero-tagline small mb-4">
+        Every filled-in filter below is AND-combined - leave a field blank/unset to ignore it. Text
+        fields match as a case-insensitive <strong>contains</strong>, not an exact match; numeric fields
+        take an operator (&lt;, =, &gt;) plus a value; boolean fields are a true/false toggle, left
+        untouched by default (not "either"). Results are capped at {{result_limit}} and sorted newest
+        first. Filter values live in the URL, so a query is bookmarkable/shareable.
+      </p>
+
+      <form method="get" action="/admin/corpus/query">
+        <div class="card mb-4">
+          <div class="card-body">
+            <div class="row g-3">
+              {{#each field_rows}}
+                <div class="col-md-6 col-lg-4">
+                  <label class="form-label hero-tagline small mb-1 d-block">{{this.label}}</label>
+                  {{#if this.is_str}}
+                    <input type="text" name="{{this.key}}" class="form-control form-control-sm"
+                           placeholder="contains…" value="{{this.str_value}}">
+                  {{/if}}
+                  {{#if this.is_num}}
+                    <div class="input-group input-group-sm">
+                      <select name="{{this.key}}_op" class="form-select form-select-sm" style="max-width: 5rem;">
+                        <option value="lt" {{#if this.num_op_is_lt}}selected{{/if}}>&lt;</option>
+                        <option value="eq" {{#unless this.num_op_is_lt}}{{#unless this.num_op_is_gt}}selected{{/unless}}{{/unless}}>=</option>
+                        <option value="gt" {{#if this.num_op_is_gt}}selected{{/if}}>&gt;</option>
+                      </select>
+                      <input type="text" inputmode="decimal" name="{{this.key}}_val"
+                             class="form-control form-control-sm" placeholder="value" value="{{this.num_value}}">
+                    </div>
+                  {{/if}}
+                  {{#if this.is_bool}}
+                    <div>
+                      <input type="radio" class="btn-check" name="{{this.key}}" id="{{this.key}}-true"
+                             value="true" autocomplete="off" {{#if this.bool_is_true}}checked{{/if}}>
+                      <label class="btn btn-outline-secondary btn-sm" for="{{this.key}}-true">True</label>
+
+                      <input type="radio" class="btn-check" name="{{this.key}}" id="{{this.key}}-false"
+                             value="false" autocomplete="off" {{#if this.bool_is_false}}checked{{/if}}>
+                      <label class="btn btn-outline-secondary btn-sm" for="{{this.key}}-false">False</label>
+
+                      <input type="radio" class="btn-check" name="{{this.key}}" id="{{this.key}}-either"
+                             value="" autocomplete="off"
+                             {{#unless this.bool_is_true}}{{#unless this.bool_is_false}}checked{{/unless}}{{/unless}}>
+                      <label class="btn btn-outline-secondary btn-sm" for="{{this.key}}-either">Either</label>
+                    </div>
+                  {{/if}}
+                </div>
+              {{/each}}
+            </div>
+            <div class="mt-3">
+              <button class="btn btn-search btn-sm" type="submit">Run query</button>
+              <a href="/admin/corpus/query" class="btn btn-outline-secondary btn-sm">Clear</a>
+            </div>
+          </div>
+        </div>
+      </form>
+
+      {{#if query_error}}
+        <div class="card"><div class="card-body">
+          <p class="hero-tagline mb-0">Query failed: {{query_error}}</p>
+        </div></div>
+      {{else if has_any_filter}}
+        <div class="card mb-4">
+          <div class="card-body">
+            <h6 class="card-subtitle mb-3">
+              {{result_count}} result(s){{#if hit_limit}} (capped at {{result_limit}} - narrow the filter for more){{/if}}
+            </h6>
+            {{#if results}}
+              <div class="table-responsive">
+                <table class="table table-sm align-middle mb-0">
+                  <thead>
+                    <tr class="hero-tagline small">
+                      <th>URL / title</th>
+                      <th>Status</th>
+                      <th>Type</th>
+                      <th>Topic</th>
+                      <th class="text-end">Words</th>
+                      <th class="text-end">Promotional</th>
+                      <th class="text-end">Quality</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {{#each results}}
+                      <tr>
+                        <td>
+                          <div>{{this.title}}</div>
+                          <div class="result-url"><a href="{{this.url}}" target="_blank" rel="noopener">{{this.url}}</a></div>
+                        </td>
+                        <td>{{this.status}}</td>
+                        <td>{{this.type}}</td>
+                        <td>{{this.topic}}</td>
+                        <td class="text-end">{{this.word_count}}</td>
+                        <td class="text-end">{{this.promotional}}</td>
+                        <td class="text-end">{{this.quality_total}}</td>
+                      </tr>
+                    {{/each}}
+                  </tbody>
+                </table>
+              </div>
+            {{else}}
+              <p class="hero-tagline small mb-0">No documents matched this filter.</p>
+            {{/if}}
+          </div>
+        </div>
+      {{else}}
+        <div class="card"><div class="card-body">
+          <p class="hero-tagline small mb-0">Set at least one filter above and run the query.</p>
+        </div></div>
+      {{/if}}
+
+    {{/unless}}
+
+  </main>
+
+  <footer class="container py-4 text-center small">
+    <p class="mb-0">Clairity — admin corpus query <span class="text-muted">· {{git_commit}}</span></p>
+  </footer>
+
+  <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
+</body>
+</html>
