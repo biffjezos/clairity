@@ -197,34 +197,6 @@ Needs either the user to paste the relevant HTML snippet, or some other
 way to inspect the page, before either candidate fix can be implemented
 correctly instead of guessed at.
 
-## Hygiene / process
-
-- **Escape live-log event fields before `innerHTML` insertion.**
-  `admin.hbs`'s `EventSource.onmessage` builds `innerHTML` via raw string
-  concatenation, not `textContent`. Today's fields are mostly numeric/URL
-  values, but new `detail` strings get added freely (robots.txt status,
-  cache-limit reasons, resume diagnostics, link-density ratios) and
-  nothing currently stops a future one from embedding text that renders
-  as HTML in the admin's own browser.
-- **Add minimal CI.** No GitHub Actions (or equivalent) on this repo —
-  confirmed empty `get_check_runs` on every PR this entire project. A
-  direct push or a future contributor could land a broken build with
-  nothing catching it before `dev` auto-deploys. Proposed: a workflow
-  running `cargo build && cargo test` on every PR.
-- **Split `/admin/corpus`'s language breakdown into usable-vs-total.**
-  `Store::corpus_stats`'s `by_language` counts every stored document
-  (`raw.find(doc! {})`, no status filter), including `link_only` pages —
-  so a non-English page correctly excluded from search by
-  `allowed_languages` still shows up in that breakdown, which reads as
-  "the language filter isn't working" even when it is. Small, isolated
-  fix; offered but not yet confirmed/built.
-- **Make the non-HTML resource MIME filter admin-configurable.**
-  `preprocessing::links::NON_HTML_EXTENSIONS` is a hardcoded list (added
-  this session to stop PDFs/images/etc. from being queued and analyzed).
-  Correct as a baseline, but not currently exposed as a setting — if a
-  real PDF-extraction feature is ever built, there's no toggle to allow
-  that resource type back in without a code change.
-
 ## Deferred design questions (from the numbered task list)
 
 - **Task #35 area, extended**: post-analysis type/topic exclusion — a
