@@ -16,21 +16,27 @@ use std::sync::Mutex;
 
 use crate::config::CrawlScope;
 
-/// Hard cap on the in-memory todo queue, independent of MAX_INDEXED_PAGES.
-/// Protects memory usage if a page links to far more URLs than will ever
-/// realistically be crawled.
-const MAX_QUEUE_SIZE: usize = 10_000;
-
-/// Hard cap on `VerifyQueue`, independent of `MAX_QUEUE_SIZE`. Smaller,
-/// since this only ever protects against a pathological case (nothing
-/// draining it - see `VerifyQueue`'s own doc comment) rather than normal
-/// operation.
+/// Hard cap on `VerifyQueue`, independent of `Settings::max_queue_size`.
+/// Smaller, since this only ever protects against a pathological case
+/// (nothing draining it - see `VerifyQueue`'s own doc comment) rather than
+/// normal operation - not admin-configurable for that reason.
 const MAX_VERIFY_QUEUE_SIZE: usize = 2_000;
 
-/// Hard cap on `PriorityQueue` - as generous as `MAX_QUEUE_SIZE` since a
-/// "finish indexing this whole site" priority crawl can legitimately grow
-/// as large as a normal crawl.
-const MAX_PRIORITY_QUEUE_SIZE: usize = 10_000;
+/// Result of an `enqueue_links`/`seed`/`force_seed` call: how many URLs
+/// were actually added, and (if any) how many were dropped and why - so a
+/// caller can log something the admin will actually see, instead of a
+/// truncation happening in total silence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnqueueReport {
+    pub added: usize,
+    /// Dropped because the queue was already at `Settings::max_queue_size`.
+    pub dropped_queue_full: usize,
+    /// Dropped because the URL's domain isn't already represented in the
+    /// queue and `Settings::max_queue_domains` was already reached - see
+    /// that field's doc comment. Always 0 for `seed`/`force_seed` and
+    /// `PriorityQueue::enqueue`, which deliberately bypass this cap.
+    pub dropped_domain_cap: usize,
+}
 
 /// Whether `url` matches any admin-configured exclusion pattern (simple
 /// case-insensitive substring match against the full URL - deliberately
@@ -91,9 +97,13 @@ pub async fn rebuild_queue_from_index(
                 .filter(|l| !is_excluded(l, &exclusions))
                 .cloned()
                 .collect();
-            state
-                .crawl_queue
-                .enqueue_links(&internal, &external, state.config.crawler.scope);
+            state.crawl_queue.enqueue_links(
+                &internal,
+                &external,
+                state.config.crawler.scope,
+                settings.max_queue_size,
+                settings.max_queue_domains,
+            );
         }
     }
     let queued = state.crawl_queue.queue_len().saturating_sub(before);
@@ -178,9 +188,19 @@ impl CrawlQueue {
         self.seen.lock().unwrap().remove(url);
     }
 
-    /// Queue links for later crawling, respecting `scope` and the bounded
-    /// queue size. Already-seen or already-queued URLs are skipped.
-    pub fn enqueue_links(&self, internal: &[String], external: &[String], scope: CrawlScope) {
+    /// Queue links for later crawling, respecting `scope`, `max_size` (see
+    /// `Settings::max_queue_size`), and `max_domains` (see
+    /// `Settings::max_queue_domains`, `0` = no domain cap). Already-seen or
+    /// already-queued URLs are skipped. Returns a report of what happened,
+    /// not just how many were added - see `EnqueueReport`.
+    pub fn enqueue_links(
+        &self,
+        internal: &[String],
+        external: &[String],
+        scope: CrawlScope,
+        max_size: usize,
+        max_domains: usize,
+    ) -> EnqueueReport {
         let candidates: Vec<&String> = match scope {
             CrawlScope::Internal => internal.iter().collect(),
             CrawlScope::External => external.iter().collect(),
@@ -190,16 +210,38 @@ impl CrawlQueue {
         let mut todo = self.todo.lock().unwrap();
         let seen = self.seen.lock().unwrap();
         let already_queued: HashSet<String> = todo.iter().cloned().collect();
+        let mut existing_hosts: HashSet<String> = if max_domains > 0 {
+            todo.iter()
+                .filter_map(|u| url::Url::parse(u).ok().and_then(|p| p.host_str().map(str::to_string)))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        let mut report = EnqueueReport::default();
 
         for url in candidates {
-            if todo.len() >= MAX_QUEUE_SIZE {
-                break;
+            if todo.len() >= max_size.max(1) {
+                report.dropped_queue_full += 1;
+                continue;
             }
             if seen.contains_key(url) || already_queued.contains(url) {
                 continue;
             }
+            if max_domains > 0 {
+                let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string));
+                if let Some(host) = host {
+                    if !existing_hosts.contains(&host) && existing_hosts.len() >= max_domains {
+                        report.dropped_domain_cap += 1;
+                        continue;
+                    }
+                    existing_hosts.insert(host);
+                }
+            }
             todo.push_back(url.clone());
+            report.added += 1;
         }
+        report
     }
 
     /// Pop the next URL to crawl, if any.
@@ -422,19 +464,22 @@ impl CrawlQueue {
 
     /// Unconditionally queue specific URLs for crawling (an admin-provided
     /// seed list), skipping any already seen or already queued. Unlike
-    /// `enqueue_links`, this ignores `CrawlScope` - there's no source page
-    /// to classify these as internal/external relative to, an admin adding
-    /// a seed means "crawl this," full stop. Returns how many were newly
-    /// queued.
-    pub fn seed(&self, urls: &[String]) -> usize {
+    /// `enqueue_links`, this ignores `CrawlScope` and `Settings::max_queue_domains`
+    /// - there's no source page to classify these as internal/external
+    /// relative to, and an admin adding a seed means "crawl this," full
+    /// stop, not subject to the automatic breadth throttle. Still respects
+    /// `max_size` (see `Settings::max_queue_size`) as a hard memory bound.
+    /// Returns a report of what happened - see `EnqueueReport`.
+    pub fn seed(&self, urls: &[String], max_size: usize) -> EnqueueReport {
         let mut todo = self.todo.lock().unwrap();
         let seen = self.seen.lock().unwrap();
         let mut already_queued: HashSet<String> = todo.iter().cloned().collect();
 
-        let mut added = 0;
+        let mut report = EnqueueReport::default();
         for url in urls {
-            if todo.len() >= MAX_QUEUE_SIZE {
-                break;
+            if todo.len() >= max_size.max(1) {
+                report.dropped_queue_full += 1;
+                continue;
             }
             if crate::preprocessing::links::has_non_html_extension(url) {
                 continue;
@@ -444,9 +489,9 @@ impl CrawlQueue {
             }
             todo.push_back(url.clone());
             already_queued.insert(url.clone());
-            added += 1;
+            report.added += 1;
         }
-        added
+        report
     }
 
     /// Like `seed`, but for a forced re-index: clears each URL from the
@@ -454,28 +499,30 @@ impl CrawlQueue {
     /// (and therefore still marked seen) gets dequeued and processed again
     /// instead of being silently skipped. Still avoids adding the same URL
     /// twice within the same call or on top of what's already queued.
-    pub fn force_seed(&self, urls: &[String]) -> usize {
+    /// Respects `max_size` (see `Settings::max_queue_size`) same as `seed`.
+    pub fn force_seed(&self, urls: &[String], max_size: usize) -> EnqueueReport {
         let mut todo = self.todo.lock().unwrap();
         let mut seen = self.seen.lock().unwrap();
         let mut already_queued: HashSet<String> = todo.iter().cloned().collect();
 
-        let mut added = 0;
+        let mut report = EnqueueReport::default();
         for url in urls {
             if crate::preprocessing::links::has_non_html_extension(url) {
                 continue;
             }
             seen.remove(url);
-            if todo.len() >= MAX_QUEUE_SIZE {
-                break;
+            if todo.len() >= max_size.max(1) {
+                report.dropped_queue_full += 1;
+                continue;
             }
             if already_queued.contains(url) {
                 continue;
             }
             todo.push_back(url.clone());
             already_queued.insert(url.clone());
-            added += 1;
+            report.added += 1;
         }
-        added
+        report
     }
 }
 
@@ -578,19 +625,23 @@ impl PriorityQueue {
     /// here or already seen by the regular queue (i.e. already indexed or
     /// otherwise handled) - mirrors the seen-check `CrawlQueue::enqueue_links`
     /// does internally, since this is a substitute for that path, not an
-    /// addition to it.
-    pub fn enqueue(&self, url: &str, crawl_queue: &CrawlQueue) {
+    /// addition to it. Respects `max_size` (see `Settings::max_queue_size`)
+    /// as a hard memory bound, but never `Settings::max_queue_domains` - a
+    /// priority crawl is a deliberate admin override, same reasoning as
+    /// `seed`/`force_seed`. Returns whether the URL was actually added.
+    pub fn enqueue(&self, url: &str, crawl_queue: &CrawlQueue, max_size: usize) -> bool {
         if crate::preprocessing::links::has_non_html_extension(url) {
-            return;
+            return false;
         }
         if crawl_queue.is_seen(url) {
-            return;
+            return false;
         }
         let mut queued = self.queued.lock().unwrap();
-        if queued.len() >= MAX_PRIORITY_QUEUE_SIZE || !queued.insert(url.to_string()) {
-            return;
+        if queued.len() >= max_size.max(1) || !queued.insert(url.to_string()) {
+            return false;
         }
         self.pending.lock().unwrap().push_back(url.to_string());
+        true
     }
 
     /// Pop up to `max` URLs to crawl this tick. FIFO, unless `random_order`
@@ -676,15 +727,15 @@ mod tests {
         let internal = strings(&["https://a.com/1"]);
         let external = strings(&["https://b.com/1"]);
 
-        queue.enqueue_links(&internal, &external, CrawlScope::Internal);
+        queue.enqueue_links(&internal, &external, CrawlScope::Internal, 10_000, 0);
         assert_eq!(queue.queue_len(), 1);
         assert_eq!(queue.dequeue().as_deref(), Some("https://a.com/1"));
 
-        queue.enqueue_links(&internal, &external, CrawlScope::External);
+        queue.enqueue_links(&internal, &external, CrawlScope::External, 10_000, 0);
         assert_eq!(queue.queue_len(), 1);
         assert_eq!(queue.dequeue().as_deref(), Some("https://b.com/1"));
 
-        queue.enqueue_links(&internal, &external, CrawlScope::Both);
+        queue.enqueue_links(&internal, &external, CrawlScope::Both, 10_000, 0);
         assert_eq!(queue.queue_len(), 2);
     }
 
@@ -694,12 +745,49 @@ mod tests {
         let internal = strings(&["https://a.com/1", "https://a.com/2"]);
 
         queue.mark_seen("https://a.com/1");
-        queue.enqueue_links(&internal, &[], CrawlScope::Internal);
+        queue.enqueue_links(&internal, &[], CrawlScope::Internal, 10_000, 0);
         assert_eq!(queue.queue_len(), 1);
 
         // Enqueueing the same batch again should not duplicate the pending entry.
-        queue.enqueue_links(&internal, &[], CrawlScope::Internal);
+        queue.enqueue_links(&internal, &[], CrawlScope::Internal, 10_000, 0);
         assert_eq!(queue.queue_len(), 1);
+    }
+
+    #[test]
+    fn enqueue_links_reports_drops_when_the_size_cap_is_hit() {
+        let queue = CrawlQueue::new();
+        let internal = strings(&["https://a.com/1", "https://a.com/2", "https://a.com/3"]);
+
+        let report = queue.enqueue_links(&internal, &[], CrawlScope::Internal, 2, 0);
+        assert_eq!(report.added, 2);
+        assert_eq!(report.dropped_queue_full, 1);
+        assert_eq!(report.dropped_domain_cap, 0);
+        assert_eq!(queue.queue_len(), 2);
+    }
+
+    #[test]
+    fn enqueue_links_admits_more_links_from_a_domain_already_in_the_queue_past_the_domain_cap() {
+        let queue = CrawlQueue::new();
+        let first = strings(&["https://a.com/1"]);
+        queue.enqueue_links(&first, &[], CrawlScope::Internal, 10_000, 1);
+
+        // b.com is a brand new domain and the cap (1) is already reached -
+        // it should be rejected, while more a.com links (already
+        // represented) should still be admitted freely.
+        let more = strings(&["https://a.com/2", "https://b.com/1"]);
+        let report = queue.enqueue_links(&more, &[], CrawlScope::Internal, 10_000, 1);
+        assert_eq!(report.added, 1);
+        assert_eq!(report.dropped_domain_cap, 1);
+        assert_eq!(queue.queue_len(), 2);
+    }
+
+    #[test]
+    fn enqueue_links_domain_cap_of_zero_means_unlimited() {
+        let queue = CrawlQueue::new();
+        let urls = strings(&["https://a.com/1", "https://b.com/1", "https://c.com/1"]);
+        let report = queue.enqueue_links(&urls, &[], CrawlScope::Internal, 10_000, 0);
+        assert_eq!(report.added, 3);
+        assert_eq!(report.dropped_domain_cap, 0);
     }
 
     #[test]
@@ -707,7 +795,7 @@ mod tests {
         let queue = CrawlQueue::new();
         let urls = strings(&["https://a.com/1", "https://b.com/2"]);
 
-        assert_eq!(queue.seed(&urls), 2);
+        assert_eq!(queue.seed(&urls, 10_000).added, 2);
         assert_eq!(queue.queue_len(), 2);
         assert_eq!(queue.dequeue().as_deref(), Some("https://a.com/1"));
         assert_eq!(queue.dequeue().as_deref(), Some("https://b.com/2"));
@@ -719,7 +807,7 @@ mod tests {
         queue.mark_seen("https://a.com/1");
 
         let urls = strings(&["https://a.com/1", "https://a.com/2", "https://a.com/2"]);
-        assert_eq!(queue.seed(&urls), 1);
+        assert_eq!(queue.seed(&urls, 10_000).added, 1);
         assert_eq!(queue.queue_len(), 1);
     }
 
@@ -729,7 +817,7 @@ mod tests {
         queue.mark_seen("https://a.com/1");
 
         let urls = strings(&["https://a.com/1", "https://a.com/2", "https://a.com/2"]);
-        assert_eq!(queue.force_seed(&urls), 2);
+        assert_eq!(queue.force_seed(&urls, 10_000).added, 2);
         assert_eq!(queue.queue_len(), 2);
         assert!(!queue.is_seen("https://a.com/1"));
     }
@@ -738,7 +826,7 @@ mod tests {
     fn seed_skips_non_html_extensions() {
         let queue = CrawlQueue::new();
         let urls = strings(&["https://a.com/paper.pdf", "https://a.com/real-page"]);
-        assert_eq!(queue.seed(&urls), 1);
+        assert_eq!(queue.seed(&urls, 10_000).added, 1);
         assert_eq!(queue.dequeue().as_deref(), Some("https://a.com/real-page"));
     }
 
@@ -748,7 +836,7 @@ mod tests {
         queue.mark_seen("https://a.com/paper.pdf");
 
         let urls = strings(&["https://a.com/paper.pdf", "https://a.com/real-page"]);
-        assert_eq!(queue.force_seed(&urls), 1);
+        assert_eq!(queue.force_seed(&urls, 10_000).added, 1);
         assert_eq!(queue.queue_len(), 1);
         assert!(queue.is_seen("https://a.com/paper.pdf"));
     }
@@ -757,7 +845,7 @@ mod tests {
     fn dequeue_batch_with_max_one_matches_plain_dequeue() {
         let queue = CrawlQueue::new();
         let urls = strings(&["https://a.com/1", "https://a.com/2", "https://b.com/1"]);
-        queue.seed(&urls);
+        queue.seed(&urls, 10_000);
 
         let batch = queue.dequeue_batch_distinct_domains(1);
         assert_eq!(batch, vec!["https://a.com/1".to_string()]);
@@ -773,7 +861,7 @@ mod tests {
             "https://b.com/1",
             "https://c.com/1",
         ]);
-        queue.seed(&urls);
+        queue.seed(&urls, 10_000);
 
         let batch = queue.dequeue_batch_distinct_domains(2);
         assert_eq!(batch, vec!["https://a.com/1".to_string(), "https://b.com/1".to_string()]);
@@ -787,7 +875,7 @@ mod tests {
     #[test]
     fn dequeue_batch_returns_fewer_than_max_when_queue_is_short() {
         let queue = CrawlQueue::new();
-        queue.seed(&strings(&["https://a.com/1"]));
+        queue.seed(&strings(&["https://a.com/1"]), 10_000);
 
         assert_eq!(queue.dequeue_batch_distinct_domains(5).len(), 1);
         assert_eq!(queue.queue_len(), 0);
@@ -805,7 +893,7 @@ mod tests {
             "https://a.com/2",
             "https://a.com/3",
             "https://a.com/4",
-        ]));
+        ]), 10_000);
 
         let batch = queue.dequeue_batch_distinct_domains(4);
         assert_eq!(batch.len(), 4);
@@ -822,7 +910,7 @@ mod tests {
             "https://a.com/2",
             "https://a.com/3",
             "https://b.com/1",
-        ]));
+        ]), 10_000);
 
         let batch = queue.dequeue_batch_distinct_domains(4);
         assert_eq!(batch.len(), 4);
@@ -838,7 +926,7 @@ mod tests {
             "https://b.com/1",
             "https://c.com/1",
         ]);
-        queue.seed(&urls);
+        queue.seed(&urls, 10_000);
 
         let batch = queue.dequeue_batch_random_distinct_domains(2);
         assert_eq!(batch.len(), 2);
@@ -858,7 +946,7 @@ mod tests {
             "https://a.com/2",
             "https://a.com/3",
             "https://a.com/4",
-        ]));
+        ]), 10_000);
 
         let batch = queue.dequeue_batch_random_distinct_domains(4);
         assert_eq!(batch.len(), 4);
@@ -870,7 +958,7 @@ mod tests {
         let queue = CrawlQueue::new();
         assert_eq!(queue.dequeue_batch_random_distinct_domains(3), Vec::<String>::new());
 
-        queue.seed(&strings(&["https://a.com/1"]));
+        queue.seed(&strings(&["https://a.com/1"]), 10_000);
         assert_eq!(queue.dequeue_batch_random_distinct_domains(0), Vec::<String>::new());
         assert_eq!(queue.queue_len(), 1);
     }
@@ -878,7 +966,7 @@ mod tests {
     #[test]
     fn dequeue_batch_dispatches_to_random_or_fifo_by_flag() {
         let queue = CrawlQueue::new();
-        queue.seed(&strings(&["https://a.com/1", "https://b.com/1"]));
+        queue.seed(&strings(&["https://a.com/1", "https://b.com/1"]), 10_000);
 
         assert_eq!(queue.dequeue_batch(1, false), vec!["https://a.com/1".to_string()]);
         assert_eq!(queue.dequeue_batch(1, true).len(), 1);
@@ -918,8 +1006,8 @@ mod tests {
     fn priority_queue_dedupes_pending_urls() {
         let crawl_queue = CrawlQueue::new();
         let priority_queue = PriorityQueue::new();
-        priority_queue.enqueue("https://a.com/1", &crawl_queue);
-        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
         assert_eq!(priority_queue.len(), 1);
     }
 
@@ -928,7 +1016,7 @@ mod tests {
         let crawl_queue = CrawlQueue::new();
         crawl_queue.mark_seen("https://a.com/1");
         let priority_queue = PriorityQueue::new();
-        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
         assert_eq!(priority_queue.len(), 0);
     }
 
@@ -936,7 +1024,7 @@ mod tests {
     fn priority_queue_skips_non_html_extensions() {
         let crawl_queue = CrawlQueue::new();
         let priority_queue = PriorityQueue::new();
-        priority_queue.enqueue("https://a.com/paper.pdf", &crawl_queue);
+        priority_queue.enqueue("https://a.com/paper.pdf", &crawl_queue, 10_000);
         assert_eq!(priority_queue.len(), 0);
     }
 
@@ -944,9 +1032,9 @@ mod tests {
     fn priority_queue_dequeue_batch_is_fifo_and_capped() {
         let crawl_queue = CrawlQueue::new();
         let priority_queue = PriorityQueue::new();
-        priority_queue.enqueue("https://a.com/1", &crawl_queue);
-        priority_queue.enqueue("https://a.com/2", &crawl_queue);
-        priority_queue.enqueue("https://a.com/3", &crawl_queue);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
+        priority_queue.enqueue("https://a.com/2", &crawl_queue, 10_000);
+        priority_queue.enqueue("https://a.com/3", &crawl_queue, 10_000);
 
         let batch = priority_queue.dequeue_batch(2, false);
         assert_eq!(batch, vec!["https://a.com/1".to_string(), "https://a.com/2".to_string()]);
@@ -957,9 +1045,9 @@ mod tests {
     fn priority_queue_random_dequeue_batch_returns_requested_count() {
         let crawl_queue = CrawlQueue::new();
         let priority_queue = PriorityQueue::new();
-        priority_queue.enqueue("https://a.com/1", &crawl_queue);
-        priority_queue.enqueue("https://a.com/2", &crawl_queue);
-        priority_queue.enqueue("https://a.com/3", &crawl_queue);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
+        priority_queue.enqueue("https://a.com/2", &crawl_queue, 10_000);
+        priority_queue.enqueue("https://a.com/3", &crawl_queue, 10_000);
 
         let batch = priority_queue.dequeue_batch(2, true);
         assert_eq!(batch.len(), 2);
@@ -970,10 +1058,10 @@ mod tests {
     fn priority_queue_clear_empties_pending_and_allows_re_enqueue() {
         let crawl_queue = CrawlQueue::new();
         let priority_queue = PriorityQueue::new();
-        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
         priority_queue.clear();
         assert_eq!(priority_queue.len(), 0);
-        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
         assert_eq!(priority_queue.len(), 1);
     }
 
@@ -982,11 +1070,11 @@ mod tests {
         let crawl_queue = CrawlQueue::new();
         crawl_queue.mark_seen("https://a.com/1");
         let priority_queue = PriorityQueue::new();
-        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
         assert_eq!(priority_queue.len(), 0);
 
         crawl_queue.clear_seen("https://a.com/1");
-        priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        priority_queue.enqueue("https://a.com/1", &crawl_queue, 10_000);
         assert_eq!(priority_queue.len(), 1);
     }
 
@@ -1022,7 +1110,7 @@ mod tests {
     #[test]
     fn remove_domain_purges_only_matching_pending_urls() {
         let queue = CrawlQueue::new();
-        queue.seed(&strings(&["https://a.com/1", "https://a.com/2", "https://b.com/1"]));
+        queue.seed(&strings(&["https://a.com/1", "https://a.com/2", "https://b.com/1"]), 10_000);
 
         assert_eq!(queue.remove_domain("a.com"), 2);
         assert_eq!(queue.queue_len(), 1);
@@ -1032,7 +1120,7 @@ mod tests {
     #[test]
     fn remove_domain_is_case_insensitive_and_returns_zero_for_no_match() {
         let queue = CrawlQueue::new();
-        queue.seed(&strings(&["https://A.com/1"]));
+        queue.seed(&strings(&["https://A.com/1"]), 10_000);
 
         assert_eq!(queue.remove_domain("a.COM"), 1);
         assert_eq!(queue.remove_domain("c.com"), 0);
@@ -1045,7 +1133,7 @@ mod tests {
             "https://shortform.com/best-books/genre/business",
             "https://shortform.com/best-books/genre/career",
             "https://shortform.com/blog/some-article",
-        ]));
+        ]), 10_000);
 
         assert_eq!(queue.remove_matching("best-books/genre"), 2);
         assert_eq!(queue.queue_len(), 1);
@@ -1055,7 +1143,7 @@ mod tests {
     #[test]
     fn remove_matching_is_case_insensitive_and_returns_zero_for_no_match() {
         let queue = CrawlQueue::new();
-        queue.seed(&strings(&["https://example.com/Best-Books/Genre/x"]));
+        queue.seed(&strings(&["https://example.com/Best-Books/Genre/x"]), 10_000);
 
         assert_eq!(queue.remove_matching("best-books/genre"), 1);
         assert_eq!(queue.remove_matching("nope"), 0);
@@ -1064,7 +1152,7 @@ mod tests {
     #[test]
     fn remove_urls_purges_only_the_listed_urls() {
         let queue = CrawlQueue::new();
-        queue.seed(&strings(&["https://a.com/1", "https://a.com/2", "https://b.com/1"]));
+        queue.seed(&strings(&["https://a.com/1", "https://a.com/2", "https://b.com/1"]), 10_000);
 
         let removed = queue.remove_urls(&strings(&["https://a.com/1", "https://nope.com/x"]));
         assert_eq!(removed, 1);
@@ -1076,7 +1164,7 @@ mod tests {
     fn dequeue_is_fifo_and_empties() {
         let queue = CrawlQueue::new();
         let internal = strings(&["https://a.com/1", "https://a.com/2"]);
-        queue.enqueue_links(&internal, &[], CrawlScope::Internal);
+        queue.enqueue_links(&internal, &[], CrawlScope::Internal, 10_000, 0);
 
         assert_eq!(queue.dequeue().as_deref(), Some("https://a.com/1"));
         assert_eq!(queue.dequeue().as_deref(), Some("https://a.com/2"));

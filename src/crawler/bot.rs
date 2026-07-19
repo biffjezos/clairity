@@ -279,12 +279,15 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     // `distribute_links`).
     if settings.crawl_link_mode != "off" {
         if let Some(sitemap_urls) = state.sitemap.discover(&url).await {
-            let added = state.crawl_queue.seed(&sitemap_urls);
-            state.events.push(
-                url.as_str(),
-                "sitemap discovered",
-                Some(format!("{} URL(s) found, {} newly queued", sitemap_urls.len(), added)),
-            );
+            let report = state.crawl_queue.seed(&sitemap_urls, settings.max_queue_size);
+            let mut detail = format!("{} URL(s) found, {} newly queued", sitemap_urls.len(), report.added);
+            if report.dropped_queue_full > 0 {
+                detail.push_str(&format!(
+                    ", {} dropped (queue full at max_queue_size={})",
+                    report.dropped_queue_full, settings.max_queue_size
+                ));
+            }
+            state.events.push(url.as_str(), "sitemap discovered", Some(detail));
         }
     }
 
@@ -312,7 +315,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
             // losing it for good.
             tracing::info!("Rate limited fetching {}, will retry later", url);
             state.events.push(url.as_str(), "rate limited: will retry later", None);
-            state.crawl_queue.force_seed(&[url.clone()]);
+            state.crawl_queue.force_seed(&[url.clone()], settings.max_queue_size);
             return Ok(());
         }
         Err(e) => {
@@ -388,7 +391,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     // that. Every other path below (thin content, oversized, batch-queued,
     // synchronously analyzed) shares this one call instead of each having
     // its own.
-    distribute_links(state, &fetched.links.internal, &fetched.links.external, from_priority, &settings);
+    distribute_links(state, &url, &fetched.links.internal, &fetched.links.external, from_priority, &settings);
 
     let document = Document {
         text: fetched.content,
@@ -474,9 +477,9 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
                 "deferred: over adaptive word budget",
                 Some(format!("{} words > current allowance {} - will retry later", word_count, effective_allowance)),
             );
-            state.crawl_queue.force_seed(&[canonical_url.clone()]);
+            state.crawl_queue.force_seed(&[canonical_url.clone()], settings.max_queue_size);
             if canonical_url != url {
-                state.crawl_queue.force_seed(&[url.clone()]);
+                state.crawl_queue.force_seed(&[url.clone()], settings.max_queue_size);
             }
             return Ok(());
         } else if settings.oversized_document_action == "truncate" {
@@ -686,6 +689,7 @@ async fn finish_page(
 /// else goes into the regular queue exactly as it always has.
 fn distribute_links(
     state: &SharedState,
+    url: &str,
     internal: &[String],
     external: &[String],
     from_priority: bool,
@@ -703,16 +707,38 @@ fn distribute_links(
 
     let regular_internal: &[String] = if propagate_internal { &[] } else { internal };
     let regular_external: &[String] = if propagate_external { &[] } else { external };
-    state.crawl_queue.enqueue_links(regular_internal, regular_external, scope);
+    let report = state.crawl_queue.enqueue_links(
+        regular_internal,
+        regular_external,
+        scope,
+        settings.max_queue_size,
+        settings.max_queue_domains,
+    );
+    if report.dropped_queue_full > 0 || report.dropped_domain_cap > 0 {
+        let mut detail = Vec::new();
+        if report.dropped_queue_full > 0 {
+            detail.push(format!(
+                "{} dropped (queue full at max_queue_size={})",
+                report.dropped_queue_full, settings.max_queue_size
+            ));
+        }
+        if report.dropped_domain_cap > 0 {
+            detail.push(format!(
+                "{} dropped (new domain, at max_queue_domains={})",
+                report.dropped_domain_cap, settings.max_queue_domains
+            ));
+        }
+        state.events.push(url, "links dropped: queue limits", Some(detail.join(", ")));
+    }
 
     if propagate_internal && matches!(scope, CrawlScope::Internal | CrawlScope::Both) {
         for link in internal {
-            state.priority_queue.enqueue(link, &state.crawl_queue);
+            state.priority_queue.enqueue(link, &state.crawl_queue, settings.max_queue_size);
         }
     }
     if propagate_external && matches!(scope, CrawlScope::External | CrawlScope::Both) {
         for link in external {
-            state.priority_queue.enqueue(link, &state.crawl_queue);
+            state.priority_queue.enqueue(link, &state.crawl_queue, settings.max_queue_size);
         }
     }
 }

@@ -43,7 +43,9 @@
       <div class="card-body">
         <form method="post" action="/api/admin/search-settings">
 
-          <label class="form-label hero-tagline small mb-1 d-block">Search algorithm</label>
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Search algorithm <a href="/admin/handbook#search-algorithm" class="text-muted">(?)</a>
+          </label>
           <div class="form-check">
             <input type="radio" class="form-check-input" id="search-mode-hybrid"
                    name="search_mode" value="hybrid"
@@ -87,7 +89,7 @@
                    name="quality_ranking_enabled" value="true"
                    {{#if quality_ranking_enabled}}checked{{/if}}>
             <label class="form-check-label hero-tagline small" for="quality-ranking-enabled">
-              Apply LLM-judged quality as a ranking boost
+              Apply LLM-judged quality as a ranking boost <a href="/admin/handbook#search-quality-ranking" class="text-muted">(?)</a>
             </label>
           </div>
 
@@ -114,7 +116,8 @@
           </div>
 
           <label class="form-label hero-tagline small mb-1 d-block">
-            Ranking weights <span class="text-muted">(any sign; only matter while the boost above is on)</span>
+            Ranking weights <a href="/admin/handbook#search-ranking-weights" class="text-muted">(?)</a>
+            <span class="text-muted">(any sign; only matter while the boost above is on)</span>
           </label>
           <div class="row g-2 mb-1">
             <div class="col-6 col-md-3">
@@ -188,7 +191,8 @@
           <hr class="my-3">
 
           <label class="form-label hero-tagline small mb-1 d-block">
-            Focus search on types <span class="text-muted">(none selected = no filtering)</span>
+            Focus search on types <a href="/admin/handbook#search-focus" class="text-muted">(?)</a>
+            <span class="text-muted">(none selected = no filtering)</span>
           </label>
           {{#if type_options}}
             <div class="d-flex flex-wrap gap-2 mb-3">
@@ -206,7 +210,8 @@
           {{/if}}
 
           <label class="form-label hero-tagline small mb-1 d-block">
-            Focus search on topics <span class="text-muted">(none selected = no filtering)</span>
+            Focus search on topics <a href="/admin/handbook#search-focus" class="text-muted">(?)</a>
+            <span class="text-muted">(none selected = no filtering)</span>
           </label>
           {{#if topic_options}}
             <div class="d-flex flex-wrap gap-2 mb-3">

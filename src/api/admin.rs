@@ -267,12 +267,12 @@ pub async fn seed_handler(
     } else {
         Vec::new()
     };
-    let priority_seed_mode = if let Some(db) = &state.db {
-        db.load_settings().await.unwrap_or_default().priority_seed_mode
+    let settings = if let Some(db) = &state.db {
+        db.load_settings().await.unwrap_or_default()
     } else {
-        "off".to_string()
+        crate::db::Settings::default()
     };
-    let prioritized = priority_seed_mode != "off";
+    let prioritized = settings.priority_seed_mode != "off";
 
     let mut to_queue = Vec::new();
     for candidate in &candidates {
@@ -300,7 +300,7 @@ pub async fn seed_handler(
         to_queue.push(normalized);
     }
 
-    let queued = if prioritized {
+    let (queued, dropped_queue_full) = if prioritized {
         // force_seed's own seen-clearing is specific to how it re-adds to
         // CrawlQueue's own todo list - replicate just the clearing part
         // here, since PriorityQueue::enqueue doesn't do it itself (it's a
@@ -310,16 +310,32 @@ pub async fn seed_handler(
                 state.crawl_queue.clear_seen(url);
             }
         }
-        for url in &to_queue {
-            state.priority_queue.enqueue(url, &state.crawl_queue);
-        }
-        to_queue.len()
+        let added = to_queue
+            .iter()
+            .filter(|url| state.priority_queue.enqueue(url, &state.crawl_queue, settings.max_queue_size))
+            .count();
+        (added, to_queue.len() - added)
     } else if force {
-        state.crawl_queue.force_seed(&to_queue)
+        let report = state.crawl_queue.force_seed(&to_queue, settings.max_queue_size);
+        (report.added, report.dropped_queue_full)
     } else {
-        state.crawl_queue.seed(&to_queue)
+        let report = state.crawl_queue.seed(&to_queue, settings.max_queue_size);
+        (report.added, report.dropped_queue_full)
     };
 
+    let mut detail = format!(
+        "{} queued, {} skipped (excluded or invalid{}) of {} submitted",
+        queued,
+        candidates.len() - queued - dropped_queue_full,
+        if force { "" } else { ", or already indexed" },
+        candidates.len()
+    );
+    if dropped_queue_full > 0 {
+        detail.push_str(&format!(
+            ", {} dropped (queue full at max_queue_size={})",
+            dropped_queue_full, settings.max_queue_size
+        ));
+    }
     state.events.push(
         "(admin)",
         match (prioritized, force) {
@@ -327,13 +343,7 @@ pub async fn seed_handler(
             (false, true) => "seeded queue (force re-index)",
             (false, false) => "seeded queue",
         },
-        Some(format!(
-            "{} queued, {} skipped (excluded or invalid{}) of {} submitted",
-            queued,
-            candidates.len() - queued,
-            if force { "" } else { ", or already indexed" },
-            candidates.len()
-        )),
+        Some(detail),
     );
 
     Redirect::to("/admin/settings")
@@ -993,6 +1003,9 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         } else {
             state.config.crawler.max_indexed_pages
         },
+        "max_queue_size": settings.max_queue_size,
+        "max_queue_domains": settings.max_queue_domains,
+        "queue_len": state.crawl_queue.queue_len(),
         "random_order": settings.random_order,
         "require_title": settings.require_title,
         "count_usable_only": settings.count_usable_only,
@@ -1151,6 +1164,10 @@ pub struct CrawlerSettingsForm {
     #[serde(default)]
     pub max_indexed_pages: u64,
     #[serde(default)]
+    pub max_queue_size: usize,
+    #[serde(default)]
+    pub max_queue_domains: usize,
+    #[serde(default)]
     pub random_order: bool,
     #[serde(default)]
     pub require_title: bool,
@@ -1204,6 +1221,8 @@ pub async fn update_crawler_settings_handler(
         settings.max_concurrent_domains = form.max_concurrent_domains.max(1);
         settings.crawl_interval_secs = form.crawl_interval_secs;
         settings.max_indexed_pages = form.max_indexed_pages;
+        settings.max_queue_size = form.max_queue_size.max(1);
+        settings.max_queue_domains = form.max_queue_domains;
         settings.random_order = form.random_order;
         settings.require_title = form.require_title;
         settings.count_usable_only = form.count_usable_only;
@@ -1272,10 +1291,12 @@ pub async fn update_crawler_settings_handler(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
+                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, max_queue_size={}, max_queue_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
                     settings.max_concurrent_domains,
                     settings.crawl_interval_secs,
                     settings.max_indexed_pages,
+                    settings.max_queue_size,
+                    settings.max_queue_domains,
                     settings.random_order,
                     settings.require_title,
                     settings.count_usable_only,

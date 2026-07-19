@@ -43,7 +43,9 @@
       <div class="card-body">
         <h6 class="card-subtitle mb-3">Seed new URLs to crawl</h6>
         <form method="post" action="/api/admin/seed">
-          <label for="seed-urls" class="form-label hero-tagline small mb-1">URLs</label>
+          <label for="seed-urls" class="form-label hero-tagline small mb-1">
+            URLs <a href="/admin/handbook#crawler-seeding" class="text-muted">(?)</a>
+          </label>
           <textarea id="seed-urls" name="urls" class="form-control form-control-sm mb-2" rows="4"
                     placeholder="https://example.com/article-one&#10;https://example.com/article-two"></textarea>
           <div class="btn-group" role="group">
@@ -71,7 +73,7 @@
             </div>
             <div class="col-md-6">
               <label for="allowed-languages" class="form-label hero-tagline small mb-1">
-                Allowed languages (comma-separated ISO codes)
+                Allowed languages (comma-separated ISO codes) <a href="/admin/handbook#crawler-allowed-languages" class="text-muted">(?)</a>
               </label>
               <input type="text" id="allowed-languages" name="allowed_languages"
                      class="form-control form-control-sm" placeholder="e.g. en, de"
@@ -93,6 +95,27 @@
                      name="max_indexed_pages" class="form-control form-control-sm"
                      value="{{effective_max_indexed_pages}}">
             </div>
+            <div class="col-md-6">
+              <label for="max-queue-size" class="form-label hero-tagline small mb-1">
+                Max queue size <a href="/admin/handbook#crawler-queue-size" class="text-muted">(?)</a>
+              </label>
+              <input type="number" min="1" step="1" id="max-queue-size"
+                     name="max_queue_size" class="form-control form-control-sm"
+                     value="{{max_queue_size}}">
+            </div>
+            <div class="col-md-6">
+              <label for="max-queue-domains" class="form-label hero-tagline small mb-1">
+                Max distinct domains in queue (0 = unlimited) <a href="/admin/handbook#crawler-queue-domains" class="text-muted">(?)</a>
+              </label>
+              <input type="number" min="0" step="1" id="max-queue-domains"
+                     name="max_queue_domains" class="form-control form-control-sm"
+                     value="{{max_queue_domains}}">
+            </div>
+            <div class="col-12">
+              <div class="hero-tagline small text-muted">
+                Currently queued: {{queue_len}} URLs across the regular queue, {{priority_queue_len}} in the priority queue.
+              </div>
+            </div>
           </div>
 
           <hr class="my-3">
@@ -100,18 +123,22 @@
           <div class="form-check">
             <input type="checkbox" class="form-check-input" id="random-order" name="random_order"
                    value="true" {{#if random_order}}checked{{/if}}>
-            <label class="form-check-label hero-tagline small" for="random-order">Pick the next URL(s) at random (per domain)</label>
+            <label class="form-check-label hero-tagline small" for="random-order">
+              Pick the next URL(s) at random (per domain) <a href="/admin/handbook#crawler-random-order" class="text-muted">(?)</a>
+            </label>
           </div>
           <div class="form-check mb-3">
             <input type="checkbox" class="form-check-input" id="respect-robots-txt" name="respect_robots_txt"
                    value="true" {{#if respect_robots_txt}}checked{{/if}}>
-            <label class="form-check-label hero-tagline small" for="respect-robots-txt">Respect each domain's robots.txt</label>
+            <label class="form-check-label hero-tagline small" for="respect-robots-txt">
+              Respect each domain's robots.txt <a href="/admin/handbook#crawler-robots-txt" class="text-muted">(?)</a>
+            </label>
           </div>
 
           <hr class="my-3">
 
           <label class="form-label hero-tagline small mb-1 d-block">
-            Priority indexing for new seeds
+            Priority indexing for new seeds <a href="/admin/handbook#crawler-priority-seeding" class="text-muted">(?)</a>
             <span class="text-muted">({{priority_queue_len}} URL(s) pending)</span>
           </label>
           <div class="form-check">
@@ -214,7 +241,7 @@
           <div class="row g-3">
             <div class="col-md-6">
               <label for="max-content-words" class="form-label hero-tagline small mb-1">
-                Max words in an extracted document
+                Max words in an extracted document <a href="/admin/handbook#fetching-max-content-words" class="text-muted">(?)</a>
               </label>
               <input type="number" min="0" step="1" id="max-content-words"
                      name="max_content_words" class="form-control form-control-sm"
@@ -222,7 +249,7 @@
             </div>
             <div class="col-md-6">
               <label class="form-label hero-tagline small mb-1 d-block">
-                When a document is over the limit
+                When a document is over the limit <a href="/admin/handbook#fetching-oversized-action" class="text-muted">(?)</a>
               </label>
               <div class="form-check">
                 <input type="radio" class="form-check-input" id="oversized-skip"
@@ -296,12 +323,16 @@
           <div class="form-check">
             <input type="checkbox" class="form-check-input" id="require-title" name="require_title"
                    value="true" {{#if require_title}}checked{{/if}}>
-            <label class="form-check-label hero-tagline small" for="require-title">Require a title to index a page</label>
+            <label class="form-check-label hero-tagline small" for="require-title">
+              Require a title to index a page <a href="/admin/handbook#post-analysis-require-title" class="text-muted">(?)</a>
+            </label>
           </div>
           <div class="form-check mb-3">
             <input type="checkbox" class="form-check-input" id="count-usable-only" name="count_usable_only"
                    value="true" {{#if count_usable_only}}checked{{/if}}>
-            <label class="form-check-label hero-tagline small" for="count-usable-only">MAX_INDEXED_PAGES counts only usable documents</label>
+            <label class="form-check-label hero-tagline small" for="count-usable-only">
+              MAX_INDEXED_PAGES counts only usable documents <a href="/admin/handbook#crawler-max-indexed-pages" class="text-muted">(?)</a>
+            </label>
           </div>
 
           <hr class="my-3">
