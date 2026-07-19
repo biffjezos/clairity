@@ -21,6 +21,7 @@
           <ul class="navbar-nav ms-md-auto">
             <li class="nav-item"><a href="/admin" class="nav-link hero-tagline">overview</a></li>
             <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawl + index</a></li>
+            <li class="nav-item"><a href="/admin/llm" class="nav-link hero-tagline">llm</a></li>
             <li class="nav-item"><a href="/admin/search" class="nav-link hero-tagline">search</a></li>
             <li class="nav-item"><a href="/admin/corpus" class="nav-link hero-tagline">corpus</a></li>
             <li class="nav-item"><a href="/admin/settings/ui" class="nav-link hero-tagline">ui</a></li>
@@ -222,6 +223,19 @@
           defers instead of applying this action; <strong>Off</strong> never triggers it.
         </p>
 
+        <h6 id="fetching-min-content-words" class="mt-3">Min words to analyze a page</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: 0</strong> (falls back to the <code>MIN_CONTENT_WORDS</code> env var, itself
+          defaulting to 100). The floor a fetched, cleaned document must clear before the crawler spends an
+          LLM call on it — below this, it's stored as <code>link_only</code> (still crawled for its links,
+          never shown in search) instead. Only applies to the crawler; a direct <code>/analyze</code> call
+          always analyzes whatever it's given, thin or not. Checked first, before
+          <a href="#fetching-link-density">link density</a>. A page skipped this way logs
+          <strong>"skipped: thin content"</strong> in the live activity feed with its actual word count.
+          Raising this cuts LLM spend on low-value stub pages (article teasers, "watch this video" pages
+          with little text) at the cost of never analyzing genuinely short but substantive pages.
+        </p>
+
         <h6 id="fetching-link-density" class="mt-3">Link density threshold</h6>
         <p class="hero-tagline small mb-0">
           <strong>Default: 0.0 (off).</strong> Checked immediately after the thin-content check, before
@@ -369,19 +383,62 @@
           threshold goes out on the very next tick.
         </p>
         <p class="hero-tagline small mb-0">
-          The cost estimate prefers real observed data once available: once at least one page has
-          actually been analyzed, it computes average prompt/completion/cached tokens per page directly
-          from the accumulated request counters and projects the next batch's cost from those - this
-          deployment's real prompt overhead, document length, and cache hit rate, not a guess. The admin
-          page marks the figure "(from actual usage so far)" in that case. Before any real data exists (a
-          fresh deployment, or right after a
-          <a href="#admin-overview-crawler">counter reset</a>), it falls back to a synthetic projection
-          instead, marked "(projected - no real usage recorded yet)": <a href="#fetching-max-content-words">max
-          content words</a> as a per-page input-token assumption and a fixed 500-token assumption for
-          output. The synthetic path only appears once both a word cap and a price are set; with
-          <a href="#crawler-prompt-caching">prompt caching</a> also on, it further assumes only the first
-          page in a batch pays full price for the shared schema+instructions prefix, with every
-          subsequent page estimated at the roughly 10% cache-read rate for that portion.
+          Pricing and the "est. cost per batch" figure live on <a href="/admin/llm">the LLM page</a> now,
+          alongside the LLM budget cap - see <a href="#llm-cost-budget">LLM cost &amp; budget</a>. Batch
+          size and timeout above are purely about crawling mechanics (how pages are grouped and how long a
+          job is allowed to run) and stay here.
+        </p>
+
+        <h6 id="llm-cost-budget" class="mt-3">LLM cost &amp; budget (on /admin/llm)</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Pricing</strong> ($ per 1M input/output tokens) is purely informational — never sent to
+          any provider — and feeds every cost figure on the page. <strong>Max budget</strong> (USD, default
+          0 = unlimited) is a hard ceiling on cumulative LLM analysis spend: once crossed, the crawler tick
+          treats it exactly like <a href="#crawler-seeding">max indexed pages</a> - a hard stop applied
+          uniformly to the regular queue, the priority queue, and finishing already-completed batch jobs
+          alike, checked fresh every tick. A batch that finishes while over budget is left in place rather
+          than discarded - it's simply left unwritten until spend drops back under the budget (by raising
+          it, or resetting stats) or the budget is raised, then picked up on a later tick; nothing already
+          paid for is lost. <a href="/admin">The overview page</a> shows which cap (if either) is currently
+          binding.
+        </p>
+        <p class="hero-tagline small mb-0">
+          <strong>Spend tracking is exact, not estimated</strong>: it's a direct sum over the same
+          cumulative prompt/completion/cached token counters the batch-cost estimate below draws
+          averages from, computed fresh from real provider responses as they arrive - not a projection.
+          Because there's no per-call price history, changing the price fields retroactively re-prices
+          every token ever recorded, not just future ones - the same approximation the cost estimate
+          already makes when averaging. Spend tracking shares its counters with the request counters on
+          <a href="#admin-overview-crawler">the overview page</a>, so resetting stats there resets spend
+          back to zero too.
+        </p>
+        <p class="hero-tagline small mb-0">
+          <strong>The "pages this budget affords" figure</strong> recalculates live in the browser as you
+          edit price/budget fields - no need to save first to see it. It prefers the same real observed
+          per-page token averages the cost estimate below uses once at least one page has actually been
+          analyzed (marked "from actual usage so far"); before that, it projects from
+          <a href="#fetching-max-content-words">max content words</a> as an assumed input-token count with a
+          fixed 500-token output assumption (marked "projected"), treating the
+          <a href="#crawler-prompt-caching">prompt caching</a> discount as applying to essentially every
+          page once a few have gone through - a steady-state, long-run average, deliberately different from
+          the batch-cost estimate below (which models one specific batch's first-page-pays-full-price
+          transient).
+        </p>
+        <p class="hero-tagline small mb-0">
+          <strong>Est. cost per batch</strong> prefers the same real observed data once available: once at
+          least one page has actually been analyzed, it computes average prompt/completion/cached tokens
+          per page directly from the accumulated request counters and projects the next batch's cost from
+          those - this deployment's real prompt overhead, document length, and cache hit rate, not a guess.
+          The page marks the figure "(from actual usage so far)" in that case. Before any real data exists
+          (a fresh deployment, or right after a <a href="#admin-overview-crawler">counter reset</a>), it
+          falls back to a synthetic projection instead, marked "(projected - no real usage recorded yet)":
+          <a href="#fetching-max-content-words">max content words</a> as a per-page input-token assumption
+          and a fixed 500-token assumption for output. The synthetic path only appears once both a word cap
+          and a price are set; with <a href="#crawler-prompt-caching">prompt caching</a> also on, it further
+          assumes only the first page in a batch pays full price for the shared schema+instructions prefix,
+          with every subsequent page estimated at the roughly 10% cache-read rate for that portion - unlike
+          the "pages this budget affords" figure above, this one specifically models one batch's transient,
+          not a long-run average.
         </p>
 
         <h6 id="crawler-document-types" class="mt-3">Document types</h6>

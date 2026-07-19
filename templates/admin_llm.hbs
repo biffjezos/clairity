@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clairity — Admin LLM</title>
+  <link href="/static/bootstrap.min.css?v={{git_commit}}" rel="stylesheet">
+  <link href="/static/style.css?v={{git_commit}}" rel="stylesheet">
+</head>
+<body class="d-flex flex-column min-vh-100">
+
+  <header>
+    <nav class="navbar navbar-expand-md">
+      <div class="container">
+        <a class="navbar-brand" href="/">CLAIRITY</a>
+        <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#adminNav"
+                aria-controls="adminNav" aria-expanded="false" aria-label="Toggle navigation">
+          <span class="navbar-toggler-icon"></span>
+        </button>
+        <div class="collapse navbar-collapse" id="adminNav">
+          <ul class="navbar-nav ms-md-auto">
+            <li class="nav-item"><a href="/admin" class="nav-link hero-tagline">overview</a></li>
+            <li class="nav-item"><a href="/admin/crawler" class="nav-link hero-tagline">crawl + index</a></li>
+            <li class="nav-item"><a href="/admin/llm" class="nav-link hero-tagline">llm</a></li>
+            <li class="nav-item"><a href="/admin/search" class="nav-link hero-tagline">search</a></li>
+            <li class="nav-item"><a href="/admin/corpus" class="nav-link hero-tagline">corpus</a></li>
+            <li class="nav-item"><a href="/admin/settings/ui" class="nav-link hero-tagline">ui</a></li>
+            <li class="nav-item"><a href="/admin/handbook" class="nav-link hero-tagline">handbook</a></li>
+            <li class="nav-item"><a href="/admin/logout" class="nav-link hero-tagline">log out</a></li>
+          </ul>
+        </div>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container py-4 flex-grow-1">
+
+    <div class="d-flex justify-content-between align-items-center mb-4">
+      <h5 class="mb-0">LLM Cost &amp; Budget</h5>
+      <a href="/admin/handbook#llm-cost-budget" class="hero-tagline small">full explanations →</a>
+    </div>
+
+    {{#if budget_at_limit}}
+      <div class="alert alert-warning">
+        Crawler is currently paused: LLM budget limit reached (${{spent_so_far}} / ${{llm_max_budget_usd}}).
+        Raise the budget below, or wait for stats to reset, to resume.
+      </div>
+    {{/if}}
+
+    <form method="post" action="/api/admin/llm-settings">
+      <div class="card mb-4">
+        <div class="card-body">
+          <h6 class="card-subtitle mb-3">Pricing <a href="/admin/handbook#llm-cost-budget" class="text-muted">(?)</a></h6>
+          <p class="hero-tagline small">
+            Purely informational - never sent to any provider. Used only to estimate cost and, if a budget is
+            set below, to enforce it.
+          </p>
+          <div class="row g-2 mb-2">
+            <div class="col-6 col-md-3">
+              <label for="llm-price-input" class="form-label hero-tagline small mb-1">$ / 1M input tokens</label>
+              <input type="number" min="0" step="0.01" id="llm-price-input" name="llm_price_per_million_input_tokens"
+                     class="form-control form-control-sm" value="{{llm_price_per_million_input_tokens}}">
+            </div>
+            <div class="col-6 col-md-3">
+              <label for="llm-price-output" class="form-label hero-tagline small mb-1">$ / 1M output tokens</label>
+              <input type="number" min="0" step="0.01" id="llm-price-output" name="llm_price_per_million_output_tokens"
+                     class="form-control form-control-sm" value="{{llm_price_per_million_output_tokens}}">
+            </div>
+          </div>
+          <p class="hero-tagline small mb-0">
+            {{#if has_cost_estimate}}
+              Est. cost per page: $<span id="cost-per-page">{{cost_per_page}}</span>
+              {{#if cost_estimate_uses_real_data}}<span class="text-muted">(from actual usage so far)</span>
+              {{else}}<span class="text-muted">(projected from max_content_words - no real usage recorded yet)</span>{{/if}}
+            {{else}}
+              Est. cost per page: <span id="cost-per-page">—</span>
+              <span class="text-muted">(enter pricing, and either set "Max words in an extracted document" on
+                <a href="/admin/crawler">/admin/crawler</a> or let some real usage accumulate)</span>
+            {{/if}}
+          </p>
+          <p class="hero-tagline small mb-0">
+            {{#if estimated_cost_per_batch}}
+              Est. cost per batch ({{batch_size}} pages): ${{estimated_cost_per_batch}}
+            {{else}}
+              Est. cost per batch: —
+            {{/if}}
+          </p>
+        </div>
+      </div>
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h6 class="card-subtitle mb-3">Budget <a href="/admin/handbook#llm-cost-budget" class="text-muted">(?)</a></h6>
+          <p class="hero-tagline small">
+            Hard ceiling on cumulative LLM analysis spend. Once reached, the crawler stops indexing new pages
+            (same treatment as the index-count cap on <a href="/admin/crawler">/admin/crawler</a>) until spend
+            drops back under it or the budget is raised. 0 = unlimited.
+          </p>
+          <div class="row g-2 mb-2">
+            <div class="col-6 col-md-3">
+              <label for="llm-max-budget" class="form-label hero-tagline small mb-1">Max budget (USD, 0 = unlimited)</label>
+              <input type="number" min="0" step="0.01" id="llm-max-budget" name="llm_max_budget_usd"
+                     class="form-control form-control-sm" value="{{llm_max_budget_usd}}">
+            </div>
+          </div>
+          <p class="hero-tagline small mb-0">
+            This budget affords approximately <strong><span id="pages-for-budget">{{#if has_cost_estimate}}{{#if has_budget}}{{pages_for_budget}}{{else}}—{{/if}}{{else}}—{{/if}}</span></strong> pages
+            at the current price and per-page estimate above - updates live as you edit the fields, no need to save first.
+          </p>
+          <p class="hero-tagline small mb-0">
+            Spent so far (at current pricing): ${{spent_so_far}}{{#if has_budget}} / ${{llm_max_budget_usd}}{{/if}}
+            <span class="text-muted">- shares the same counters as "reset stats" on <a href="/admin">/admin</a>; resetting stats resets this too.</span>
+          </p>
+        </div>
+      </div>
+
+      <button class="btn btn-search btn-sm" type="submit">Save LLM settings</button>
+    </form>
+
+  </main>
+
+  <footer class="container py-4 text-center small">
+    <p class="mb-0">Clairity — admin llm <span class="text-muted">· {{git_commit}}</span></p>
+  </footer>
+
+  <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
+  <script>
+    (function () {
+      var avgFresh = {{avg_fresh_input_tokens}};
+      var avgCached = {{avg_cached_input_tokens}};
+      var avgCompletion = {{avg_completion_tokens}};
+
+      var priceInInput = document.getElementById('llm-price-input');
+      var priceOutInput = document.getElementById('llm-price-output');
+      var budgetInput = document.getElementById('llm-max-budget');
+      var costPerPageOut = document.getElementById('cost-per-page');
+      var pagesForBudgetOut = document.getElementById('pages-for-budget');
+      if (!priceInInput || !priceOutInput || !budgetInput) return;
+
+      function recompute() {
+        var priceIn = parseFloat(priceInInput.value) || 0;
+        var priceOut = parseFloat(priceOutInput.value) || 0;
+        var budget = parseFloat(budgetInput.value) || 0;
+
+        var costPerPage = (avgFresh + avgCached * 0.1) / 1e6 * priceIn + avgCompletion / 1e6 * priceOut;
+
+        if (costPerPage > 0) {
+          costPerPageOut.textContent = costPerPage.toFixed(6);
+        } else {
+          costPerPageOut.textContent = '—';
+        }
+
+        if (costPerPage > 0 && budget > 0) {
+          var pages = Math.floor(budget / costPerPage);
+          pagesForBudgetOut.textContent = pages.toLocaleString();
+        } else {
+          pagesForBudgetOut.textContent = '—';
+        }
+      }
+
+      priceInInput.addEventListener('input', recompute);
+      priceOutInput.addEventListener('input', recompute);
+      budgetInput.addEventListener('input', recompute);
+    })();
+  </script>
+</body>
+</html>

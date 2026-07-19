@@ -62,6 +62,35 @@ pub struct RequestStatsSnapshot {
     pub words_analyzed: u64,
 }
 
+impl RequestStatsSnapshot {
+    /// Total actual LLM spend implied by the cumulative token counters at
+    /// the given per-million prices - a direct sum over real,
+    /// already-accumulated usage from actual provider responses (see
+    /// `record_llm_usage`), not a projection. `0.0` if neither price is
+    /// entered. Used both to display spend-to-date on `/admin/llm` and to
+    /// enforce `Settings.llm_max_budget_usd` every crawler tick (see
+    /// `crawler::bot::run_one_tick`).
+    ///
+    /// Retroactively applies the *current* prices to *all* accumulated
+    /// tokens, including ones analyzed before the price was entered or last
+    /// changed - there's no per-call price history, so a price edit shifts
+    /// the reported total immediately rather than only affecting tokens
+    /// spent afterward. Same approximation `estimated_batch_cost` already
+    /// makes for its per-page average; this just sums instead of averaging.
+    /// Resetting stats (`/api/admin/stats/reset`) resets this back to zero
+    /// too, since it's entirely derived from these same counters.
+    pub fn cumulative_llm_cost_usd(&self, price_per_million_input: f64, price_per_million_output: f64) -> f64 {
+        if price_per_million_input <= 0.0 && price_per_million_output <= 0.0 {
+            return 0.0;
+        }
+        let fresh_tokens = (self.llm_prompt_tokens as f64 - self.llm_cached_tokens as f64).max(0.0);
+        let input_cost =
+            (fresh_tokens + self.llm_cached_tokens as f64 * 0.1) / 1_000_000.0 * price_per_million_input;
+        let output_cost = self.llm_completion_tokens as f64 / 1_000_000.0 * price_per_million_output;
+        input_cost + output_cost
+    }
+}
+
 impl RequestStats {
     pub fn new() -> Self {
         Self::default()
@@ -311,6 +340,36 @@ mod tests {
         stats.words_analyzed.fetch_add(300, Ordering::Relaxed);
 
         assert_eq!(stats.snapshot().words_analyzed, 450);
+    }
+
+    #[test]
+    fn cumulative_llm_cost_usd_is_zero_without_any_price_entered() {
+        let snapshot = RequestStatsSnapshot {
+            llm_prompt_tokens: 10_000,
+            llm_completion_tokens: 5_000,
+            ..Default::default()
+        };
+        assert_eq!(snapshot.cumulative_llm_cost_usd(0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn cumulative_llm_cost_usd_sums_fresh_and_discounted_cached_input_plus_output() {
+        let snapshot = RequestStatsSnapshot {
+            llm_prompt_tokens: 10_000,
+            llm_cached_tokens: 8_000, // fresh: 2_000, cached: 8_000 @ 10%
+            llm_completion_tokens: 5_000,
+            ..Default::default()
+        };
+        // input: (2_000 + 8_000*0.1) / 1e6 * 10.0 = 2_800/1e6 * 10.0
+        // output: 5_000 / 1e6 * 30.0
+        let expected = (2_800.0 / 1_000_000.0) * 10.0 + (5_000.0 / 1_000_000.0) * 30.0;
+        assert_eq!(snapshot.cumulative_llm_cost_usd(10.0, 30.0), expected);
+    }
+
+    #[test]
+    fn cumulative_llm_cost_usd_is_zero_with_no_usage_yet() {
+        let snapshot = RequestStatsSnapshot::default();
+        assert_eq!(snapshot.cumulative_llm_cost_usd(10.0, 30.0), 0.0);
     }
 
     #[test]

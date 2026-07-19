@@ -138,6 +138,12 @@ pub struct CrawlQueue {
     /// unlike `paused`, there's nothing to remember across a restart, since
     /// it's recomputed fresh from the same count/cap check either way.
     at_index_limit: AtomicBool,
+    /// Same idea as `at_index_limit`, for `Settings.llm_max_budget_usd` -
+    /// re-derived from cumulative real LLM spend every tick, not persisted.
+    /// Kept as its own flag (rather than folded into `at_index_limit`) so
+    /// the admin overview and event log can say *which* cap is currently
+    /// binding.
+    at_budget_limit: AtomicBool,
 }
 
 impl CrawlQueue {
@@ -147,6 +153,7 @@ impl CrawlQueue {
             seen: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
             at_index_limit: AtomicBool::new(false),
+            at_budget_limit: AtomicBool::new(false),
         }
     }
 
@@ -173,6 +180,16 @@ impl CrawlQueue {
 
     pub fn is_at_index_limit(&self) -> bool {
         self.at_index_limit.load(Ordering::Relaxed)
+    }
+
+    /// Same idea as `set_at_index_limit`, for the LLM budget cap - see
+    /// `at_budget_limit`.
+    pub fn set_at_budget_limit(&self, at_limit: bool) -> bool {
+        self.at_budget_limit.swap(at_limit, Ordering::Relaxed)
+    }
+
+    pub fn is_at_budget_limit(&self) -> bool {
+        self.at_budget_limit.load(Ordering::Relaxed)
     }
 
     /// Mark a URL as seen (visited, errored, or otherwise handled).
@@ -1175,6 +1192,21 @@ mod tests {
         // Clearing it: previous value was true.
         assert!(queue.set_at_index_limit(false));
         assert!(!queue.is_at_index_limit());
+    }
+
+    #[test]
+    fn set_at_budget_limit_returns_the_previous_value_and_updates_is_at_budget_limit_independently_of_index_limit() {
+        let queue = CrawlQueue::new();
+        assert!(!queue.is_at_budget_limit());
+
+        assert!(!queue.set_at_budget_limit(true));
+        assert!(queue.is_at_budget_limit());
+        // The two caps are tracked independently - hitting one doesn't
+        // imply the other.
+        assert!(!queue.is_at_index_limit());
+
+        assert!(queue.set_at_budget_limit(false));
+        assert!(!queue.is_at_budget_limit());
     }
 
     #[test]

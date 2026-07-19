@@ -21,14 +21,15 @@ use crate::db::Store;
 use admin::{
     add_exclusion_handler, admin_corpus_duplicates_handler, admin_corpus_handler,
     admin_corpus_query_handler,
-    admin_crawler_handler, admin_events_stream_handler, admin_handbook_handler, admin_login_handler,
+    admin_crawler_handler, admin_events_stream_handler, admin_handbook_handler, admin_llm_handler,
+    admin_login_handler,
     admin_login_page_handler, admin_logout_handler, admin_overview_handler,
     admin_overview_stats_handler, admin_search_handler, admin_settings_handler, admin_settings_ui_handler,
     backfill_embeddings_handler, delete_all_pages_handler, delete_domain_handler,
     delete_low_quality_handler, delete_stale_handler, delete_url_pattern_handler,
     pause_crawler_handler, rebuild_queue_handler, remove_exclusion_handler,
     reset_stats_handler, resume_crawler_handler, seed_handler, update_crawler_settings_handler,
-    update_search_settings_handler, update_ui_settings_handler,
+    update_llm_settings_handler, update_search_settings_handler, update_ui_settings_handler,
 };
 use handlers::{
     analyze_handler, crawler_status_handler, delete_page_handler, health_handler,
@@ -129,6 +130,9 @@ pub fn build_state(
         )
         .expect("Failed to register admin_crawler.hbs template");
     templates
+        .register_template_string("admin_llm", include_str!("../../templates/admin_llm.hbs"))
+        .expect("Failed to register admin_llm.hbs template");
+    templates
         .register_template_string(
             "admin_search",
             include_str!("../../templates/admin_search.hbs"),
@@ -163,6 +167,56 @@ pub fn build_state(
         events: EventLog::new(),
         admin_sessions: AdminSessions::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every `.hbs` file registered in `build_state` above, by the same
+    /// name it's registered under - kept as an explicit list (rather than
+    /// globbing the `templates/` directory) so a template that's
+    /// unintentionally left unregistered fails loudly here instead of only
+    /// at first real use.
+    const ALL_TEMPLATES: &[(&str, &str)] = &[
+        ("index", include_str!("../../templates/index.hbs")),
+        ("admin", include_str!("../../templates/admin.hbs")),
+        ("admin_settings", include_str!("../../templates/admin_settings.hbs")),
+        ("admin_login", include_str!("../../templates/admin_login.hbs")),
+        ("admin_corpus", include_str!("../../templates/admin_corpus.hbs")),
+        (
+            "admin_corpus_duplicates",
+            include_str!("../../templates/admin_corpus_duplicates.hbs"),
+        ),
+        ("admin_corpus_query", include_str!("../../templates/admin_corpus_query.hbs")),
+        ("admin_crawler", include_str!("../../templates/admin_crawler.hbs")),
+        ("admin_llm", include_str!("../../templates/admin_llm.hbs")),
+        ("admin_search", include_str!("../../templates/admin_search.hbs")),
+        ("admin_handbook", include_str!("../../templates/admin_handbook.hbs")),
+        ("admin_settings_ui", include_str!("../../templates/admin_settings_ui.hbs")),
+    ];
+
+    /// Registration alone only catches malformed Handlebars syntax
+    /// (mismatched `{{#if}}`/`{{/if}}`, bad mustache tags) - it's the same
+    /// check `build_state` does at startup via `.expect(...)`, except a
+    /// syntax error there is a runtime panic on first boot rather than a
+    /// test failure here. Missing variables aren't caught (Handlebars
+    /// renders those as empty by default), so this isn't a substitute for
+    /// exercising each handler's actual render call - just a fast,
+    /// DB-free guard against the class of mistake most likely from a
+    /// hand-edited template: an unclosed or mismatched block.
+    #[test]
+    fn every_template_registers_and_renders_with_an_empty_context() {
+        let mut templates = handlebars::Handlebars::new();
+        for (name, source) in ALL_TEMPLATES {
+            templates
+                .register_template_string(name, source)
+                .unwrap_or_else(|e| panic!("template {:?} failed to register: {}", name, e));
+        }
+        for (name, _) in ALL_TEMPLATES {
+            templates
+                .render(name, &serde_json::json!({}))
+                .unwrap_or_else(|e| panic!("template {:?} failed to render with an empty context: {}", name, e));
+        }
+    }
 }
 
 /// Create the Axum router with all routes, backed by the given shared state.
@@ -207,6 +261,7 @@ pub fn create_router(state: SharedState) -> Router {
         .route("/admin", axum::routing::get(admin_overview_handler))
         .route("/admin/settings", axum::routing::get(admin_settings_handler))
         .route("/admin/crawler", axum::routing::get(admin_crawler_handler))
+        .route("/admin/llm", axum::routing::get(admin_llm_handler))
         .route("/admin/search", axum::routing::get(admin_search_handler))
         .route("/admin/corpus", axum::routing::get(admin_corpus_handler))
         .route("/admin/corpus/duplicates", axum::routing::get(admin_corpus_duplicates_handler))
@@ -221,6 +276,10 @@ pub fn create_router(state: SharedState) -> Router {
         .route(
             "/api/admin/crawler-settings",
             axum::routing::post(update_crawler_settings_handler),
+        )
+        .route(
+            "/api/admin/llm-settings",
+            axum::routing::post(update_llm_settings_handler),
         )
         .route(
             "/api/admin/search-settings",
