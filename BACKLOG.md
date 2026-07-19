@@ -182,6 +182,22 @@ Needs either the user to paste the relevant HTML snippet, or some other
 way to inspect the page, before either candidate fix can be implemented
 correctly instead of guessed at.
 
+## Property-based testing over discrete Settings interactions
+
+A manual audit this session (see the now-fixed `require_title`/thin-content
+contradiction, the `semantic_only` zero-results gap, and the
+`crawl_link_mode` naming mismatch) found real bugs by exhaustively tracing
+small clusters of boolean/enum settings through the code paths they share.
+That technique doesn't scale to `Settings`' full ~90-field surface by hand.
+Proposed: add `proptest` as a dev-dependency and write generators over
+`Settings` (or targeted sub-clusters of it) that assert invariants like
+*"a page reaching a skip-path is never `STATUS_INDEXED`"* or *"`search_mode
+= semantic_only` never returns fewer candidates than `keyword_only` alone
+would for the same query"* - catching this whole class of contradiction
+automatically, on every future settings addition, instead of needing a
+fresh manual audit each time. Not started - a real, scoped, buildable
+follow-up to this session's manual audit, not just a restatement of it.
+
 ## LLM-driven settings advisor
 
 Idea: with ~90 settings across `/admin/crawler` and `/admin/search`
