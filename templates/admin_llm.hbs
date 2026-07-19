@@ -42,9 +42,8 @@
 
     {{#if budget_at_limit}}
       <div class="alert alert-warning">
-        Crawler is currently blocked: LLM budget limit reached ({{spent_so_far}} / {{llm_max_budget_usd}}).
-        Raise the budget below and save, or click "Resume crawler" on <a href="/admin">/admin</a> - either
-        restarts the budget clock from zero.
+        Budget limit reached ({{spent_so_far}} / {{llm_max_budget_usd}}) - crawler blocked until saved here or
+        resumed on <a href="/admin">/admin</a>.
       </div>
     {{/if}}
 
@@ -52,10 +51,6 @@
       <div class="card mb-4">
         <div class="card-body">
           <h6 class="card-subtitle mb-3">Pricing <a href="/admin/handbook#llm-cost-budget" class="text-muted">(?)</a></h6>
-          <p class="hero-tagline small">
-            Purely informational - never sent to any provider. Used only to estimate cost and, if a budget is
-            set below, to enforce it.
-          </p>
           <div class="row g-2 mb-2">
             <div class="col-6 col-md-3">
               <label for="llm-price-input" class="form-label hero-tagline small mb-1">$ / 1M input tokens</label>
@@ -71,15 +66,12 @@
           <p class="hero-tagline small mb-0">
             {{#if has_cost_estimate}}
               Est. cost per page: $<span id="cost-per-page">{{cost_per_page}}</span>
-              {{#if cost_estimate_uses_real_data}}<span class="text-muted">(from actual usage so far)</span>
-              {{else}}<span class="text-muted">(projected from max_content_words - no real usage recorded yet)</span>{{/if}}
+              {{#if cost_estimate_uses_real_data}}<span class="text-muted">(from actual usage)</span>
+              {{else}}<span class="text-muted">(projected)</span>{{/if}}
             {{else}}
               Est. cost per page: <span id="cost-per-page">—</span>
-              <span class="text-muted">(enter pricing, and either set "Max words in an extracted document" on
-                <a href="/admin/crawler">/admin/crawler</a> or let some real usage accumulate)</span>
             {{/if}}
-          </p>
-          <p class="hero-tagline small mb-0">
+            &nbsp;·&nbsp;
             {{#if estimated_cost_per_batch}}
               Est. cost per batch ({{batch_size}} pages): ${{estimated_cost_per_batch}}
             {{else}}
@@ -92,11 +84,6 @@
       <div class="card mb-4">
         <div class="card-body">
           <h6 class="card-subtitle mb-3">Budget <a href="/admin/handbook#llm-cost-budget" class="text-muted">(?)</a></h6>
-          <p class="hero-tagline small">
-            Hard ceiling on cumulative LLM analysis spend. Once reached, the crawler stops indexing new pages
-            (same treatment as the index-count cap on <a href="/admin/crawler">/admin/crawler</a>) until spend
-            drops back under it or the budget is raised. 0 = unlimited.
-          </p>
           <div class="row g-2 mb-2">
             <div class="col-6 col-md-3">
               <label for="llm-max-budget" class="form-label hero-tagline small mb-1">Max budget (0 = unlimited)</label>
@@ -105,22 +92,8 @@
             </div>
           </div>
           <p class="hero-tagline small mb-0">
-            Same unit as the pricing above (enter both in whatever currency your invoice uses - the math only
-            cares that they match, not what the unit is called).
-          </p>
-          <p class="hero-tagline small mb-0">
-            This budget affords approximately <strong><span id="pages-for-budget">{{#if has_cost_estimate}}{{#if has_budget}}{{pages_for_budget}}{{else}}—{{/if}}{{else}}—{{/if}}</span></strong> pages
-            at the current price and per-page estimate above - updates live as you edit the fields, no need to save first.
-          </p>
-          <p class="hero-tagline small mb-0">
-            Spent since the budget was last (re)started: {{spent_so_far}}{{#if has_budget}} / {{llm_max_budget_usd}}{{/if}}
-          </p>
-          <p class="hero-tagline small mb-0">
-            <strong>The clock restarts every time you save this form, and every time you resume the crawler</strong>
-            (both are you telling it "start counting from here") - so raising the budget after it's been reached, or
-            hitting resume with a fresh number in mind, always gives you a clean {{llm_max_budget_usd}} to spend from
-            that moment, regardless of anything analyzed before. It never counts a pre-existing corpus's past spend
-            against a budget you've only just set.
+            ≈<strong><span id="pages-for-budget">{{#if has_cost_estimate}}{{#if has_budget}}{{pages_for_budget}}{{else}}—{{/if}}{{else}}—{{/if}}</span></strong> pages
+            &nbsp;·&nbsp; spent since last reset: {{spent_so_far}}{{#if has_budget}} / {{llm_max_budget_usd}}{{/if}}
           </p>
         </div>
       </div>
