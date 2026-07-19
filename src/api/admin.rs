@@ -1010,6 +1010,7 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "require_title": settings.require_title,
         "count_usable_only": settings.count_usable_only,
         "respect_robots_txt": settings.respect_robots_txt,
+        "link_density_threshold": settings.link_density_threshold,
         "allowed_languages": settings.allowed_languages.join(", "),
         "max_content_words": settings.max_content_words,
         "oversized_action_is_truncate": settings.oversized_document_action == "truncate",
@@ -1176,6 +1177,8 @@ pub struct CrawlerSettingsForm {
     #[serde(default)]
     pub respect_robots_txt: bool,
     #[serde(default)]
+    pub link_density_threshold: f64,
+    #[serde(default)]
     pub allowed_languages: String,
     pub max_content_words: usize,
     #[serde(default)]
@@ -1227,6 +1230,7 @@ pub async fn update_crawler_settings_handler(
         settings.require_title = form.require_title;
         settings.count_usable_only = form.count_usable_only;
         settings.respect_robots_txt = form.respect_robots_txt;
+        settings.link_density_threshold = form.link_density_threshold.max(0.0);
         settings.allowed_languages = form
             .allowed_languages
             .split(',')
@@ -1291,7 +1295,7 @@ pub async fn update_crawler_settings_handler(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, max_queue_size={}, max_queue_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
+                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, max_queue_size={}, max_queue_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, link_density_threshold={}, allowed_languages={:?}, max_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
                     settings.max_concurrent_domains,
                     settings.crawl_interval_secs,
                     settings.max_indexed_pages,
@@ -1301,6 +1305,7 @@ pub async fn update_crawler_settings_handler(
                     settings.require_title,
                     settings.count_usable_only,
                     settings.respect_robots_txt,
+                    settings.link_density_threshold,
                     settings.allowed_languages,
                     settings.max_content_words,
                     settings.oversized_document_action,

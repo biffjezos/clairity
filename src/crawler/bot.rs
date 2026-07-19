@@ -234,6 +234,37 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
     interval_secs
 }
 
+/// Store a page as `link_only` without ever calling the LLM - shared by
+/// every pre-analysis skip gate (thin content, link-heavy content) in
+/// `crawl_one`. Still stored (not dropped) rather than left unrecorded:
+/// without a persistent record, this exact URL would get re-fetched from
+/// scratch every time some other page links to it again, since a restart
+/// wipes the in-memory seen-list and only an actual DB record survives
+/// that.
+async fn store_pre_analysis_link_only(
+    state: &SharedState,
+    db: &Store,
+    url: &str,
+    canonical_url: &str,
+    links: &crate::preprocessing::links::LinkSet,
+    settings: &crate::db::Settings,
+) {
+    let page = StoredPage::from_analysis(
+        canonical_url.to_string(),
+        DocumentAnalysis::default(),
+        links.internal.clone(),
+        links.external.clone(),
+        settings,
+    );
+    match db.upsert(&page).await {
+        Ok(()) => state.events.push(url, "stored in db (link_only)", None),
+        Err(e) => {
+            tracing::warn!("Failed to store link_only page {}: {}", canonical_url, e);
+            state.events.push(url, "store failed", Some(e));
+        }
+    }
+}
+
 /// Process a single already-dequeued URL: analyze it and store the result.
 /// `from_priority` is whether `url` itself came from `state.priority_queue`
 /// rather than the regular queue - see `distribute_links` for how that
@@ -426,21 +457,34 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
             "skipped: thin content",
             Some(format!("{} words", word_count)),
         );
+        store_pre_analysis_link_only(state, db, &url, &canonical_url, &fetched.links, &settings).await;
+        return Ok(());
+    }
 
-        let page = StoredPage::from_analysis(
-            canonical_url.clone(),
-            DocumentAnalysis::default(),
-            fetched.links.internal.clone(),
-            fetched.links.external.clone(),
-            &settings,
+    // Cheap arithmetic pre-filter for link/menu-heavy pages that clear the
+    // thin-content floor above but are still structurally a list of links
+    // rather than prose (category pages, tag archives, listing feeds) - see
+    // `Settings::link_density_threshold`. A ratio, not a raw link count, so
+    // a long, well-cited article doesn't false-positive just for having
+    // many citation links alongside its actual prose.
+    let link_count = fetched.links.internal.len() + fetched.links.external.len();
+    let link_density = link_count as f64 / word_count.max(1) as f64;
+    if settings.link_density_threshold > 0.0 && link_density > settings.link_density_threshold {
+        tracing::info!(
+            "Skipping {} ({} links / {} words = {:.2} ratio, above link_density_threshold={}) - storing as link_only, queuing its links",
+            url,
+            link_count,
+            word_count,
+            link_density,
+            settings.link_density_threshold
         );
-        match db.upsert(&page).await {
-            Ok(()) => state.events.push(url.as_str(), "stored in db (link_only)", None),
-            Err(e) => {
-                tracing::warn!("Failed to store thin-content page {}: {}", canonical_url, e);
-                state.events.push(url.as_str(), "store failed", Some(e));
-            }
-        }
+        state.stats.pages_skipped.fetch_add(1, Ordering::Relaxed);
+        state.events.push(
+            url.as_str(),
+            "skipped: link-heavy content",
+            Some(format!("{} links / {} words ({:.2} ratio)", link_count, word_count, link_density)),
+        );
+        store_pre_analysis_link_only(state, db, &url, &canonical_url, &fetched.links, &settings).await;
         return Ok(());
     }
 
@@ -503,21 +547,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
                 "skipped: oversized document",
                 Some(format!("{} words > max {}", word_count, effective_allowance)),
             );
-
-            let page = StoredPage::from_analysis(
-                canonical_url.clone(),
-                DocumentAnalysis::default(),
-                fetched.links.internal.clone(),
-                fetched.links.external.clone(),
-                &settings,
-            );
-            match db.upsert(&page).await {
-                Ok(()) => state.events.push(url.as_str(), "stored in db (link_only)", None),
-                Err(e) => {
-                    tracing::warn!("Failed to store oversized page {}: {}", canonical_url, e);
-                    state.events.push(url.as_str(), "store failed", Some(e));
-                }
-            }
+            store_pre_analysis_link_only(state, db, &url, &canonical_url, &fetched.links, &settings).await;
             return Ok(());
         }
     }

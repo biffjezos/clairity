@@ -264,6 +264,14 @@
                 <label class="form-check-label hero-tagline small" for="oversized-truncate">Truncate and analyze anyway</label>
               </div>
             </div>
+            <div class="col-md-6">
+              <label for="link-density-threshold" class="form-label hero-tagline small mb-1">
+                Link density threshold (0 = off) <a href="/admin/handbook#fetching-link-density" class="text-muted">(?)</a>
+              </label>
+              <input type="number" min="0" step="0.01" id="link-density-threshold"
+                     name="link_density_threshold" class="form-control form-control-sm"
+                     value="{{link_density_threshold}}">
+            </div>
           </div>
 
           <hr class="my-3">

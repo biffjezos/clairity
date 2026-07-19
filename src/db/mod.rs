@@ -328,6 +328,19 @@ pub struct Settings {
     /// When true (the default), the crawler fetches and respects each
     /// domain's robots.txt before crawling a page there.
     pub respect_robots_txt: bool,
+    /// Cheap arithmetic pre-filter, checked right after the thin-content
+    /// check and before any LLM call: `(internal_links + external_links) /
+    /// word_count`. A page whose ratio exceeds this is judged link/menu-heavy
+    /// (a category page, tag archive, or listing feed) rather than real
+    /// prose, and gets the same treatment as thin content - stored as
+    /// `link_only`, links kept and queued, no LLM call spent. `0.0` (the
+    /// default) disables this check entirely. A ratio, not a raw link
+    /// count, specifically so a long, well-cited article (many links, but
+    /// also many words) doesn't false-positive - a 800-word article with 30
+    /// citation links is ~0.04; a 300-word listing page with 80 links is
+    /// ~0.27. Not empirically tuned - watch `link_only` vs `indexed`
+    /// outcomes on `/admin/corpus` and adjust.
+    pub link_density_threshold: f64,
     /// If non-empty, only pages whose detected language is in this list are
     /// indexed as search results (others are stored as `link_only`, same
     /// treatment as a missing title). Empty (the default) means no
@@ -791,6 +804,7 @@ impl Default for Settings {
             require_title: true,
             count_usable_only: false,
             respect_robots_txt: true,
+            link_density_threshold: 0.0,
             allowed_languages: Vec::new(),
             max_content_words: 8000,
             oversized_document_action: "skip".to_string(),
@@ -1012,6 +1026,10 @@ impl Store {
             respect_robots_txt: doc
                 .get_bool("respect_robots_txt")
                 .unwrap_or(defaults.respect_robots_txt),
+            link_density_threshold: doc
+                .get_f64("link_density_threshold")
+                .unwrap_or(defaults.link_density_threshold)
+                .max(0.0),
             allowed_languages,
             max_content_words: doc
                 .get_i64("max_content_words")
@@ -1166,6 +1184,7 @@ impl Store {
                     "require_title": settings.require_title,
                     "count_usable_only": settings.count_usable_only,
                     "respect_robots_txt": settings.respect_robots_txt,
+                    "link_density_threshold": settings.link_density_threshold,
                     "allowed_languages": settings.allowed_languages.join(", "),
                     "max_content_words": settings.max_content_words as i64,
                     "oversized_document_action": &settings.oversized_document_action,

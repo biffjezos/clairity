@@ -222,6 +222,23 @@
           defers instead of applying this action; <strong>Off</strong> never triggers it.
         </p>
 
+        <h6 id="fetching-link-density" class="mt-3">Link density threshold</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: 0.0 (off).</strong> Checked immediately after the thin-content check, before
+          any LLM call: <code>(internal_links + external_links) / word_count</code>. A page whose ratio
+          exceeds this is judged link/menu-heavy — a category page, tag archive, or listing feed —
+          rather than real prose, and gets the same treatment as thin content: stored as
+          <code>link_only</code>, links kept and queued, no LLM call spent. This is a ratio, not a raw
+          link count, specifically so a long, well-cited article doesn't false-positive just for having
+          many citation links alongside substantial prose — an 800-word article with 30 citation links
+          is around <code>0.04</code>; a 300-word listing page with 80 links is around <code>0.27</code>.
+          Not empirically tuned against any specific corpus; watch <code>link_only</code> vs
+          <code>indexed</code> outcomes on <a href="/admin/corpus">Corpus</a> and adjust. A page skipped
+          this way logs <strong>"skipped: link-heavy content"</strong> in the live activity feed with the
+          actual ratio, distinct from <strong>"skipped: thin content"</strong> (word count alone) so the
+          two causes aren't conflated when diagnosing why a page didn't get indexed.
+        </p>
+
         <h6 id="fetching-word-cap-mode" class="mt-3">Word cap mode</h6>
         <ul class="hero-tagline small mb-0">
           <li><strong>Fixed</strong> (default) — <a href="#fetching-max-content-words">max content
@@ -670,6 +687,9 @@
           <li><strong>"skipped: robots.txt disallows"</strong> — the target host's <code>robots.txt</code>
             forbids the path. Expected behavior with <a href="#crawler-robots-txt">respect robots.txt</a>
             on; there's no override short of turning that setting off entirely.</li>
+          <li><strong>"skipped: link-heavy content"</strong> — <a href="#fetching-link-density">link
+            density threshold</a> judged the page a listing/menu page rather than an article. Lower the
+            threshold (or set it to <code>0</code> to disable) if legitimate content is being caught.</li>
           <li><strong>"resume clicked: crawler still won't advance"</strong> — clicking Resume did not
             actually unblock anything; the detail states whether it's the index limit or an empty queue.
             An empty queue with nothing pending means there's simply nothing left to discover — seed a
