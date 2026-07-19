@@ -747,6 +747,19 @@ pub struct Settings {
     pub max_displayed_types: usize,
     /// Same idea as `max_displayed_types`, for topic badges.
     pub max_displayed_topics: usize,
+    /// Which types are eligible to appear as a "Browse by type" landing
+    /// badge at all - a *subset* of what `search_focus_types` already
+    /// allows, not a separate independent filter (a type excluded by
+    /// search focus can never appear here regardless of this list). Empty
+    /// (the default) means every search-focus-allowed type is eligible,
+    /// same as before this setting existed. When more eligible types exist
+    /// than `max_displayed_types` allows showing, the largest (by page
+    /// count) among the eligible set win - this doesn't change how many
+    /// badges show, only which ones are candidates.
+    pub landing_page_types: Vec<String>,
+    /// Same idea as `landing_page_types`, for topic badges - a subset of
+    /// `search_focus_topics`.
+    pub landing_page_topics: Vec<String>,
     /// Allowed values for the LLM-assigned document `type` field, spliced
     /// into the analysis prompt's schema (see `templates::schema_json`,
     /// `AnalysisConfig::document_types`). Defaults to the original hardcoded
@@ -849,6 +862,8 @@ impl Default for Settings {
             show_badge_citations: false,
             max_displayed_types: 12,
             max_displayed_topics: 12,
+            landing_page_types: Vec::new(),
+            landing_page_topics: Vec::new(),
             document_types: crate::models::default_document_types(),
         }
     }
@@ -976,6 +991,20 @@ impl Store {
             .collect();
         let search_focus_topics = doc
             .get_str("search_focus_topics")
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let landing_page_types = doc
+            .get_str("landing_page_types")
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let landing_page_topics = doc
+            .get_str("landing_page_topics")
             .unwrap_or("")
             .split(',')
             .map(|s| s.trim().to_lowercase())
@@ -1165,6 +1194,8 @@ impl Store {
                 .get_i64("max_displayed_topics")
                 .unwrap_or(defaults.max_displayed_topics as i64)
                 .max(0) as usize,
+            landing_page_types,
+            landing_page_topics,
             document_types,
         })
     }
@@ -1229,6 +1260,8 @@ impl Store {
                     "show_badge_citations": settings.show_badge_citations,
                     "max_displayed_types": settings.max_displayed_types as i64,
                     "max_displayed_topics": settings.max_displayed_topics as i64,
+                    "landing_page_types": settings.landing_page_types.join(", "),
+                    "landing_page_topics": settings.landing_page_topics.join(", "),
                     "document_types": settings.document_types.join(", "),
                 } },
             )

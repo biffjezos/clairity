@@ -112,6 +112,44 @@
             </div>
           </div>
 
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Eligible types for "browse by type" <a href="/admin/handbook#ui-landing-badges" class="text-muted">(?)</a>
+            <span class="text-muted">(none selected = every search-focus-allowed type is eligible)</span>
+          </label>
+          {{#if landing_type_options}}
+            <div class="d-flex flex-wrap gap-2 mb-3">
+              {{#each landing_type_options}}
+                <input type="checkbox" class="btn-check" id="landing-type-{{@index}}"
+                       name="landing_page_types" value="{{this.name}}" autocomplete="off"
+                       {{#if this.checked}}checked{{/if}}>
+                <label class="btn badge-toggle-type btn-sm" for="landing-type-{{@index}}">
+                  {{this.name}} ({{this.count}})
+                </label>
+              {{/each}}
+            </div>
+          {{else}}
+            <p class="text-muted small mb-3">No types available yet.</p>
+          {{/if}}
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Eligible topics for "browse by topic" <a href="/admin/handbook#ui-landing-badges" class="text-muted">(?)</a>
+            <span class="text-muted">(none selected = every search-focus-allowed topic is eligible)</span>
+          </label>
+          {{#if landing_topic_options}}
+            <div class="d-flex flex-wrap gap-2 mb-3">
+              {{#each landing_topic_options}}
+                <input type="checkbox" class="btn-check" id="landing-topic-{{@index}}"
+                       name="landing_page_topics" value="{{this.name}}" autocomplete="off"
+                       {{#if this.checked}}checked{{/if}}>
+                <label class="btn badge-toggle-type btn-sm" for="landing-topic-{{@index}}">
+                  {{this.name}} ({{this.count}})
+                </label>
+              {{/each}}
+            </div>
+          {{else}}
+            <p class="text-muted small mb-3">No topics available yet.</p>
+          {{/if}}
+
           <button class="btn btn-search btn-sm" type="submit">Save UI settings</button>
         </form>
       </div>

@@ -1529,7 +1529,11 @@ pub async fn update_search_settings_handler(
 }
 
 /// Form body for `POST /api/admin/ui-settings` - which result-card badges
-/// `Settings.show_badge_*` shows to **every visitor**.
+/// `Settings.show_badge_*` shows to **every visitor**. Deliberately
+/// *without* `landing_page_types`/`landing_page_topics` - see
+/// `update_ui_settings_handler` for why those two are parsed separately
+/// from the raw body instead of through this struct (same reason as
+/// `search_focus_types`/`search_focus_topics` on `SearchSettingsForm`).
 #[derive(Debug, Deserialize)]
 pub struct UiSettingsForm {
     #[serde(default)]
@@ -1565,6 +1569,35 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
         crate::db::Settings::default()
     };
 
+    // Candidates for "landing page types/topics" are deliberately fetched
+    // WITH search-focus filtering applied (unlike /admin/search's own
+    // type_options/topic_options, which use an unfiltered Settings on
+    // purpose) - a type/topic search focus already excludes can never be a
+    // landing-page candidate either, so it must not even be selectable
+    // here.
+    const MAX_BADGE_OPTIONS: usize = 300;
+    let (landing_type_options, landing_topic_options) = if let Some(db) = &state.db {
+        let types = db.type_counts(MAX_BADGE_OPTIONS, &settings).await.unwrap_or_default();
+        let topics = db.topic_counts(MAX_BADGE_OPTIONS, &settings).await.unwrap_or_default();
+        let type_options: Vec<serde_json::Value> = types
+            .into_iter()
+            .map(|(name, count)| {
+                let checked = settings.landing_page_types.iter().any(|f| f.eq_ignore_ascii_case(&name));
+                serde_json::json!({ "name": name, "count": count, "checked": checked })
+            })
+            .collect();
+        let topic_options: Vec<serde_json::Value> = topics
+            .into_iter()
+            .map(|(name, count)| {
+                let checked = settings.landing_page_topics.iter().any(|f| f.eq_ignore_ascii_case(&name));
+                serde_json::json!({ "name": name, "count": count, "checked": checked })
+            })
+            .collect();
+        (type_options, topic_options)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
     let data = serde_json::json!({
         "db_configured": state.db.is_some(),
         "show_badge_type": settings.show_badge_type,
@@ -1578,6 +1611,8 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
         "show_badge_citations": settings.show_badge_citations,
         "max_displayed_types": settings.max_displayed_types,
         "max_displayed_topics": settings.max_displayed_topics,
+        "landing_type_options": landing_type_options,
+        "landing_topic_options": landing_topic_options,
         "git_commit": state.config.git_commit,
     });
 
@@ -1593,10 +1628,24 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
 /// `POST /api/admin/ui-settings`: persist this page's subset of runtime
 /// settings - see `update_crawler_settings_handler` on why this
 /// loads-then-overlays instead of building a fresh `Settings` literal.
+/// Takes the raw body rather than an `axum::Form` extractor so
+/// `landing_page_types`/`landing_page_topics` can be pulled out with
+/// `form_values` first (see its doc comment), same pattern as
+/// `update_search_settings_handler`'s `search_focus_types`/`search_focus_topics`.
 pub async fn update_ui_settings_handler(
     State(state): State<SharedState>,
-    Form(form): Form<UiSettingsForm>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
+    let form: UiSettingsForm = match serde_urlencoded::from_bytes(&body) {
+        Ok(form) => form,
+        Err(e) => {
+            eprintln!("Failed to parse UI settings form: {}", e);
+            return (StatusCode::BAD_REQUEST, "Invalid form data").into_response();
+        }
+    };
+    let landing_types = form_values(&body, "landing_page_types");
+    let landing_topics = form_values(&body, "landing_page_topics");
+
     if let Some(db) = &state.db {
         let mut settings = db.load_settings().await.unwrap_or_default();
 
@@ -1611,6 +1660,16 @@ pub async fn update_ui_settings_handler(
         settings.show_badge_citations = form.show_badge_citations;
         settings.max_displayed_types = form.max_displayed_types;
         settings.max_displayed_topics = form.max_displayed_topics;
+        settings.landing_page_types = landing_types
+            .into_iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        settings.landing_page_topics = landing_topics
+            .into_iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
 
         if let Err(e) = db.save_settings(&settings).await {
             eprintln!("Failed to save UI settings: {}", e);
@@ -1619,7 +1678,7 @@ pub async fn update_ui_settings_handler(
                 "(admin)",
                 "UI settings updated",
                 Some(format!(
-                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}, paywall={}, citations={}], max_displayed_types={}, max_displayed_topics={}",
+                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}, paywall={}, citations={}], max_displayed_types={}, max_displayed_topics={}, landing_page_types={:?}, landing_page_topics={:?}",
                     settings.show_badge_type,
                     settings.show_badge_topic,
                     settings.show_badge_confidence,
@@ -1631,11 +1690,13 @@ pub async fn update_ui_settings_handler(
                     settings.show_badge_citations,
                     settings.max_displayed_types,
                     settings.max_displayed_topics,
+                    settings.landing_page_types,
+                    settings.landing_page_topics,
                 )),
             );
         }
     }
-    Redirect::to("/admin/settings/ui")
+    Redirect::to("/admin/settings/ui").into_response()
 }
 
 #[cfg(test)]
