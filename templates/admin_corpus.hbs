@@ -120,6 +120,40 @@
       </div>
 
       <div class="row g-3 mb-4">
+        <div class="col-12">
+          <div class="card">
+            <div class="card-body">
+              <h6 class="card-subtitle mb-3">
+                Domains <a href="/admin/handbook#corpus-domains" class="text-muted">(?)</a>
+              </h6>
+              {{#if by_domain}}
+                <input type="text" id="domain-filter" class="form-control form-control-sm mb-2"
+                       placeholder="Filter {{domain_count}} domain(s)…" autocomplete="off">
+                <ul class="list-unstyled admin-kv" id="domain-list">
+                  {{#each by_domain}}
+                    <li>
+                      <span>
+                        <button type="button" class="btn btn-link btn-sm p-0 domain-pick" data-domain="{{this.domain}}">{{this.domain}}</button>
+                      </span>
+                      <span>{{this.total}} <span class="text-muted">({{this.indexed}} indexed, {{this.link_only}} link-only)</span></span>
+                    </li>
+                  {{/each}}
+                </ul>
+                <p class="hero-tagline small mb-0" id="domain-filter-empty" style="display: none;">
+                  No domains match that filter.
+                </p>
+                <p class="hero-tagline small mb-0 mt-2">
+                  Click a domain to fill in "Delete by domain" below.
+                </p>
+              {{else}}
+                <p class="hero-tagline small mb-0">No domain data yet.</p>
+              {{/if}}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="row g-3 mb-4">
         <div class="col-md-6">
           <div class="card h-100">
             <div class="card-body">
@@ -168,8 +202,9 @@
             <a href="/admin/corpus/duplicates" class="hero-tagline small">scan for near-duplicates →</a>
           </div>
           <p class="hero-tagline small">
-            Each action deletes matching pages and scrubs them from other pages' link lists, so
-            they don't get rediscovered on the next crawl. There is no undo.
+            The first four actions below delete matching pages and scrub them from other pages'
+            link lists, so they don't get rediscovered on the next crawl. "Delete link-only pages"
+            is the exception - see its own note below. There is no undo for any of these.
           </p>
           <div class="row g-3">
             <div class="col-md-4">
@@ -214,6 +249,21 @@
                 <button class="btn btn-outline-danger btn-sm" type="submit">Delete stale</button>
               </form>
             </div>
+            <div class="col-md-4">
+              <form method="post" action="/api/admin/corpus/delete-link-only"
+                    onsubmit="return confirm('Delete every link-only page ({{link_only}} pages)? This cannot be undone.');">
+                <label class="form-label hero-tagline small mb-1 d-block">
+                  Delete link-only pages <span class="text-muted">({{link_only}} currently)</span>
+                </label>
+                <p class="hero-tagline small text-muted mb-2">
+                  Unlike the actions above, this does <strong>not</strong> scrub the pages from
+                  other pages' link lists and does <strong>not</strong> add anything to exclusions -
+                  they can be rediscovered later via "Rebuild queue from index" on
+                  <a href="/admin/crawler">/admin/crawler</a> (automatic on every restart too).
+                </p>
+                <button class="btn btn-outline-danger btn-sm" type="submit">Delete link-only pages</button>
+              </form>
+            </div>
           </div>
         </div>
       </div>
@@ -227,5 +277,35 @@
   </footer>
 
   <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
+  <script>
+    (function () {
+      var filterInput = document.getElementById('domain-filter');
+      if (!filterInput) return;
+      var list = document.getElementById('domain-list');
+      var items = list.querySelectorAll('li');
+      var empty = document.getElementById('domain-filter-empty');
+
+      filterInput.addEventListener('input', function () {
+        var term = filterInput.value.trim().toLowerCase();
+        var visible = 0;
+        items.forEach(function (item) {
+          var match = item.textContent.toLowerCase().indexOf(term) !== -1;
+          item.style.display = match ? '' : 'none';
+          if (match) visible++;
+        });
+        empty.style.display = visible === 0 ? '' : 'none';
+      });
+
+      var domainField = document.getElementById('cleanup-domain');
+      if (!domainField) return;
+      list.querySelectorAll('.domain-pick').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          domainField.value = btn.getAttribute('data-domain');
+          domainField.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          domainField.focus();
+        });
+      });
+    })();
+  </script>
 </body>
 </html>

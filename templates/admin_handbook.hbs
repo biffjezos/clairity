@@ -584,10 +584,21 @@
           threshold would land before running it.
         </p>
 
+        <h6 id="corpus-domains" class="mt-3">Domains</h6>
+        <p class="hero-tagline small mb-0">
+          Every distinct host in the corpus, with total/indexed/link-only counts, sorted by total
+          descending — unbounded (not a top-N sample), scrolling within the card, with a filter box
+          for a large corpus. Click a domain to fill in <a href="#corpus-bulk-cleanup">"Delete by
+          domain"</a> below rather than typing it out. The whole point is spotting a domain that
+          turned out to be low-value (mostly <code>link_only</code>, or indexed but not worth
+          keeping) that you'd otherwise have no way to even see.
+        </p>
+
         <h6 id="corpus-bulk-cleanup" class="mt-3">Bulk cleanup</h6>
         <p class="hero-tagline small mb-0">
-          All four actions delete matching pages and scrub them from other pages' link lists, so they
-          aren't rediscovered on the next crawl. There is no undo.
+          The first four actions delete matching pages and scrub them from other pages' link lists,
+          so they aren't rediscovered on the next crawl. <strong>Delete link-only pages</strong> is
+          the deliberate exception - see below. There is no undo for any of these.
         </p>
         <ul class="hero-tagline small mb-0">
           <li><strong>Delete by domain</strong> — every page whose host matches exactly.</li>
@@ -603,6 +614,21 @@
             cutoff first.</li>
           <li><strong>Delete pages not fetched in N days</strong> — every page whose
             <code>fetched_at</code> is older than N days, regardless of quality or status.</li>
+          <li id="corpus-delete-link-only"><strong>Delete link-only pages</strong> — every
+            <code>link_only</code> page, corpus-wide: stub records kept only for their links (thin
+            content, link-heavy pages, links dropped for a full queue, pages in a filtered-out
+            language) that were never shown in search anyway. Unlike the four actions above, this one
+            deliberately does <strong>not</strong> scrub the deleted URLs from other pages' link lists
+            and does <strong>not</strong> add anything to exclusions — a link-only page's whole value
+            was just "the crawler knows this URL exists," so keeping the link intact on its parent
+            page is what lets it be rediscovered later, rather than forgotten for good. It becomes
+            findable again the next time the crawl queue is rebuilt from the index — automatically on
+            every restart, or on demand via "Rebuild queue from index" on
+            <a href="/admin/crawler">/admin/crawler</a>. Use this when the corpus has accumulated a
+            large amount of link-only clutter (visible in the "Link-only" stat card above) and you
+            want it out of the document count - e.g. to free up headroom under
+            <a href="#crawler-seeding">max indexed pages</a> — without losing the ability to
+            re-evaluate those URLs down the line.</li>
         </ul>
 
         <h6 id="corpus-query" class="mt-3">Advanced query</h6>

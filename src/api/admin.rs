@@ -533,12 +533,11 @@ pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl Into
         };
     };
 
-    const TOP_DOMAINS: usize = 25;
     const TOP_LANGUAGES: usize = 15;
     const STALE_DAYS: i64 = 30;
 
     let stats = db
-        .corpus_stats(TOP_DOMAINS, TOP_LANGUAGES, STALE_DAYS)
+        .corpus_stats(TOP_LANGUAGES, STALE_DAYS)
         .await
         .unwrap_or(crate::db::CorpusStats {
             total: 0,
@@ -560,6 +559,7 @@ pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl Into
         "indexed": stats.indexed,
         "link_only": stats.link_only,
         "by_domain": stats.by_domain,
+        "domain_count": stats.by_domain.len(),
         "by_language": stats.by_language.iter().map(|(lang, count)| serde_json::json!({
             "language": lang,
             "count": count,
@@ -1080,6 +1080,47 @@ pub async fn delete_stale_handler(
             Err(e) => {
                 eprintln!("Failed to delete stale pages: {}", e);
                 state.events.push("(admin)", "corpus: stale delete failed", Some(e));
+            }
+        }
+    }
+    Redirect::to("/admin/corpus")
+}
+
+/// `POST /api/admin/corpus/delete-link-only`: delete every `link_only`
+/// page - stub records kept only for their links (thin content,
+/// link-heavy pages, pages dropped for a full queue, pages filtered by
+/// language), never shown in search. Unlike every other bulk-delete action
+/// on this page, this one is meant to be non-destructive to future
+/// crawling: `Store::delete_link_only_pages` deliberately doesn't scrub
+/// these URLs from other pages' link lists or add them as exclusions, so
+/// they can be rediscovered later. What *is* needed here, that the DB
+/// layer can't do on its own, is clearing them from the in-memory
+/// seen-list - otherwise a stale "already seen" entry would keep blocking
+/// rediscovery via `rebuild_queue_from_index` until the next full process
+/// restart (which clears `seen` anyway), defeating the point of not
+/// scrubbing in the first place.
+pub async fn delete_link_only_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    if let Some(db) = &state.db {
+        match db.delete_link_only_pages().await {
+            Ok(urls) => {
+                let purged = state.crawl_queue.remove_urls(&urls);
+                for url in &urls {
+                    state.crawl_queue.clear_seen(url);
+                }
+                state.events.push(
+                    "(admin)",
+                    "corpus: link-only pages deleted",
+                    Some(format!(
+                        "{} pages, {} pending queue entr{} purged - not excluded, rediscoverable via \"Rebuild queue from index\"",
+                        urls.len(),
+                        purged,
+                        if purged == 1 { "y" } else { "ies" }
+                    )),
+                );
+            }
+            Err(e) => {
+                eprintln!("Failed to delete link-only pages: {}", e);
+                state.events.push("(admin)", "corpus: link-only delete failed", Some(e));
             }
         }
     }
