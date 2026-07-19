@@ -39,7 +39,7 @@
         <div class="card stat-card">
           <div class="card-body">
             <div class="stat-label">Usable / total documents</div>
-            <div class="stat-value">{{usable_document_count}} / {{total_document_count}}</div>
+            <div class="stat-value" id="stat-usable-total">{{usable_document_count}} / {{total_document_count}}</div>
           </div>
         </div>
       </div>
@@ -47,7 +47,7 @@
         <div class="card stat-card">
           <div class="card-body">
             <div class="stat-label">Queue / seen</div>
-            <div class="stat-value">{{queue_len}} / {{seen_len}}</div>
+            <div class="stat-value" id="stat-queue-seen">{{queue_len}} / {{seen_len}}</div>
           </div>
         </div>
       </div>
@@ -55,7 +55,7 @@
         <div class="card stat-card">
           <div class="card-body">
             <div class="stat-label">Batch pending / in flight</div>
-            <div class="stat-value">
+            <div class="stat-value" id="stat-batch-pending-inflight">
               {{#if batch_processing_enabled}}
                 {{batch_pending_len}} / {{batch_in_flight_page_count}}
               {{else}}
@@ -69,7 +69,7 @@
         <div class="card stat-card">
           <div class="card-body">
             <div class="stat-label">Analyze requests</div>
-            <div class="stat-value">{{stats.analyze_requests}}</div>
+            <div class="stat-value" id="stat-analyze-requests">{{stats.analyze_requests}}</div>
           </div>
         </div>
       </div>
@@ -77,7 +77,7 @@
         <div class="card stat-card">
           <div class="card-body">
             <div class="stat-label">Search requests</div>
-            <div class="stat-value">{{stats.search_requests}}</div>
+            <div class="stat-value" id="stat-search-requests">{{stats.search_requests}}</div>
           </div>
         </div>
       </div>
@@ -122,8 +122,8 @@
             </h6>
             <ul class="list-unstyled admin-kv">
               <li><span>Configured</span><span>{{#if db_configured}}yes{{else}}no{{/if}}</span></li>
-              <li><span>Total documents</span><span>{{total_document_count}}</span></li>
-              <li><span>Usable (indexed, searchable)</span><span>{{usable_document_count}}</span></li>
+              <li><span>Total documents</span><span id="db-total-documents">{{total_document_count}}</span></li>
+              <li><span>Usable (indexed, searchable)</span><span id="db-usable-documents">{{usable_document_count}}</span></li>
             </ul>
           </div>
         </div>
@@ -136,16 +136,16 @@
             </h6>
             <ul class="list-unstyled admin-kv">
               <li><span>Enabled</span><span>{{crawler_enabled}}</span></li>
-              <li><span>Status</span><span>{{#if crawler_at_index_limit}}paused (index limit reached){{else if crawler_paused}}paused{{else}}running{{/if}}</span></li>
+              <li><span>Status</span><span id="crawler-status">{{#if crawler_at_index_limit}}paused (index limit reached){{else if crawler_paused}}paused{{else}}running{{/if}}</span></li>
               <li><span>Scope</span><span>{{crawler_scope}}</span></li>
               <li><span>Max indexed pages</span><span>{{max_indexed_pages}}</span></li>
               <li><span>Interval (s)</span><span>{{interval_secs}}</span></li>
               <li><span>Min content words</span><span>{{min_content_words}}</span></li>
               <li><span>API auth enabled</span><span>{{api_auth_enabled}}</span></li>
-              <li><span>Links pending verification</span><span>{{verify_queue_len}}</span></li>
-              <li><span>Priority queue</span><span>{{priority_queue_len}}</span></li>
-              <li><span>Pending batch (awaiting submission)</span><span>{{batch_pending_len}}</span></li>
-              <li><span>Batches in flight</span><span>{{batch_in_flight_len}}</span></li>
+              <li><span>Links pending verification</span><span id="crawler-verify-queue">{{verify_queue_len}}</span></li>
+              <li><span>Priority queue</span><span id="crawler-priority-queue">{{priority_queue_len}}</span></li>
+              <li><span>Pending batch (awaiting submission)</span><span id="crawler-batch-pending">{{batch_pending_len}}</span></li>
+              <li><span>Batches in flight</span><span id="crawler-batch-inflight">{{batch_in_flight_len}}</span></li>
             </ul>
             <div class="d-flex flex-wrap gap-2 mt-3">
               {{#if crawler_paused}}
@@ -177,16 +177,16 @@
           <div class="card-body">
             <h6 class="card-subtitle mb-3">Request counters</h6>
             <ul class="list-unstyled admin-kv">
-              <li><span>Analyze requests</span><span>{{stats.analyze_requests}}</span></li>
-              <li><span>Search requests</span><span>{{stats.search_requests}}</span></li>
-              <li><span>Auth tokens issued</span><span>{{stats.tokens_issued}}</span></li>
-              <li><span>Pages indexed</span><span>{{stats.pages_indexed}}</span></li>
-              <li><span>Pages skipped (thin content)</span><span>{{stats.pages_skipped}}</span></li>
-              <li><span>Pages failed</span><span>{{stats.pages_failed}}</span></li>
-              <li><span>Words sent for analysis</span><span>{{stats.words_analyzed}}</span></li>
-              <li><span>LLM prompt tokens</span><span>{{stats.llm_prompt_tokens}}</span></li>
-              <li><span>LLM completion tokens</span><span>{{stats.llm_completion_tokens}}</span></li>
-              <li><span>LLM cached tokens</span><span>{{stats.llm_cached_tokens}}</span></li>
+              <li><span>Analyze requests</span><span id="counter-analyze-requests">{{stats.analyze_requests}}</span></li>
+              <li><span>Search requests</span><span id="counter-search-requests">{{stats.search_requests}}</span></li>
+              <li><span>Auth tokens issued</span><span id="counter-tokens-issued">{{stats.tokens_issued}}</span></li>
+              <li><span>Pages indexed</span><span id="counter-pages-indexed">{{stats.pages_indexed}}</span></li>
+              <li><span>Pages skipped (thin content)</span><span id="counter-pages-skipped">{{stats.pages_skipped}}</span></li>
+              <li><span>Pages failed</span><span id="counter-pages-failed">{{stats.pages_failed}}</span></li>
+              <li><span>Words sent for analysis</span><span id="counter-words-analyzed">{{stats.words_analyzed}}</span></li>
+              <li><span>LLM prompt tokens</span><span id="counter-llm-prompt-tokens">{{stats.llm_prompt_tokens}}</span></li>
+              <li><span>LLM completion tokens</span><span id="counter-llm-completion-tokens">{{stats.llm_completion_tokens}}</span></li>
+              <li><span>LLM cached tokens</span><span id="counter-llm-cached-tokens">{{stats.llm_cached_tokens}}</span></li>
             </ul>
             <div class="text-end mt-2">
               <form method="post" action="/api/admin/stats/reset"
@@ -287,6 +287,67 @@
           // Ignore malformed events.
         }
       };
+    })();
+
+    // Poll the overview stat cards so an admin watching this page sees the
+    // crawler advance without having to reload - the numbers used to only
+    // ever update on a fresh page load, which was easy to mistake for the
+    // crawler being stuck when it was actually the *display* that was
+    // stuck. `id`-less sections (recent pages, danger zone) are
+    // deliberately left out - see `admin_overview_stats_handler`'s doc
+    // comment for why.
+    (function () {
+      var byId = function (id) { return document.getElementById(id); };
+      var setText = function (id, text) {
+        var el = byId(id);
+        if (el) { el.textContent = text; }
+      };
+
+      function refresh() {
+        fetch('/api/admin/overview-stats')
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (d) {
+            if (!d) { return; }
+            setText('stat-usable-total', d.usable_document_count + ' / ' + d.total_document_count);
+            setText('stat-queue-seen', d.queue_len + ' / ' + d.seen_len);
+            setText(
+              'stat-batch-pending-inflight',
+              d.batch_processing_enabled ? (d.batch_pending_len + ' / ' + d.batch_in_flight_page_count) : 'inactive'
+            );
+            setText('stat-analyze-requests', d.stats.analyze_requests);
+            setText('stat-search-requests', d.stats.search_requests);
+
+            setText('db-total-documents', d.total_document_count);
+            setText('db-usable-documents', d.usable_document_count);
+
+            setText(
+              'crawler-status',
+              d.crawler_at_index_limit ? 'paused (index limit reached)' : (d.crawler_paused ? 'paused' : 'running')
+            );
+            setText('crawler-verify-queue', d.verify_queue_len);
+            setText('crawler-priority-queue', d.priority_queue_len);
+            setText('crawler-batch-pending', d.batch_pending_len);
+            setText('crawler-batch-inflight', d.batch_in_flight_len);
+
+            setText('counter-analyze-requests', d.stats.analyze_requests);
+            setText('counter-search-requests', d.stats.search_requests);
+            setText('counter-tokens-issued', d.stats.tokens_issued);
+            setText('counter-pages-indexed', d.stats.pages_indexed);
+            setText('counter-pages-skipped', d.stats.pages_skipped);
+            setText('counter-pages-failed', d.stats.pages_failed);
+            setText('counter-words-analyzed', d.stats.words_analyzed);
+            setText('counter-llm-prompt-tokens', d.stats.llm_prompt_tokens);
+            setText('counter-llm-completion-tokens', d.stats.llm_completion_tokens);
+            setText('counter-llm-cached-tokens', d.stats.llm_cached_tokens);
+          })
+          .catch(function () {
+            // A missed poll just means stale numbers until the next one -
+            // nothing to surface to the admin over one failed fetch.
+          });
+      }
+
+      refresh();
+      setInterval(refresh, 5000);
     })();
   </script>
 </body>

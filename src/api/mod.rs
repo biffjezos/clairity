@@ -22,7 +22,7 @@ use admin::{
     add_exclusion_handler, admin_corpus_duplicates_handler, admin_corpus_handler,
     admin_crawler_handler, admin_events_stream_handler, admin_handbook_handler, admin_login_handler,
     admin_login_page_handler, admin_logout_handler, admin_overview_handler,
-    admin_search_handler, admin_settings_handler, admin_settings_ui_handler,
+    admin_overview_stats_handler, admin_search_handler, admin_settings_handler, admin_settings_ui_handler,
     backfill_embeddings_handler, delete_all_pages_handler, delete_domain_handler,
     delete_low_quality_handler, delete_stale_handler, delete_url_pattern_handler,
     pause_crawler_handler, rebuild_queue_handler, remove_exclusion_handler,
@@ -226,6 +226,10 @@ pub fn create_router(state: SharedState) -> Router {
         .route(
             "/api/admin/events/stream",
             axum::routing::get(admin_events_stream_handler),
+        )
+        .route(
+            "/api/admin/overview-stats",
+            axum::routing::get(admin_overview_stats_handler),
         )
         .route(
             "/api/admin/exclusions",

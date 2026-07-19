@@ -106,7 +106,15 @@ fn render_login_page(state: &SharedState, error: bool) -> axum::response::Respon
 
 /// `GET /admin`: a snapshot of database/crawler state, request counters,
 /// recently indexed pages, and recent pipeline events.
-pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl IntoResponse {
+/// The numeric/status fields on `/admin` that change on every crawl tick -
+/// counts, queue lengths, pause state - as opposed to `recent_pages`/
+/// `recent_events`/`git_commit`, which are either page-load-only or already
+/// have their own live update mechanism (the event-log SSE stream). Shared
+/// by the initial page render (`admin_overview_handler`) and the polling
+/// JSON endpoint (`admin_overview_stats_handler`) so the two can't drift -
+/// the whole reason the polling endpoint exists is that this handler's own
+/// numbers used to go stale the moment the page stopped being reloaded.
+async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
     let stats = state.stats.snapshot();
 
     let (
@@ -116,7 +124,6 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         count_usable_only,
         max_indexed_pages,
         batch_processing_enabled,
-        recent_pages,
     ) = if let Some(db) = &state.db {
         let total = db.count().await.unwrap_or(0);
         let usable = db.count_usable().await.unwrap_or(0);
@@ -126,7 +133,6 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         } else {
             state.config.crawler.max_indexed_pages
         };
-        let pages = db.list_pages(10, 0).await.unwrap_or_default();
         (
             true,
             Some(total),
@@ -134,39 +140,12 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
             settings.count_usable_only,
             max_indexed_pages,
             settings.batch_processing_enabled,
-            pages,
         )
     } else {
-        (false, None, None, false, state.config.crawler.max_indexed_pages, false, Vec::new())
+        (false, None, None, false, state.config.crawler.max_indexed_pages, false)
     };
 
-    let recent_pages: Vec<serde_json::Value> = recent_pages
-        .iter()
-        .map(|p| {
-            serde_json::json!({
-                "url": p.url,
-                "title": p.title.clone().unwrap_or_else(|| "Untitled".to_string()),
-                "fetched_at": p.fetched_at.to_rfc3339(),
-                "status": p.status,
-            })
-        })
-        .collect();
-
-    let recent_events: Vec<serde_json::Value> = state
-        .events
-        .recent(50)
-        .iter()
-        .map(|e| {
-            serde_json::json!({
-                "timestamp": e.timestamp.to_rfc3339(),
-                "url": e.url,
-                "step": e.step,
-                "detail": e.detail,
-            })
-        })
-        .collect();
-
-    let data = serde_json::json!({
+    serde_json::json!({
         "db_configured": db_configured,
         "total_document_count": total_document_count,
         "usable_document_count": usable_document_count,
@@ -188,10 +167,46 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         "min_content_words": state.config.crawler.min_content_words,
         "api_auth_enabled": state.config.auth.enabled,
         "stats": stats,
-        "recent_pages": recent_pages,
-        "recent_events": recent_events,
-        "git_commit": state.config.git_commit,
-    });
+    })
+}
+
+pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let mut data = overview_stats_json(&state).await;
+
+    let recent_pages: Vec<serde_json::Value> = if let Some(db) = &state.db {
+        db.list_pages(10, 0).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+    .iter()
+    .map(|p| {
+        serde_json::json!({
+            "url": p.url,
+            "title": p.title.clone().unwrap_or_else(|| "Untitled".to_string()),
+            "fetched_at": p.fetched_at.to_rfc3339(),
+            "status": p.status,
+        })
+    })
+    .collect();
+
+    let recent_events: Vec<serde_json::Value> = state
+        .events
+        .recent(50)
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "timestamp": e.timestamp.to_rfc3339(),
+                "url": e.url,
+                "step": e.step,
+                "detail": e.detail,
+            })
+        })
+        .collect();
+
+    let merged = data.as_object_mut().expect("overview_stats_json always returns an object");
+    merged.insert("recent_pages".to_string(), serde_json::json!(recent_pages));
+    merged.insert("recent_events".to_string(), serde_json::json!(recent_events));
+    merged.insert("git_commit".to_string(), serde_json::json!(state.config.git_commit));
 
     match state.templates.render("admin", &data) {
         Ok(html) => Html(html).into_response(),
@@ -200,6 +215,17 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
+}
+
+/// `GET /api/admin/overview-stats`: the same numeric/status fields as
+/// `/admin`'s initial render, as plain JSON - polled client-side (see
+/// `admin.hbs`) so the overview cards update in place without a full page
+/// reload. Deliberately excludes `recent_pages`/`recent_events` (the event
+/// log already has its own live mechanism via the SSE stream, and repeating
+/// a Mongo `list_pages` query every poll interval for a section that isn't
+/// being live-updated would be wasted work).
+pub async fn admin_overview_stats_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    axum::Json(overview_stats_json(&state).await)
 }
 
 /// `GET /api/admin/events/stream`: a live server-sent-events feed of pipeline
