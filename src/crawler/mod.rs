@@ -436,6 +436,9 @@ impl CrawlQueue {
             if todo.len() >= MAX_QUEUE_SIZE {
                 break;
             }
+            if crate::preprocessing::links::has_non_html_extension(url) {
+                continue;
+            }
             if seen.contains_key(url) || already_queued.contains(url) {
                 continue;
             }
@@ -458,6 +461,9 @@ impl CrawlQueue {
 
         let mut added = 0;
         for url in urls {
+            if crate::preprocessing::links::has_non_html_extension(url) {
+                continue;
+            }
             seen.remove(url);
             if todo.len() >= MAX_QUEUE_SIZE {
                 break;
@@ -574,6 +580,9 @@ impl PriorityQueue {
     /// does internally, since this is a substitute for that path, not an
     /// addition to it.
     pub fn enqueue(&self, url: &str, crawl_queue: &CrawlQueue) {
+        if crate::preprocessing::links::has_non_html_extension(url) {
+            return;
+        }
         if crawl_queue.is_seen(url) {
             return;
         }
@@ -723,6 +732,25 @@ mod tests {
         assert_eq!(queue.force_seed(&urls), 2);
         assert_eq!(queue.queue_len(), 2);
         assert!(!queue.is_seen("https://a.com/1"));
+    }
+
+    #[test]
+    fn seed_skips_non_html_extensions() {
+        let queue = CrawlQueue::new();
+        let urls = strings(&["https://a.com/paper.pdf", "https://a.com/real-page"]);
+        assert_eq!(queue.seed(&urls), 1);
+        assert_eq!(queue.dequeue().as_deref(), Some("https://a.com/real-page"));
+    }
+
+    #[test]
+    fn force_seed_skips_non_html_extensions_and_leaves_their_seen_state_untouched() {
+        let queue = CrawlQueue::new();
+        queue.mark_seen("https://a.com/paper.pdf");
+
+        let urls = strings(&["https://a.com/paper.pdf", "https://a.com/real-page"]);
+        assert_eq!(queue.force_seed(&urls), 1);
+        assert_eq!(queue.queue_len(), 1);
+        assert!(queue.is_seen("https://a.com/paper.pdf"));
     }
 
     #[test]
@@ -901,6 +929,14 @@ mod tests {
         crawl_queue.mark_seen("https://a.com/1");
         let priority_queue = PriorityQueue::new();
         priority_queue.enqueue("https://a.com/1", &crawl_queue);
+        assert_eq!(priority_queue.len(), 0);
+    }
+
+    #[test]
+    fn priority_queue_skips_non_html_extensions() {
+        let crawl_queue = CrawlQueue::new();
+        let priority_queue = PriorityQueue::new();
+        priority_queue.enqueue("https://a.com/paper.pdf", &crawl_queue);
         assert_eq!(priority_queue.len(), 0);
     }
 

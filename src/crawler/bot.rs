@@ -119,6 +119,50 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
     // results."
     process_batches(state, db, &settings).await;
 
+    // Prioritized seeds (see Settings::priority_seed_mode) always drain
+    // completely before the regular queue is even looked at, whenever
+    // this queue is non-empty - not just this tick's batch, every tick,
+    // until it's empty. This is what makes "seed one page on a site"
+    // able to become "finish indexing the whole site before touching
+    // the regular queue": the regular queue is never dequeued from at
+    // all while this has anything pending, so its contents and order
+    // stay completely untouched in the meantime.
+    //
+    // Deliberately NOT gated by `paused` or `max_indexed_pages`: pausing
+    // means "don't advance the regular queue," not "don't crawl anything
+    // at all" - a seed added while paused (or while already at the index
+    // cap) should still get crawled without the admin having to remember
+    // to resume/raise the cap and undo it afterward. This check has to
+    // come before the max_indexed_pages gate below, not after - the cap
+    // check used to sit ahead of this block entirely, which silently
+    // blocked every priority seed too the moment the cap was hit (an
+    // otherwise "ignores pause" priority crawl still couldn't start).
+    // Once this queue is empty, the checks below stop things going any
+    // further, so an admin-triggered priority crawl started at/over the
+    // cap still finishes entirely on its own, never spilling into the
+    // regular queue.
+    let priority_batch = state
+        .priority_queue
+        .dequeue_batch(settings.max_concurrent_domains, settings.random_order);
+    if !priority_batch.is_empty() {
+        let handles: Vec<_> = priority_batch
+            .into_iter()
+            .map(|url| {
+                let state = state.clone();
+                let db = db.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = crawl_one(&state, &db, url.clone(), true).await {
+                        tracing::warn!("Crawler tick failed for {} (priority): {}", url, e);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            let _ = handle.await;
+        }
+        return interval_secs;
+    }
+
     let indexed_count = if settings.count_usable_only {
         db.count_usable().await
     } else {
@@ -153,45 +197,6 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
     }
     if state.crawl_queue.set_at_index_limit(false) {
         state.events.push("(crawler)", "crawler resumed: back under index limit", None);
-    }
-
-    // Prioritized seeds (see Settings::priority_seed_mode) always drain
-    // completely before the regular queue is even looked at, whenever
-    // this queue is non-empty - not just this tick's batch, every tick,
-    // until it's empty. This is what makes "seed one page on a site"
-    // able to become "finish indexing the whole site before touching
-    // the regular queue": the regular queue is never dequeued from at
-    // all while this has anything pending, so its contents and order
-    // stay completely untouched in the meantime.
-    //
-    // Deliberately NOT gated by `paused`: pausing means "don't advance
-    // the regular queue," not "don't crawl anything at all" - a seed
-    // added while paused should still get crawled without the admin
-    // having to remember to resume and re-pause around it. Once this
-    // queue is empty, the `paused` check below stops things going any
-    // further, so an admin-triggered priority crawl on a paused
-    // crawler starts and finishes entirely on its own, never spilling
-    // into the regular queue.
-    let priority_batch = state
-        .priority_queue
-        .dequeue_batch(settings.max_concurrent_domains, settings.random_order);
-    if !priority_batch.is_empty() {
-        let handles: Vec<_> = priority_batch
-            .into_iter()
-            .map(|url| {
-                let state = state.clone();
-                let db = db.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = crawl_one(&state, &db, url.clone(), true).await {
-                        tracing::warn!("Crawler tick failed for {} (priority): {}", url, e);
-                    }
-                })
-            })
-            .collect();
-        for handle in handles {
-            let _ = handle.await;
-        }
-        return interval_secs;
     }
 
     if paused {

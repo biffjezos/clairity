@@ -74,6 +74,25 @@ pub async fn fetch_html(url: &str) -> Result<FetchedHtml, FetchError> {
         return Err(FetchError::Other(format!("HTTP {}: {}", response.status(), url)));
     }
 
+    // Reject non-HTML responses before ever reading the body. URL-extension
+    // filtering (see `preprocessing::links::has_non_html_extension`) catches
+    // most of this before a request is even made, but an extensionless URL
+    // serving a PDF or other binary resource slips past that - and feeding
+    // one through readability/LLM analysis either fails outright or (for a
+    // PDF, whose internal stream bytes often decode to superficially
+    // plausible ASCII) produces enough garbage "text" to clear
+    // MIN_CONTENT_WORDS and burn a real, billed LLM call analyzing binary
+    // noise. Absent/unparseable Content-Type is let through - same
+    // "default allow when unsure" stance as the rest of the crawler.
+    if let Some(content_type) = response.headers().get(reqwest::header::CONTENT_TYPE) {
+        if let Ok(content_type) = content_type.to_str() {
+            let mime = content_type.split(';').next().unwrap_or("").trim().to_lowercase();
+            if !mime.is_empty() && mime != "text/html" && mime != "application/xhtml+xml" {
+                return Err(FetchError::Other(format!("not HTML (Content-Type: {}): {}", mime, url)));
+            }
+        }
+    }
+
     // Capture the post-redirect URL before consuming the response body -
     // reqwest follows redirects by default, so this may differ from `url`.
     let resolved_url = crate::preprocessing::links::normalize_url(response.url());

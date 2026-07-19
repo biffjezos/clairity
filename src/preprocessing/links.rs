@@ -21,6 +21,39 @@ pub struct LinkSet {
 /// non-content (or worse, repeatedly hits Cloudflare's own infrastructure).
 const EXCLUDED_PATH_PREFIXES: &[&str] = &["/cdn-cgi/"];
 
+/// File extensions that are never a real HTML page this pipeline can
+/// analyze - readability/LLM analysis expects article text, and feeding a
+/// PDF, image, or other binary resource through it either fails outright
+/// or (worse, for a PDF, whose internal stream bytes often decode to
+/// superficially plausible ASCII) produces enough garbage "text" to clear
+/// MIN_CONTENT_WORDS and burn a real, billed LLM call analyzing binary
+/// noise instead of content. Applies to sitemap-discovered URLs and
+/// admin-submitted seeds too, not just scraped page links - see
+/// `CrawlQueue::seed`/`force_seed`.
+const NON_HTML_EXTENSIONS: &[&str] = &[
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "zip", "rar", "7z", "tar", "gz",
+    "jpg", "jpeg", "png", "gif", "webp", "svg", "bmp", "ico", "tiff", "mp3", "mp4", "wav", "avi",
+    "mov", "webm", "ogg", "css", "js", "json", "xml", "rss", "woff", "woff2", "ttf", "eot", "exe",
+    "dmg", "apk",
+];
+
+/// Whether `url_or_path` ends in a file extension from `NON_HTML_EXTENSIONS`
+/// - works on either a full URL string or a bare `Url::path()`, since it
+/// strips any query string/fragment first and only looks at the last path
+/// segment. Extensionless paths (the overwhelming majority of real pages)
+/// and unrecognized extensions both pass through - this only rejects
+/// confidently-non-HTML resources, the same "default allow when unsure"
+/// stance as the rest of the crawler (robots.txt, exclusions, etc.).
+pub fn has_non_html_extension(url_or_path: &str) -> bool {
+    let without_fragment = url_or_path.split('#').next().unwrap_or(url_or_path);
+    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
+    let last_segment = without_query.rsplit('/').next().unwrap_or(without_query);
+    match last_segment.rsplit_once('.') {
+        Some((_, ext)) => NON_HTML_EXTENSIONS.contains(&ext.to_lowercase().as_str()),
+        None => false,
+    }
+}
+
 /// Query parameter names that are pure tracking/analytics noise, carrying no
 /// information about the page's identity - stripping them means the same
 /// page shared with different campaign tags normalizes to one index entry
@@ -117,8 +150,10 @@ pub fn normalize_url(url: &Url) -> Url {
 /// classified as internal (same host as `base`) or external.
 ///
 /// Non-http(s) schemes (mailto:, tel:, javascript:) are dropped, links
-/// matching `EXCLUDED_PATH_PREFIXES` are dropped, fragments are stripped
-/// so `#section` anchors don't look like distinct crawl targets, and URLs
+/// matching `EXCLUDED_PATH_PREFIXES` are dropped, links with a
+/// `NON_HTML_EXTENSIONS` file extension (PDFs, images, etc. - see
+/// `has_non_html_extension`) are dropped, fragments are stripped so
+/// `#section` anchors don't look like distinct crawl targets, and URLs
 /// are normalized (see `normalize_url`) so cosmetic differences like a
 /// duplicate trailing slash don't produce duplicate crawl targets.
 pub fn extract_links(html: &str, base: &Url) -> LinkSet {
@@ -149,6 +184,10 @@ pub fn extract_links(html: &str, base: &Url) -> LinkSet {
             .iter()
             .any(|prefix| resolved.path().starts_with(prefix))
         {
+            continue;
+        }
+
+        if has_non_html_extension(resolved.path()) {
             continue;
         }
 
@@ -326,6 +365,34 @@ mod tests {
         let links = extract_links(html, &base());
         assert_eq!(links.internal.len(), 1);
         assert_eq!(links.internal[0], "https://example.com/real-article");
+    }
+
+    #[test]
+    fn drops_links_with_non_html_extensions() {
+        let html = r#"
+            <a href="/paper.pdf">Read the paper</a>
+            <a href="/photo.JPG">A photo</a>
+            <a href="/real-article">Real content</a>
+        "#;
+
+        let links = extract_links(html, &base());
+        assert_eq!(links.internal.len(), 1);
+        assert_eq!(links.internal[0], "https://example.com/real-article");
+    }
+
+    #[test]
+    fn has_non_html_extension_matches_case_insensitively_and_ignores_query_and_fragment() {
+        assert!(has_non_html_extension("https://example.com/paper.pdf"));
+        assert!(has_non_html_extension("https://example.com/paper.PDF"));
+        assert!(has_non_html_extension("https://example.com/paper.pdf?ref=abc"));
+        assert!(has_non_html_extension("https://example.com/paper.pdf#section-1"));
+    }
+
+    #[test]
+    fn has_non_html_extension_allows_extensionless_and_html_paths() {
+        assert!(!has_non_html_extension("https://example.com/articles/one"));
+        assert!(!has_non_html_extension("https://example.com/v1.2/page"));
+        assert!(!has_non_html_extension("https://example.com/index.html"));
     }
 
     #[test]

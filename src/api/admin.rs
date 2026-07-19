@@ -109,21 +109,36 @@ fn render_login_page(state: &SharedState, error: bool) -> axum::response::Respon
 pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl IntoResponse {
     let stats = state.stats.snapshot();
 
-    let (db_configured, total_document_count, usable_document_count, count_usable_only, max_indexed_pages, recent_pages) =
-        if let Some(db) = &state.db {
-            let total = db.count().await.unwrap_or(0);
-            let usable = db.count_usable().await.unwrap_or(0);
-            let settings = db.load_settings().await.unwrap_or_default();
-            let max_indexed_pages = if settings.max_indexed_pages > 0 {
-                settings.max_indexed_pages
-            } else {
-                state.config.crawler.max_indexed_pages
-            };
-            let pages = db.list_pages(10, 0).await.unwrap_or_default();
-            (true, Some(total), Some(usable), settings.count_usable_only, max_indexed_pages, pages)
+    let (
+        db_configured,
+        total_document_count,
+        usable_document_count,
+        count_usable_only,
+        max_indexed_pages,
+        batch_processing_enabled,
+        recent_pages,
+    ) = if let Some(db) = &state.db {
+        let total = db.count().await.unwrap_or(0);
+        let usable = db.count_usable().await.unwrap_or(0);
+        let settings = db.load_settings().await.unwrap_or_default();
+        let max_indexed_pages = if settings.max_indexed_pages > 0 {
+            settings.max_indexed_pages
         } else {
-            (false, None, None, false, state.config.crawler.max_indexed_pages, Vec::new())
+            state.config.crawler.max_indexed_pages
         };
+        let pages = db.list_pages(10, 0).await.unwrap_or_default();
+        (
+            true,
+            Some(total),
+            Some(usable),
+            settings.count_usable_only,
+            max_indexed_pages,
+            settings.batch_processing_enabled,
+            pages,
+        )
+    } else {
+        (false, None, None, false, state.config.crawler.max_indexed_pages, false, Vec::new())
+    };
 
     let recent_pages: Vec<serde_json::Value> = recent_pages
         .iter()
@@ -166,6 +181,8 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
         "priority_queue_len": state.priority_queue.len(),
         "batch_pending_len": state.batch_queue.pending_len(),
         "batch_in_flight_len": state.batch_queue.in_flight_batch_ids().len(),
+        "batch_processing_enabled": batch_processing_enabled,
+        "batch_in_flight_page_count": state.batch_queue.in_flight_page_count(),
         "max_indexed_pages": max_indexed_pages,
         "interval_secs": state.config.crawler.interval_secs,
         "min_content_words": state.config.crawler.min_content_words,
@@ -809,11 +826,28 @@ pub async fn pause_crawler_handler(State(state): State<SharedState>) -> impl Int
     Redirect::to("/admin")
 }
 
-/// `POST /api/admin/crawler/resume`: resume a paused crawler bot.
+/// `POST /api/admin/crawler/resume`: resume a paused crawler bot. Clearing
+/// the pause flag doesn't guarantee the crawler will actually do anything
+/// on its next tick - it may still be blocked by `max_indexed_pages`, or
+/// simply have nothing queued - so this reports which of those is true
+/// right now instead of always logging a bare "resumed" that looks
+/// successful even when nothing is about to happen.
 pub async fn resume_crawler_handler(State(state): State<SharedState>) -> impl IntoResponse {
     state.crawl_queue.resume();
     persist_crawler_paused(&state, false).await;
-    state.events.push("(admin)", "crawler resumed", None);
+
+    let blocked_reason = if state.crawl_queue.is_at_index_limit() {
+        Some("still blocked: max indexed pages limit reached - raise the limit or delete some documents".to_string())
+    } else if state.priority_queue.len() == 0 && state.crawl_queue.queue_len() == 0 {
+        Some("queue is empty - add a seed URL to give the crawler something to do".to_string())
+    } else {
+        None
+    };
+
+    match blocked_reason {
+        Some(detail) => state.events.push("(admin)", "resume clicked: crawler still won't advance", Some(detail)),
+        None => state.events.push("(admin)", "crawler resumed", None),
+    }
     Redirect::to("/admin")
 }
 

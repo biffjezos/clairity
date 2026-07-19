@@ -54,6 +54,20 @@
       <div class="col-6 col-md-3">
         <div class="card stat-card">
           <div class="card-body">
+            <div class="stat-label">Batch pending / in flight</div>
+            <div class="stat-value">
+              {{#if batch_processing_enabled}}
+                {{batch_pending_len}} / {{batch_in_flight_page_count}}
+              {{else}}
+                inactive
+              {{/if}}
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-md-3">
+        <div class="card stat-card">
+          <div class="card-body">
             <div class="stat-label">Analyze requests</div>
             <div class="stat-value">{{stats.analyze_requests}}</div>
           </div>
