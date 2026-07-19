@@ -202,9 +202,8 @@
             <a href="/admin/corpus/duplicates" class="hero-tagline small">scan for near-duplicates →</a>
           </div>
           <p class="hero-tagline small">
-            The first four actions below delete matching pages and scrub them from other pages'
-            link lists, so they don't get rediscovered on the next crawl. "Delete link-only pages"
-            is the exception - see its own note below. There is no undo for any of these.
+            No undo. The first four scrub deleted pages from other pages' links (never rediscovered);
+            "Delete link-only pages" doesn't (rediscoverable via "rebuild queue from index").
           </p>
           <div class="row g-3">
             <div class="col-md-4">
@@ -255,13 +254,7 @@
                 <label class="form-label hero-tagline small mb-1 d-block">
                   Delete link-only pages <span class="text-muted">({{link_only}} currently)</span>
                 </label>
-                <p class="hero-tagline small text-muted mb-2">
-                  Unlike the actions above, this does <strong>not</strong> scrub the pages from
-                  other pages' link lists and does <strong>not</strong> add anything to exclusions -
-                  they can be rediscovered later via "Rebuild queue from index" on
-                  <a href="/admin/crawler">/admin/crawler</a> (automatic on every restart too).
-                </p>
-                <button class="btn btn-outline-danger btn-sm" type="submit">Delete link-only pages</button>
+                <button class="btn btn-outline-danger btn-sm mt-4" type="submit">Delete link-only pages</button>
               </form>
             </div>
           </div>
