@@ -930,6 +930,31 @@ fn topic_part_matches_focus(part: &str, search_focus_topics: &[String]) -> bool 
     search_focus_topics.is_empty() || search_focus_topics.iter().any(|f| f.eq_ignore_ascii_case(part))
 }
 
+/// Remove the seven fields from a serialized page's nested `analysis`
+/// object that duplicate `StoredPage`'s own top-level fields: title,
+/// summary, type, topic, questions, answers, claims. `analysis` (the full
+/// LLM response, kept verbatim for fields nothing else surfaces - entities,
+/// stance, confidence, the quality breakdown, etc.) otherwise carries a
+/// second copy of each, roughly doubling their stored size for zero
+/// benefit - every query, the text index, ranking, and every template read
+/// the top-level copies exclusively (confirmed nothing in this codebase
+/// reads them via `.analysis.*`). Used only at the one write path
+/// (`Store::upsert`) rather than on `DocumentAnalysis` itself, since that
+/// type is also the direct `/api/analyze` response body, which must keep
+/// returning the full schema callers already depend on. Reading a page
+/// back is unaffected either way: every field this removes has
+/// `#[serde(default)]` on `DocumentAnalysis`, so an older document that
+/// still has them and a fresh one that no longer does both deserialize
+/// identically. A no-op if `doc` has no `analysis` sub-document (shouldn't
+/// happen for a real `StoredPage`, but not worth failing over).
+fn strip_duplicate_analysis_fields(doc: &mut mongodb::bson::Document) {
+    if let Ok(analysis_doc) = doc.get_document_mut("analysis") {
+        for key in ["title", "summary", "type", "topic", "questions", "answers", "claims"] {
+            analysis_doc.remove(key);
+        }
+    }
+}
+
 impl Store {
     /// Connect to MongoDB and ensure required indexes exist.
     pub async fn connect(config: &DbConfig) -> Result<Self, String> {
@@ -1497,8 +1522,9 @@ impl Store {
     /// Insert or update a page, keyed by URL.
     pub async fn upsert(&self, page: &StoredPage) -> Result<(), String> {
         let filter = doc! { "url": &page.url };
-        let update_doc = mongodb::bson::to_document(page)
+        let mut update_doc = mongodb::bson::to_document(page)
             .map_err(|e| format!("Failed to serialize page: {}", e))?;
+        strip_duplicate_analysis_fields(&mut update_doc);
         self.pages
             .update_one(filter, doc! { "$set": update_doc })
             .upsert(true)
@@ -1993,7 +2019,6 @@ impl Store {
     /// domain/quality-bucket (both are derived client-side).
     pub async fn corpus_stats(
         &self,
-        top_domains: usize,
         top_languages: usize,
         stale_days: i64,
     ) -> Result<CorpusStats, String> {
@@ -2142,13 +2167,19 @@ impl Store {
             })
             .collect();
         by_domain.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.domain.cmp(&b.domain)));
-        by_domain.truncate(top_domains);
+        // Deliberately unbounded - an admin trying to spot an unwanted
+        // domain among many needs the whole list, not a top-N sample that
+        // silently hides anything past it (this used to be truncated to
+        // `top_domains`, and the breakdown wasn't even rendered anywhere on
+        // /admin/corpus, so a domain contributing mostly link_only clutter
+        // was invisible either way - see the corpus template's domain card
+        // and its filter box).
 
         let mut by_language: Vec<(String, u64)> = language_counts.into_iter().collect();
         by_language.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         by_language.truncate(top_languages);
 
-        // Deliberately unbounded, unlike by_domain/by_language above - an
+        // Deliberately unbounded, unlike by_language above - an
         // admin genuinely wants to see the full type/topic breakdown, not a
         // top-N sample of it. The card that renders this scrolls within a
         // fixed height instead (see .admin-kv in style.scss) rather than
@@ -2251,6 +2282,50 @@ impl Store {
         let cutoff = mongodb::bson::DateTime::from_system_time(cutoff.into());
         self.delete_matching(doc! { "fetched_at": { "$lt": cutoff } })
             .await
+    }
+
+    /// Delete every `link_only` page - bulk cleanup for stub-page clutter
+    /// (thin content, link-heavy pages, pages dropped for a full queue,
+    /// pages filtered by language) that were never going to appear in
+    /// search anyway. Unlike every other bulk-delete action above,
+    /// deliberately does **not** scrub these URLs from other pages'
+    /// `internal_links`/`external_links` arrays and does not add anything
+    /// to the crawl exclusions - a `link_only` page's entire value was
+    /// just "the crawler knows this URL exists," so leaving the link
+    /// intact on its parent page(s) is what lets it be rediscovered later
+    /// (via `crawler::rebuild_queue_from_index`, or a future re-fetch of
+    /// that parent) instead of being permanently forgotten the way the
+    /// other actions' scrubbing intentionally makes their targets. Returns
+    /// the deleted URLs purely for the caller's own bookkeeping (e.g.
+    /// clearing them from the in-memory seen-list) - there's nothing to
+    /// scrub in Qdrant either, since `link_only` pages are never embedded.
+    pub async fn delete_link_only_pages(&self) -> Result<Vec<String>, String> {
+        let raw: Collection<mongodb::bson::Document> = self.pages.clone_with_type();
+        let mut cursor = raw
+            .find(doc! { "status": STATUS_LINK_ONLY })
+            .projection(doc! { "url": 1, "_id": 0 })
+            .await
+            .map_err(|e| format!("Failed to find link-only pages: {}", e))?;
+
+        let mut urls = Vec::new();
+        while let Some(doc) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read link-only pages: {}", e))?
+        {
+            if let Ok(url) = doc.get_str("url") {
+                urls.push(url.to_string());
+            }
+        }
+        if urls.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.pages
+            .delete_many(doc! { "url": { "$in": urls.clone() } })
+            .await
+            .map_err(|e| format!("Failed to delete link-only pages: {}", e))?;
+        Ok(urls)
     }
 
     /// Find every URL matching `filter`, delete those documents, and scrub
@@ -2415,6 +2490,48 @@ mod tests {
     fn topic_part_matches_focus_is_case_insensitive() {
         let focus = vec!["Leadership".to_string()];
         assert!(topic_part_matches_focus("leadership", &focus));
+    }
+
+    #[test]
+    fn strip_duplicate_analysis_fields_removes_only_the_seven_duplicated_keys() {
+        let analysis = DocumentAnalysis {
+            title: Some("A real article".to_string()),
+            summary: Some("A summary".to_string()),
+            r#type: Some("news".to_string()),
+            topic: Some("technology".to_string()),
+            questions: vec!["Q?".to_string()],
+            answers: vec!["A.".to_string()],
+            claims: vec!["C.".to_string()],
+            language: Some("en".to_string()),
+            education_level: Some("undergraduate".to_string()),
+            ..Default::default()
+        };
+        let page = StoredPage::from_analysis(
+            "https://a.com".to_string(),
+            analysis,
+            vec![],
+            vec![],
+            &Settings::default(),
+        );
+        let mut doc = mongodb::bson::to_document(&page).unwrap();
+        strip_duplicate_analysis_fields(&mut doc);
+
+        let analysis_doc = doc.get_document("analysis").unwrap();
+        for key in ["title", "summary", "type", "topic", "questions", "answers", "claims"] {
+            assert!(!analysis_doc.contains_key(key), "analysis.{} should have been stripped", key);
+        }
+        // Fields with no top-level equivalent are untouched.
+        assert_eq!(analysis_doc.get_str("language").unwrap(), "en");
+        assert_eq!(analysis_doc.get_str("education_level").unwrap(), "undergraduate");
+
+        // The top-level copies - the ones everything actually reads - are untouched.
+        assert_eq!(doc.get_str("title").unwrap(), "A real article");
+        assert_eq!(doc.get_str("summary").unwrap(), "A summary");
+        assert_eq!(doc.get_str("type").unwrap(), "news");
+        assert_eq!(doc.get_str("topic").unwrap(), "technology");
+        assert_eq!(doc.get_array("questions").unwrap().len(), 1);
+        assert_eq!(doc.get_array("answers").unwrap().len(), 1);
+        assert_eq!(doc.get_array("claims").unwrap().len(), 1);
     }
 
     #[test]
