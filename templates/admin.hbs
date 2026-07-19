@@ -130,6 +130,8 @@
               <li><span>API auth enabled</span><span>{{api_auth_enabled}}</span></li>
               <li><span>Links pending verification</span><span>{{verify_queue_len}}</span></li>
               <li><span>Priority queue</span><span>{{priority_queue_len}}</span></li>
+              <li><span>Pending batch (awaiting submission)</span><span>{{batch_pending_len}}</span></li>
+              <li><span>Batches in flight</span><span>{{batch_in_flight_len}}</span></li>
             </ul>
             <div class="d-flex flex-wrap gap-2 mt-3">
               {{#if crawler_paused}}
