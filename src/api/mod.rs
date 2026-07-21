@@ -241,9 +241,6 @@ mod tests {
 ///   static assets, and health check, all open.
 pub fn create_router(state: SharedState) -> Router {
     let api_protected = Router::new()
-        .route("/robots.txt", axum::routing::get(|| async {
-            include_str!("../robots.txt")
-        }))
         .route("/api/analyze", axum::routing::post(analyze_handler))
         .route("/api/search", axum::routing::get(search_handler))
         .route(
@@ -360,8 +357,10 @@ pub fn create_router(state: SharedState) -> Router {
         ));
 
     let public = Router::new()
+        .route("/robots.txt", axum::routing::get(|| async {
+            include_str!("../robots.txt")
+        }))
         .route("/", axum::routing::get(ui_handler))
-        .route("robots.txt"), axum::routing::get(ServeFile::new("robots.txt"))
         .route("/static/style.css", axum::routing::get(style_handler))
         .route("/static/bootstrap.min.css", axum::routing::get(bootstrap_css_handler))
         .route(
