@@ -358,7 +358,7 @@ pub fn create_router(state: SharedState) -> Router {
 
     let public = Router::new()
         .route("/robots.txt", axum::routing::get(|| async {
-            include_str!("../robots.txt")
+            include_str!("../../robots.txt")
         }))
         .route("/", axum::routing::get(ui_handler))
         .route("/static/style.css", axum::routing::get(style_handler))
