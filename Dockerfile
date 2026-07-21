@@ -27,6 +27,7 @@ RUN useradd --system --create-home app
 WORKDIR /home/app
 
 COPY --from=builder /app/target/release/clairity /usr/local/bin/clairity
+COPY --from=builder /app/robots.txt /home/app/robots.txt
 
 USER app
 
