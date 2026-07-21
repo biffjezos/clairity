@@ -241,7 +241,7 @@ mod tests {
 ///   static assets, and health check, all open.
 pub fn create_router(state: SharedState) -> Router {
     let api_protected = Router::new()
-        .route("/robots.txt", get(|| async {
+        .route("/robots.txt", axum::routing::get(|| async {
             include_str!("../robots.txt")
         }))
         .route("/api/analyze", axum::routing::post(analyze_handler))
