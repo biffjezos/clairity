@@ -57,14 +57,27 @@ pub async fn crawler_status_handler(State(state): State<SharedState>) -> impl In
     )
 }
 
-/// Extract the client's IP for the token-issuance rate limit. Prefers
-/// `X-Forwarded-For` (Railway and most reverse proxies set this), falling
-/// back to a shared "unknown" bucket if it's absent.
-fn client_id(headers: &HeaderMap) -> String {
+/// Extract the client's IP for per-IP rate limiting - the token-issuance
+/// limit here, and the admin login throttle (see
+/// `admin::admin_login_handler`), which reuses this rather than
+/// duplicating the extraction logic.
+///
+/// Takes the *last* entry of `X-Forwarded-For`, not the first. The header
+/// is a comma-separated hop chain, and a proxy is only ever supposed to
+/// *append* to it, not rewrite what's already there - which means the
+/// first entry is whatever the original client claimed (nothing stops a
+/// request from arriving with `X-Forwarded-For: 1.1.1.1` already set before
+/// it ever reaches Railway's edge proxy), while the *last* entry is the one
+/// hop appended by that trusted proxy itself, reflecting the actual
+/// connecting IP it saw. Trusting the first entry - the previous behavior -
+/// let any client trivially defeat the per-IP limit by sending a different
+/// fake first hop on every request; the last entry is the one link in the
+/// chain a client can't forge.
+pub(crate) fn client_id(headers: &HeaderMap) -> String {
     headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
+        .and_then(|v| v.split(',').next_back())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string())
@@ -716,4 +729,49 @@ pub async fn analyze_handler(
     };
 
     (StatusCode::OK, Json(AnalysisResponse::Success(Box::new(result))))
+}
+
+#[cfg(test)]
+mod client_id_tests {
+    use super::*;
+
+    fn headers_with_xff(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", value.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn takes_the_last_hop_not_the_first() {
+        // The last entry is the one appended by the trusted edge proxy; a
+        // client sending its own request can put anything it likes in the
+        // earlier entries (here, a spoofed "1.1.1.1"), but not append
+        // anything *after* the proxy's own hop.
+        let headers = headers_with_xff("1.1.1.1, 203.0.113.9");
+        assert_eq!(client_id(&headers), "203.0.113.9");
+    }
+
+    #[test]
+    fn single_hop_is_used_as_is() {
+        let headers = headers_with_xff("203.0.113.9");
+        assert_eq!(client_id(&headers), "203.0.113.9");
+    }
+
+    #[test]
+    fn trims_whitespace_around_the_last_hop() {
+        let headers = headers_with_xff("1.1.1.1,  203.0.113.9 ");
+        assert_eq!(client_id(&headers), "203.0.113.9");
+    }
+
+    #[test]
+    fn falls_back_to_unknown_when_header_is_absent() {
+        let headers = HeaderMap::new();
+        assert_eq!(client_id(&headers), "unknown");
+    }
+
+    #[test]
+    fn falls_back_to_unknown_when_header_is_empty() {
+        let headers = headers_with_xff("");
+        assert_eq!(client_id(&headers), "unknown");
+    }
 }

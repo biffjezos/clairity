@@ -49,6 +49,11 @@ handlebars = "6"
 # Random token generation for API auth
 rand = "0.8"
 
+# Constant-time equality for the admin login check (already in the
+# dependency tree transitively via rustls, so this adds no new download) -
+# see `api::admin::constant_time_eq`.
+subtle = "2"
+
 # Wraps the event log's broadcast channel as a Stream for SSE
 tokio-stream = { version = "0.1", features = ["sync"] }
 

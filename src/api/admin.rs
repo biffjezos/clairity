@@ -17,11 +17,30 @@ use axum::{
     Form,
 };
 use serde::Deserialize;
+use subtle::ConstantTimeEq;
 use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
 
+use crate::api::handlers::client_id;
 use crate::api::SharedState;
 use crate::pipeline;
 use mongodb::bson::doc;
+
+/// Constant-time string equality - used for both the admin email and token
+/// comparison in `admin_login_handler` instead of `==`, which
+/// short-circuits at the first mismatched byte. Left as plain `==`, an
+/// attacker who can measure response timing precisely enough (a real,
+/// repeatedly-demonstrated class of attack - the same idea behind the
+/// timing side-channels historically found in HMAC-signature checks) could
+/// recover the correct email/token one byte at a time rather than needing
+/// to guess it whole.
+///
+/// Slice *length* is allowed to short-circuit (`ConstantTimeEq`'s own doc
+/// comment) - only the byte *values* need to be timing-safe here; the
+/// length of the configured admin email/token isn't a secret worth hiding,
+/// and nothing branches on it separately from the comparison itself.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
 
 /// `GET /admin/login`: render the login form. 404s if the admin area isn't
 /// configured, same as every other admin route.
@@ -44,15 +63,33 @@ pub struct LoginForm {
 /// on success, issue a session and set it as a cookie, then redirect to
 /// `/admin`. On failure, re-render the login form with an error - a plain
 /// page reload, not a stuck browser-native auth prompt.
+///
+/// Throttled per client IP (see `AdminSessions::is_login_throttled`) before
+/// any credential check happens - `/admin/login` has no other gate in front
+/// of it (it's the login page itself), so without this it's an open,
+/// unauthenticated brute-force target for the admin token.
 pub async fn admin_login_handler(
     State(state): State<SharedState>,
+    headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> impl IntoResponse {
     let Some(admin) = &state.config.admin else {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     };
 
-    if form.email == admin.email && form.token == admin.token {
+    let client = client_id(&headers);
+    if state.admin_sessions.is_login_throttled(&client) {
+        return render_login_page_with_status(&state, true, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    // Both sides are always compared - `&`, not `&&` - even though nothing
+    // here is lazily evaluated either way (both booleans are already fully
+    // computed before this line runs): kept as `&` so a future edit can't
+    // accidentally reintroduce a short-circuiting `&&` between them without
+    // it standing out as the odd one out.
+    let email_ok = constant_time_eq(&form.email, &admin.email);
+    let token_ok = constant_time_eq(&form.token, &admin.token);
+    if email_ok & token_ok {
         let session_token = state.admin_sessions.issue();
         let cookie = format!(
             "{}={}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=86400",
@@ -67,6 +104,7 @@ pub async fn admin_login_handler(
         return ([(header::SET_COOKIE, cookie)], Redirect::to("/admin")).into_response();
     }
 
+    state.admin_sessions.record_login_failure(&client);
     render_login_page(&state, true)
 }
 
@@ -89,15 +127,20 @@ pub async fn admin_logout_handler(State(state): State<SharedState>, headers: Hea
 }
 
 fn render_login_page(state: &SharedState, error: bool) -> axum::response::Response {
+    let status = if error { StatusCode::UNAUTHORIZED } else { StatusCode::OK };
+    render_login_page_with_status(state, error, status)
+}
+
+/// Same as `render_login_page`, but with an explicit status - lets
+/// `admin_login_handler` render the same error form with a `429` when the
+/// login throttle trips, instead of the `401` a bad credential guess gets.
+fn render_login_page_with_status(state: &SharedState, error: bool, status: StatusCode) -> axum::response::Response {
     let data = serde_json::json!({
         "error": error,
         "git_commit": state.config.git_commit,
     });
     match state.templates.render("admin_login", &data) {
-        Ok(html) => {
-            let status = if error { StatusCode::UNAUTHORIZED } else { StatusCode::OK };
-            (status, Html(html)).into_response()
-        }
+        Ok(html) => (status, Html(html)).into_response(),
         Err(e) => {
             eprintln!("Admin login template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()

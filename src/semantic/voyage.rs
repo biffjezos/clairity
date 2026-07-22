@@ -58,7 +58,16 @@ pub struct VoyageClient {
 impl VoyageClient {
     pub fn new(api_key: String, embed_model: String, query_model: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            // A bare `Client::new()` has no timeout at all - a hung Voyage
+            // request would otherwise block whatever called `embed`
+            // (indexing a crawled page, or a live search request) forever.
+            // 30s comfortably covers a real embedding call (a single short
+            // text, nowhere near an LLM analysis call's latency) while
+            // still failing a truly stuck connection in bounded time.
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .expect("VoyageClient: static timeout-only client configuration is always valid"),
             api_key,
             embed_model,
             query_model,
