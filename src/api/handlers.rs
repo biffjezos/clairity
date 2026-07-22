@@ -355,12 +355,52 @@ pub async fn link_check_handler(
     StatusCode::NO_CONTENT
 }
 
+/// Handler for `GET /api/ui/page-data`: the exact page data the search
+/// UI's own `GET /` handler renders (see `ui::pages::ui_handler`), as JSON
+/// - what a `SERVICE_MODE=ui` deployment fetches over HTTPS instead of
+/// calling `ui::pages::build_page_data` directly, since that process has no
+/// `state.db`/`state.semantic` to call it with. Routed inside
+/// `api_protected` (see `api::api_router`), so `API_AUTH_ENABLED`/
+/// `SERVICE_API_KEY` gate this the same as every other JSON API route.
+///
+/// `is_admin` is always `false` here - a deliberate, known limitation of
+/// the split deployment: the admin session cookie is set on (and only ever
+/// checked against) the API host, never the UI host a split-mode visitor
+/// actually talks to, so this endpoint has no way to recognize an admin
+/// caller at all. In practice that just means `UiResult.admin_score` is
+/// never populated for a `SERVICE_MODE=ui` visitor - those badges only ever
+/// appear in `SERVICE_MODE=all`, where one process serves both the admin
+/// session and the search page.
+pub async fn ui_page_data_handler(
+    State(state): State<SharedState>,
+    Query(params): Query<crate::ui::pages::UiQuery>,
+) -> impl IntoResponse {
+    let data = crate::ui::pages::build_page_data(&state, &params, false).await;
+    (StatusCode::OK, Json(data))
+}
+
 /// Handler for the `/analyze` endpoint.
 pub async fn analyze_handler(
     State(state): State<SharedState>,
     Json(mut request): Json<AnalysisRequest>,
 ) -> impl IntoResponse {
     state.stats.analyze_requests.fetch_add(1, Ordering::Relaxed);
+
+    // `/api/analyze` always needs an LLM backend - `config.llm` is only
+    // `None` in `ServiceMode::Ui`, and this route isn't even mounted there
+    // (see `api::api_router`, only reachable in `All`/`Api`). This guard is
+    // just cheap insurance against that assumption ever being wrong (a
+    // future routing change, a test that builds the router directly), not
+    // something expected to fire in practice.
+    let Some(llm_config) = state.config.llm.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(AnalysisResponse::Error(crate::models::AnalysisError::new(
+                "Analysis is not available on this instance (SERVICE_MODE does not include an LLM backend)",
+                None,
+            ))),
+        );
+    };
 
     // Normalize the URL before it's used as an identity key anywhere
     // (cache lookup, storage, crawl-queue seen-marking) - otherwise
@@ -583,7 +623,7 @@ pub async fn analyze_handler(
         ..request.analysis.clone()
     };
     let outcome = match pipeline::run_analysis(
-        &state.config.llm,
+        &llm_config,
         &cleaned_document,
         &analysis_config,
         settings.llm_prompt_caching_enabled,
@@ -607,7 +647,7 @@ pub async fn analyze_handler(
                         e,
                         Some(format!(
                             "Backend: {:?}, Model: {}",
-                            state.config.llm.backend_type, state.config.llm.model
+                            llm_config.backend_type, llm_config.model
                         )),
                     ),
                 )),
@@ -642,7 +682,7 @@ pub async fn analyze_handler(
                 &settings,
             );
             page.word_count = Some(word_count);
-            page.reasoning_model = Some(state.config.llm.model.clone());
+            page.reasoning_model = Some(llm_config.model.clone());
             if let Some(reason) =
                 pipeline::near_duplicate_reason(Some(db), state.semantic.as_ref(), &page, &settings).await
             {

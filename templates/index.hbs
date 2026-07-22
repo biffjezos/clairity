@@ -42,6 +42,12 @@
     <div class="row justify-content-center">
       <div class="col-lg-8">
 
+        {{#if api_error}}
+          <div class="alert alert-warning" role="alert">
+            {{api_error}}
+          </div>
+        {{/if}}
+
         {{#unless search_available}}
           <p class="empty-state text-center">
             Search isn't available yet — set <code>MONGODB_URI</code> to enable indexing and search.

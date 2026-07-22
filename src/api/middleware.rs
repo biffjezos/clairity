@@ -58,6 +58,16 @@ fn check_origin(request: &Request, allowed_origin: &Option<String>) -> Option<Re
 }
 
 /// Require a valid bearer token and charge it against its request quota.
+///
+/// Before the normal `AuthStore` lookup, a presented token is checked
+/// against `AuthConfig.service_api_key` (`SERVICE_API_KEY`), when
+/// configured - a constant-time comparison, same as the admin login check
+/// (see `auth::constant_time_eq`). A match is the trusted sibling UI-mode
+/// service calling on behalf of many searchers, not a single external
+/// caller, so it bypasses the per-token quota entirely rather than sharing
+/// (and quickly exhausting) one. Checked first so a matching service key
+/// never even touches `AuthStore` - it isn't a token that was ever issued
+/// via `POST /api/token`, so a lookup there would just fail.
 pub async fn require_api_auth(
     State(state): State<SharedState>,
     request: Request,
@@ -84,6 +94,12 @@ pub async fn require_api_auth(
             "Missing bearer token. Obtain one from POST /api/token.",
         );
     };
+
+    if let Some(service_key) = &state.config.auth.service_api_key {
+        if crate::auth::constant_time_eq(&token, service_key) {
+            return next.run(request).await;
+        }
+    }
 
     let charge_result = state.auth.check_and_charge(
         &token,
@@ -135,4 +151,62 @@ pub async fn require_admin_auth(
     }
 
     next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::api::{build_state, create_router};
+    use crate::config::AppConfig;
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use http::Request;
+    use tower::ServiceExt;
+
+    fn config_with_service_key(key: &str) -> AppConfig {
+        AppConfig {
+            auth: crate::config::AuthConfig {
+                enabled: true,
+                service_api_key: Some(key.to_string()),
+                ..AppConfig::default().auth
+            },
+            ..AppConfig::default()
+        }
+    }
+
+    /// A `SERVICE_API_KEY` match is checked before the `AuthStore` lookup
+    /// and bypasses it entirely - `/api/crawler/status` (an `api_protected`
+    /// route) succeeds even though no token was ever issued via
+    /// `POST /api/token`.
+    #[tokio::test]
+    async fn matching_service_key_bypasses_normal_token_auth() {
+        let state = build_state(config_with_service_key("sibling-secret"), None, None, None);
+        let app = create_router(state);
+
+        let request = Request::builder()
+            .uri("/api/crawler/status")
+            .header("authorization", "Bearer sibling-secret")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// A non-matching bearer token falls through to the normal `AuthStore`
+    /// lookup instead - and since it was never issued, that fails with the
+    /// usual "invalid token" response, not treated as a service key.
+    #[tokio::test]
+    async fn non_matching_service_key_falls_through_to_normal_token_validation() {
+        let state = build_state(config_with_service_key("sibling-secret"), None, None, None);
+        let app = create_router(state);
+
+        let request = Request::builder()
+            .uri("/api/crawler/status")
+            .header("authorization", "Bearer some-other-token")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
 }

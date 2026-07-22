@@ -614,8 +614,16 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
 
     // Bulk background indexing uses the optional cheaper LLM_INDEX_*
     // backend when configured, falling back to the same backend
-    // /api/analyze uses when it isn't - see `AppConfig.llm_index`.
-    let llm_config = state.config.llm_index.as_ref().unwrap_or(&state.config.llm);
+    // /api/analyze uses when it isn't - see `AppConfig.llm_index`. Neither
+    // is ever `None` in practice - the crawler bot only runs in `All`/`Api`
+    // mode (see `main.rs`), which both require `config.llm` - but this is
+    // still `Option` at the type level, so handle it the same way the other
+    // two call sites do rather than panicking.
+    let Some(llm_config) = state.config.llm_index.as_ref().or(state.config.llm.as_ref()) else {
+        return Err(
+            "No LLM backend configured (SERVICE_MODE does not include an LLM backend)".to_string(),
+        );
+    };
     let analysis_config = AnalysisConfig {
         detect_aggregator_pages: matches!(settings.near_duplicate_detection.as_str(), "llm" | "both"),
         document_types: settings.document_types.clone(),
@@ -927,7 +935,10 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
         return;
     }
 
-    let llm_config = state.config.llm_index.as_ref().unwrap_or(&state.config.llm);
+    let Some(llm_config) = state.config.llm_index.as_ref().or(state.config.llm.as_ref()) else {
+        tracing::error!("Cannot poll batches: no LLM backend configured (SERVICE_MODE does not include an LLM backend)");
+        return;
+    };
     let backend = match crate::llm::create_backend(llm_config).await {
         Ok(b) => b,
         Err(e) => {
@@ -994,7 +1005,11 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
 /// the next submission attempt (see `requeue_batch`) - not re-crawled -
 /// since nothing about the fetch/extraction step was at fault.
 async fn submit_pending_batch(state: &SharedState, pages: Vec<crate::crawler::batch::PendingPage>, reason: &str) {
-    let llm_config = state.config.llm_index.as_ref().unwrap_or(&state.config.llm);
+    let Some(llm_config) = state.config.llm_index.as_ref().or(state.config.llm.as_ref()) else {
+        tracing::error!("Cannot submit batch: no LLM backend configured (SERVICE_MODE does not include an LLM backend)");
+        requeue_batch(state, pages, "no LLM backend available");
+        return;
+    };
     let backend = match crate::llm::create_backend(llm_config).await {
         Ok(b) => b,
         Err(e) => {

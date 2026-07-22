@@ -18,3 +18,4 @@ pub mod pipeline;
 pub mod preprocessing;
 pub mod prompt;
 pub mod semantic;
+pub mod ui;

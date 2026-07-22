@@ -11,6 +11,17 @@ A REST service for semantic document analysis using LLM backends. Clairity recei
 - **Type/Topic Filtering**: Optional two-step filtering to reject off-topic documents early
 - **Health Check**: `/health` endpoint for monitoring
 
+## Architecture
+
+By default this is a single process serving the JSON API, the admin UI, and
+a server-rendered public search UI together (`SERVICE_MODE=all`). It can
+also be split into two separate deployments of the same image -
+`SERVICE_MODE=api` (JSON API + admin UI) and `SERVICE_MODE=ui` (public
+search UI only, calling the API deployment over HTTPS for its data) - so
+the search-facing traffic can scale and fail independently from the
+analysis/crawling backend. See [DEPLOYMENT.md](DEPLOYMENT.md#running-the-ui-and-api-as-separate-services)
+for how to configure and run the split.
+
 ## Schema
 
 The service analyzes documents and extracts the following fields:

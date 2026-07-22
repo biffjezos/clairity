@@ -5,11 +5,106 @@ use std::env;
 
 use crate::llm::{BackendType, LlmConfig};
 
+/// Which half (or both) of the service this process runs, set via
+/// `SERVICE_MODE` - the split that lets the public search UI run as its own
+/// deployment, talking to a separate API deployment over HTTPS, while the
+/// default (`All`) keeps everything in one process exactly as before this
+/// existed.
+///
+/// The admin UI (`/admin/*`, `/api/admin/*`) always stays with the API
+/// service - it's part of `Api`/`All`, never `Ui` - since it needs direct
+/// access to the database/crawler/stats that only the API side has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceMode {
+    /// Everything in one process: the JSON API, the admin UI, and the
+    /// public search UI. The only mode that existed before `SERVICE_MODE`
+    /// was introduced, and still the default.
+    All,
+    /// JSON API + admin UI only, no public search UI. Requires the same
+    /// configuration `All` does (LLM, optionally Mongo/semantic/crawler).
+    Api,
+    /// Public search UI only, calling an `Api`-mode deployment over HTTPS
+    /// for its data (see `AppConfig.api_client`). Does not require
+    /// `LLM_API_KEY`, `MONGODB_URI`, or any of the other API-side
+    /// configuration - none of it is used in this mode.
+    Ui,
+}
+
+impl std::str::FromStr for ServiceMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "api" => Ok(Self::Api),
+            "ui" => Ok(Self::Ui),
+            _ => Err(format!(
+                "Invalid SERVICE_MODE value: {} (expected all, api, or ui)",
+                s
+            )),
+        }
+    }
+}
+
+impl Default for ServiceMode {
+    fn default() -> Self {
+        Self::All
+    }
+}
+
+#[cfg(test)]
+mod service_mode_tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_three_values_case_insensitively() {
+        assert_eq!("all".parse::<ServiceMode>(), Ok(ServiceMode::All));
+        assert_eq!("ALL".parse::<ServiceMode>(), Ok(ServiceMode::All));
+        assert_eq!("api".parse::<ServiceMode>(), Ok(ServiceMode::Api));
+        assert_eq!("Api".parse::<ServiceMode>(), Ok(ServiceMode::Api));
+        assert_eq!("ui".parse::<ServiceMode>(), Ok(ServiceMode::Ui));
+        assert_eq!("UI".parse::<ServiceMode>(), Ok(ServiceMode::Ui));
+    }
+
+    #[test]
+    fn invalid_value_is_a_config_error() {
+        assert!("nope".parse::<ServiceMode>().is_err());
+    }
+
+    #[test]
+    fn default_is_all() {
+        assert_eq!(ServiceMode::default(), ServiceMode::All);
+    }
+}
+
+/// Configuration for the UI service's HTTP client to reach the API service
+/// (`SERVICE_MODE=ui` only) - see `ui::api_client::ApiClient`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiClientConfig {
+    /// `API_BASE_URL`, trailing slash stripped - e.g.
+    /// `https://api.example.com` or `https://localhost:8443` for local
+    /// development against a self-signed cert (see `TLS_SELF_SIGNED`).
+    pub base_url: String,
+    /// Optional extra root CA (`API_CA_CERT_PATH`) the UI's HTTP client
+    /// trusts, in addition to the platform's normal trust store - needed to
+    /// talk to the API service's self-signed dev cert without disabling
+    /// certificate verification entirely (which this never offers an option
+    /// to do).
+    pub ca_cert_path: Option<String>,
+}
+
 /// Application configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
+    /// Which half of the service this process runs - see `ServiceMode`.
+    #[serde(default)]
+    pub service_mode: ServiceMode,
     /// LLM backend configuration, used for on-demand `/api/analyze` calls.
-    pub llm: LlmConfig,
+    /// `None` only in `ServiceMode::Ui` (that mode never calls an LLM
+    /// directly - it fetches everything from the API service instead);
+    /// required (a load error if missing) in `All`/`Api`.
+    pub llm: Option<LlmConfig>,
     /// Optional separate, typically cheaper, LLM backend for the background
     /// crawler's bulk indexing calls (e.g. Mistral instead of Anthropic) -
     /// `None` (the default) means the crawler reuses `llm`, same as before
@@ -33,6 +128,17 @@ pub struct AppConfig {
     pub auth: AuthConfig,
     /// Admin area credentials. `None` (unset) means the admin area is disabled.
     pub admin: Option<AdminConfig>,
+    /// How the UI service reaches the API service - `Some` only in
+    /// `ServiceMode::Ui`, built from `API_BASE_URL`/`API_CA_CERT_PATH`.
+    /// `None` in `All`/`Api`, since those modes serve data directly rather
+    /// than fetching it over HTTP.
+    pub api_client: Option<ApiClientConfig>,
+    /// TLS listener configuration, resolved from `TLS_CERT_PATH`/
+    /// `TLS_KEY_PATH`/`TLS_SELF_SIGNED` - see `TlsMode::resolve`. Plain HTTP
+    /// (Railway's usual path, where edge TLS already terminates HTTPS) unless
+    /// one of those is set.
+    #[serde(skip)]
+    pub tls: TlsMode,
     /// Short git commit SHA identifying this build, shown in the UI footer
     /// and used to cache-bust static assets across deploys. Prefers the
     /// `RAILWAY_GIT_COMMIT_SHA` runtime env var (set automatically by
@@ -83,6 +189,16 @@ pub struct AuthConfig {
     /// Maximum tokens a single client IP may obtain within `quota_window_secs`.
     #[serde(default = "default_max_tokens_per_ip")]
     pub max_tokens_per_ip: u32,
+    /// Optional shared secret (`SERVICE_API_KEY`) a sibling UI-mode service
+    /// presents as its bearer token instead of a normal issued access token
+    /// - see `api::middleware::require_api_auth`. A match bypasses the
+    /// per-token quota entirely (it's the trusted sibling service making
+    /// requests on behalf of many searchers, not a single external caller),
+    /// and is checked before the `AuthStore` lookup. `None` (unset) means
+    /// this bypass is simply never offered - normal token auth is unaffected
+    /// either way.
+    #[serde(default)]
+    pub service_api_key: Option<String>,
 }
 
 fn default_token_ttl_secs() -> i64 {
@@ -132,6 +248,124 @@ pub struct SemanticConfig {
     pub qdrant_url: String,
     pub qdrant_api_key: String,
     pub qdrant_collection: String,
+}
+
+/// Where the TLS listener config (`TLS_CERT_PATH`/`TLS_KEY_PATH`/
+/// `TLS_SELF_SIGNED`) resolves to. Kept separate from the env-reading in
+/// `TlsMode::resolve` so the resolution *logic* - which combination of env
+/// vars wins - is unit-testable without touching the filesystem or actually
+/// binding a listener (see `main.rs` for the code that does the binding).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TlsMode {
+    /// No TLS at this process - plain HTTP. The default, and the right
+    /// choice on Railway, where the platform's edge already terminates
+    /// HTTPS before traffic reaches this process.
+    #[default]
+    PlainHttp,
+    /// Serve HTTPS using an operator-provided certificate/key pair.
+    Tls { cert_path: String, key_path: String },
+    /// Serve HTTPS using a generated-on-first-run, dev-only self-signed
+    /// certificate (see `main.rs`'s TLS startup code for where it's
+    /// generated/cached under `tls-dev/`). Never appropriate in production -
+    /// nothing trusts it but a client explicitly configured to (see
+    /// `API_CA_CERT_PATH`).
+    SelfSigned,
+}
+
+impl TlsMode {
+    /// Resolve which `TlsMode` applies from the three relevant env vars.
+    /// `TLS_CERT_PATH`/`TLS_KEY_PATH` (both present) wins over
+    /// `TLS_SELF_SIGNED=true`, which wins over the plain-HTTP default - an
+    /// operator-provided cert is always more intentional than the
+    /// self-signed fallback, so it takes priority if both happen to be set.
+    pub fn resolve(
+        cert_path: Option<String>,
+        key_path: Option<String>,
+        self_signed: bool,
+    ) -> Self {
+        match (cert_path, key_path) {
+            (Some(cert_path), Some(key_path)) => Self::Tls { cert_path, key_path },
+            _ if self_signed => Self::SelfSigned,
+            _ => Self::PlainHttp,
+        }
+    }
+
+    /// Resolve directly from the process environment (`TLS_CERT_PATH`,
+    /// `TLS_KEY_PATH`, `TLS_SELF_SIGNED`) - the entry point `AppConfig::load`
+    /// actually calls; `resolve` above is what's unit-tested.
+    fn from_env() -> Self {
+        let self_signed = env::var("TLS_SELF_SIGNED")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        Self::resolve(
+            env::var("TLS_CERT_PATH").ok(),
+            env::var("TLS_KEY_PATH").ok(),
+            self_signed,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tls_mode_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_plain_http() {
+        assert_eq!(TlsMode::resolve(None, None, false), TlsMode::PlainHttp);
+    }
+
+    #[test]
+    fn self_signed_when_flag_set_and_no_cert_paths() {
+        assert_eq!(TlsMode::resolve(None, None, true), TlsMode::SelfSigned);
+    }
+
+    #[test]
+    fn explicit_cert_and_key_win() {
+        assert_eq!(
+            TlsMode::resolve(Some("cert.pem".to_string()), Some("key.pem".to_string()), false),
+            TlsMode::Tls {
+                cert_path: "cert.pem".to_string(),
+                key_path: "key.pem".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn explicit_cert_and_key_win_over_self_signed_flag() {
+        // Both set at once: an operator-provided cert is always the more
+        // deliberate choice, so it takes priority rather than erroring or
+        // picking arbitrarily.
+        assert_eq!(
+            TlsMode::resolve(Some("cert.pem".to_string()), Some("key.pem".to_string()), true),
+            TlsMode::Tls {
+                cert_path: "cert.pem".to_string(),
+                key_path: "key.pem".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn only_one_of_cert_or_key_path_falls_back_to_plain_http() {
+        // A partial config (e.g. a typo'd env var name) shouldn't silently
+        // enable self-signed mode instead - it should look like nothing was
+        // configured, the same as neither being set.
+        assert_eq!(
+            TlsMode::resolve(Some("cert.pem".to_string()), None, false),
+            TlsMode::PlainHttp
+        );
+        assert_eq!(
+            TlsMode::resolve(None, Some("key.pem".to_string()), false),
+            TlsMode::PlainHttp
+        );
+    }
+
+    #[test]
+    fn only_one_of_cert_or_key_path_falls_back_to_self_signed_if_flag_set() {
+        assert_eq!(
+            TlsMode::resolve(Some("cert.pem".to_string()), None, true),
+            TlsMode::SelfSigned
+        );
+    }
 }
 
 /// Crawl scope: which links the crawler bot is allowed to follow.
@@ -217,20 +451,41 @@ impl AppConfig {
         // Try to load from .env file first
         dotenvy::dotenv().ok();
 
-        let backend_type = env::var("LLM_BACKEND")
-            .unwrap_or_else(|_| "openai".to_string())
-            .parse::<BackendType>()
-            .map_err(|_| "Invalid LLM_BACKEND value".to_string())?;
+        let service_mode = env::var("SERVICE_MODE")
+            .unwrap_or_else(|_| "all".to_string())
+            .parse::<ServiceMode>()?;
 
-        let api_key = env::var("LLM_API_KEY")
-            .map_err(|_| "LLM_API_KEY environment variable not set".to_string())?;
+        // The LLM backend is required in `All`/`Api` (both call it directly,
+        // either interactively via /api/analyze or in bulk via the
+        // crawler), but deliberately *not read at all* in `Ui` - that mode
+        // never touches an LLM, and requiring LLM_API_KEY there would defeat
+        // the point of being able to run the UI service with none of the
+        // API-side secrets.
+        let llm = if service_mode == ServiceMode::Ui {
+            None
+        } else {
+            let backend_type = env::var("LLM_BACKEND")
+                .unwrap_or_else(|_| "openai".to_string())
+                .parse::<BackendType>()
+                .map_err(|_| "Invalid LLM_BACKEND value".to_string())?;
 
-        let model = env::var("LLM_MODEL").unwrap_or_else(|_| default_model_for(backend_type));
+            let api_key = env::var("LLM_API_KEY")
+                .map_err(|_| "LLM_API_KEY environment variable not set".to_string())?;
 
-        let timeout = env::var("LLM_TIMEOUT")
-            .unwrap_or_else(|_| "30".to_string())
-            .parse::<u64>()
-            .map_err(|_| "Invalid LLM_TIMEOUT value".to_string())?;
+            let model = env::var("LLM_MODEL").unwrap_or_else(|_| default_model_for(backend_type));
+
+            let timeout = env::var("LLM_TIMEOUT")
+                .unwrap_or_else(|_| "30".to_string())
+                .parse::<u64>()
+                .map_err(|_| "Invalid LLM_TIMEOUT value".to_string())?;
+
+            Some(LlmConfig {
+                backend_type,
+                api_key,
+                model,
+                timeout,
+            })
+        };
 
         let port = env::var("PORT")
             .unwrap_or_else(|_| "3000".to_string())
@@ -310,6 +565,7 @@ impl AppConfig {
                 .unwrap_or_else(|_| "5".to_string())
                 .parse::<u32>()
                 .map_err(|_| "Invalid MAX_TOKENS_PER_IP value".to_string())?,
+            service_api_key: env::var("SERVICE_API_KEY").ok(),
         };
 
         // Optional separate backend for the crawler's bulk indexing calls,
@@ -344,6 +600,23 @@ impl AppConfig {
             _ => None,
         };
 
+        // Only built (and required) in `Ui` mode - `All`/`Api` serve data
+        // directly and never need to call out to another Clairity instance.
+        let api_client = if service_mode == ServiceMode::Ui {
+            let base_url = env::var("API_BASE_URL")
+                .map_err(|_| "API_BASE_URL environment variable not set (required when SERVICE_MODE=ui)".to_string())?
+                .trim_end_matches('/')
+                .to_string();
+            Some(ApiClientConfig {
+                base_url,
+                ca_cert_path: env::var("API_CA_CERT_PATH").ok(),
+            })
+        } else {
+            None
+        };
+
+        let tls = TlsMode::from_env();
+
         let git_commit = env::var("RAILWAY_GIT_COMMIT_SHA")
             .ok()
             .filter(|s| !s.is_empty())
@@ -351,12 +624,8 @@ impl AppConfig {
             .unwrap_or_else(default_git_commit);
 
         Ok(Self {
-            llm: LlmConfig {
-                backend_type,
-                api_key,
-                model,
-                timeout,
-            },
+            service_mode,
+            llm,
             llm_index,
             port,
             log_level,
@@ -365,6 +634,8 @@ impl AppConfig {
             crawler,
             auth,
             admin,
+            api_client,
+            tls,
             git_commit,
         })
     }
@@ -373,12 +644,13 @@ impl AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            llm: LlmConfig {
+            service_mode: ServiceMode::All,
+            llm: Some(LlmConfig {
                 backend_type: BackendType::OpenAI,
                 api_key: "".to_string(),
                 model: "gpt-4".to_string(),
                 timeout: 30,
-            },
+            }),
             llm_index: None,
             port: 3000,
             log_level: "info".to_string(),
@@ -398,8 +670,11 @@ impl Default for AppConfig {
                 max_requests_per_token: default_max_requests_per_token(),
                 quota_window_secs: default_quota_window_secs(),
                 max_tokens_per_ip: default_max_tokens_per_ip(),
+                service_api_key: None,
             },
             admin: None,
+            api_client: None,
+            tls: TlsMode::PlainHttp,
             git_commit: default_git_commit(),
         }
     }

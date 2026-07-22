@@ -7,6 +7,29 @@ use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use subtle::ConstantTimeEq;
+
+/// Constant-time string equality - used anywhere a secret supplied by the
+/// caller (an admin login token, a `SERVICE_API_KEY` bearer token) is
+/// compared against the configured value, instead of `==`, which
+/// short-circuits at the first mismatched byte. Left as plain `==`, an
+/// attacker who can measure response timing precisely enough (a real,
+/// repeatedly-demonstrated class of attack - the same idea behind the
+/// timing side-channels historically found in HMAC-signature checks) could
+/// recover the correct secret one byte at a time rather than needing to
+/// guess it whole.
+///
+/// Slice *length* is allowed to short-circuit (`ConstantTimeEq`'s own doc
+/// comment) - only the byte *values* need to be timing-safe here; the
+/// length of a configured secret isn't itself worth hiding, and nothing
+/// branches on it separately from the comparison itself.
+///
+/// Shared by `api::admin::admin_login_handler` (email/token) and
+/// `api::middleware::require_api_auth` (the `SERVICE_API_KEY` bypass) so
+/// this logic lives in exactly one place.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
 
 /// A single issued token's expiry and current quota window.
 struct TokenRecord {
@@ -130,6 +153,22 @@ fn generate_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_time_eq_matches_equal_strings() {
+        assert!(constant_time_eq("secret-token", "secret-token"));
+    }
+
+    #[test]
+    fn constant_time_eq_rejects_different_strings() {
+        assert!(!constant_time_eq("secret-token", "wrong-token"));
+        assert!(!constant_time_eq("secret-token", "secret-tokeX"));
+    }
+
+    #[test]
+    fn constant_time_eq_rejects_different_lengths() {
+        assert!(!constant_time_eq("short", "much-longer-string"));
+    }
 
     #[test]
     fn issued_token_is_valid_and_charges_quota() {

@@ -17,30 +17,13 @@ use axum::{
     Form,
 };
 use serde::Deserialize;
-use subtle::ConstantTimeEq;
 use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
 
 use crate::api::handlers::client_id;
 use crate::api::SharedState;
+use crate::auth::constant_time_eq;
 use crate::pipeline;
 use mongodb::bson::doc;
-
-/// Constant-time string equality - used for both the admin email and token
-/// comparison in `admin_login_handler` instead of `==`, which
-/// short-circuits at the first mismatched byte. Left as plain `==`, an
-/// attacker who can measure response timing precisely enough (a real,
-/// repeatedly-demonstrated class of attack - the same idea behind the
-/// timing side-channels historically found in HMAC-signature checks) could
-/// recover the correct email/token one byte at a time rather than needing
-/// to guess it whole.
-///
-/// Slice *length* is allowed to short-circuit (`ConstantTimeEq`'s own doc
-/// comment) - only the byte *values* need to be timing-safe here; the
-/// length of the configured admin email/token isn't a secret worth hiding,
-/// and nothing branches on it separately from the comparison itself.
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    a.as_bytes().ct_eq(b.as_bytes()).into()
-}
 
 /// `GET /admin/login`: render the login form. 404s if the admin area isn't
 /// configured, same as every other admin route.
@@ -1359,7 +1342,7 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
         // something" when the real story is "something else went wrong,
         // check the deploy log."
         "env_semantic_configured": state.config.semantic.is_some(),
-        "env_llm_model": &state.config.llm.model,
+        "env_llm_model": state.config.llm.as_ref().map(|c| c.model.clone()),
         "env_llm_index_configured": state.config.llm_index.is_some(),
         "env_llm_index_model": state.config.llm_index.as_ref().map(|c| c.model.clone()),
         "git_commit": state.config.git_commit,
@@ -1744,9 +1727,13 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "batch_timeout_hours": settings.batch_timeout_hours,
         "schema_preview": schema_preview,
         "instructions_preview": instructions_preview,
-        "llm_backend": format!("{:?}", state.config.llm.backend_type),
-        "llm_model": &state.config.llm.model,
-        "llm_timeout_secs": state.config.llm.timeout,
+        // `state.config.llm` is only `None` in `ServiceMode::Ui`, which
+        // doesn't mount the admin UI at all (see `api::api_router`) - these
+        // render as blank fields rather than failing the whole page if that
+        // assumption is ever wrong.
+        "llm_backend": state.config.llm.as_ref().map(|c| format!("{:?}", c.backend_type)),
+        "llm_model": state.config.llm.as_ref().map(|c| c.model.clone()),
+        "llm_timeout_secs": state.config.llm.as_ref().map(|c| c.timeout),
         "env_llm_backend_set": std::env::var("LLM_BACKEND").is_ok(),
         "env_llm_api_key_set": std::env::var("LLM_API_KEY").is_ok(),
         "env_llm_model_set": std::env::var("LLM_MODEL").is_ok(),
@@ -2709,7 +2696,7 @@ mod tests {
     /// nothing at all.
     #[tokio::test]
     async fn successful_login_redirects_to_admin_with_303_and_sets_cookie() {
-        let state = build_state(config_with_admin(), None, None);
+        let state = build_state(config_with_admin(), None, None, None);
         let app = create_router(state);
 
         let request = Request::builder()
@@ -2728,7 +2715,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_login_rerenders_the_form_with_401_not_a_redirect() {
-        let state = build_state(config_with_admin(), None, None);
+        let state = build_state(config_with_admin(), None, None, None);
         let app = create_router(state);
 
         let request = Request::builder()
@@ -2746,7 +2733,7 @@ mod tests {
 
     #[tokio::test]
     async fn unauthenticated_admin_page_redirects_to_login() {
-        let state = build_state(config_with_admin(), None, None);
+        let state = build_state(config_with_admin(), None, None, None);
         let app = create_router(state);
 
         let request = Request::builder()
@@ -2790,7 +2777,7 @@ mod tests {
     /// through the real router instead of just unit-testing `form_values`).
     #[tokio::test]
     async fn saving_search_settings_with_one_focus_badge_selected_succeeds() {
-        let state = build_state(config_with_admin(), None, None);
+        let state = build_state(config_with_admin(), None, None, None);
         let app = create_router(state);
 
         let login_request = Request::builder()

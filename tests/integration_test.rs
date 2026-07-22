@@ -127,12 +127,13 @@ fn test_config_loading() {
     // This test would normally set environment variables
     // For now, we just test that the default config works
     let config = AppConfig {
-        llm: LlmConfig {
+        service_mode: clairity::config::ServiceMode::All,
+        llm: Some(LlmConfig {
             backend_type: BackendType::OpenAI,
             api_key: "test-key".to_string(),
             model: "gpt-4".to_string(),
             timeout: 30,
-        },
+        }),
         llm_index: None,
         port: 3000,
         log_level: "info".to_string(),
@@ -152,14 +153,17 @@ fn test_config_loading() {
             max_requests_per_token: 30,
             quota_window_secs: 3600,
             max_tokens_per_ip: 5,
+            service_api_key: None,
         },
         admin: None,
+        api_client: None,
+        tls: clairity::config::TlsMode::PlainHttp,
         git_commit: "test".to_string(),
     };
 
     assert_eq!(config.port, 3000);
-    assert_eq!(config.llm.model, "gpt-4");
-    assert_eq!(config.llm.timeout, 30);
+    assert_eq!(config.llm.as_ref().unwrap().model, "gpt-4");
+    assert_eq!(config.llm.as_ref().unwrap().timeout, 30);
 }
 
 /// Test that the analysis config has correct defaults.

@@ -2,6 +2,20 @@
 //! header, a search input, a results section, and a footer. No client-side
 //! JS beyond Bootstrap's own bundle and a small vanilla-JS toggle for the
 //! per-result detail badges - the form is a plain GET to `/`.
+//!
+//! Split into two layers so the exact same page-building logic works both
+//! when this process has direct DB/search access (`SERVICE_MODE=all`/`api`)
+//! and when it's a separate UI-only process fetching the same data over
+//! HTTPS from an API-mode deployment (`SERVICE_MODE=ui`, see
+//! `ui::api_client::ApiClient`):
+//!
+//! - [`build_page_data`] does all of the DB/search work and produces a
+//!   [`UiPageData`] - this is also, unmodified, the JSON body served by
+//!   `GET /api/ui/page-data` (see `api::handlers::ui_page_data_handler`).
+//! - [`ui_handler`] either calls `build_page_data` directly (this process
+//!   has a `db`) or fetches the same shape over HTTP from `API_BASE_URL`
+//!   (this process is `SERVICE_MODE=ui`, see `AppState.api_client`), then
+//!   renders the `index` template either way.
 
 use axum::{
     extract::{Query, State},
@@ -34,8 +48,11 @@ const MAX_DISPLAYED_RESULTS: usize = 20;
 /// here.
 const MAX_BADGE_CANDIDATES: usize = 300;
 
-/// Query parameters accepted by `GET /`.
-#[derive(Debug, Clone, Deserialize)]
+/// Query parameters accepted by `GET /` (this service, rendering HTML) and
+/// `GET /api/ui/page-data` (the API service, returning the same query's
+/// JSON) - `Serialize` so `ui::api_client::ApiClient` can forward these
+/// straight through as the outbound request's query string.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiQuery {
     #[serde(default)]
     pub q: Option<String>,
@@ -51,8 +68,8 @@ pub struct UiQuery {
 /// "Claims", "Methods", "Warnings". Always present even when `items` is
 /// empty, so the badge still shows up with a generic "none found" message
 /// rather than disappearing.
-#[derive(Debug, Clone, Serialize)]
-struct DetailSection {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetailSection {
     label: String,
     items: Vec<String>,
     count: usize,
@@ -87,8 +104,8 @@ fn detail_sections(analysis: &DocumentAnalysis) -> Vec<DetailSection> {
 /// `show_badge_limitations`/`show_badge_warnings`) - always built, since
 /// which of these actually render is a template-level decision driven by
 /// those settings, not something computed per-result.
-#[derive(Debug, Clone, Serialize)]
-struct QualityBadges {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QualityBadges {
     answer_quality: String,
     evidence_quality: String,
     solving_quality: String,
@@ -129,8 +146,16 @@ impl QualityBadges {
 /// is true, and only for genuine ranked search results (topic/type browsing
 /// has no relevance/overall score to show, since there's no query to rank
 /// against).
-#[derive(Debug, Clone, Serialize)]
-struct AdminScoreView {
+///
+/// Known, accepted limitation of the split-service deployment
+/// (`SERVICE_MODE=ui`): the admin session cookie lives on the API host, not
+/// the UI host, so `GET /api/ui/page-data` (see
+/// `handlers::ui_page_data_handler`) always builds its page data with
+/// `is_admin = false`, and this field is therefore never populated when the
+/// UI runs as its own service - admin score badges only ever appear in
+/// `SERVICE_MODE=all`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminScoreView {
     /// `ScoredPage::relevance_score` - combined keyword/semantic match
     /// strength, before any quality multiplier.
     relevance: String,
@@ -160,8 +185,8 @@ fn is_admin_request(state: &SharedState, headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct UiResult {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiResult {
     url: String,
     title: String,
     summary: String,
@@ -204,8 +229,8 @@ impl From<StoredPage> for UiResult {
 /// browser decodes right back to `&` before parsing the URL, so a name
 /// containing `&`, `#`, or `+` would silently truncate or corrupt the query
 /// string.
-#[derive(Debug, Clone, Serialize)]
-struct Badge {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Badge {
     name: String,
     encoded_name: String,
     count: u64,
@@ -222,35 +247,272 @@ impl Badge {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct UiTemplateData {
-    query: String,
-    has_query: bool,
-    active_topic: Option<String>,
-    active_type: Option<String>,
-    search_available: bool,
-    result_count: usize,
-    result_label: String,
-    results: Vec<UiResult>,
-    topic_badges: Vec<Badge>,
-    type_badges: Vec<Badge>,
+/// Everything the `index` template needs to render a response to `GET /` -
+/// built once by [`build_page_data`], then either rendered directly (this
+/// process has a `db`) or serialized to JSON by `GET /api/ui/page-data` and
+/// deserialized back on the other side by a `SERVICE_MODE=ui` process's
+/// `ui_handler`. `Serialize + Deserialize` on purpose: this struct *is* the
+/// wire format between the two services, not just the template context -
+/// keeping them the same type means the two can never drift apart.
+///
+/// Deliberately excludes `git_commit`: each service stamps its own build's
+/// SHA onto the page it renders, rather than the API service's build
+/// leaking into the UI service's footer (or vice versa) - see `ui_handler`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UiPageData {
+    pub query: String,
+    pub has_query: bool,
+    pub active_topic: Option<String>,
+    pub active_type: Option<String>,
+    pub search_available: bool,
+    pub result_count: usize,
+    pub result_label: String,
+    pub results: Vec<UiResult>,
+    pub topic_badges: Vec<Badge>,
+    pub type_badges: Vec<Badge>,
     /// Visitor-facing badge visibility (see `Settings.show_badge_*`) - one
     /// setting per page, not per-result, so these live at the top level and
     /// the template reaches them via `../` from inside `{{#each results}}`.
-    show_badge_type: bool,
-    show_badge_topic: bool,
-    show_badge_confidence: bool,
-    show_badge_qualities: bool,
-    show_badge_penalties: bool,
-    show_badge_limitations: bool,
-    show_badge_warnings: bool,
-    show_badge_paywall: bool,
-    show_badge_citations: bool,
+    pub show_badge_type: bool,
+    pub show_badge_topic: bool,
+    pub show_badge_confidence: bool,
+    pub show_badge_qualities: bool,
+    pub show_badge_penalties: bool,
+    pub show_badge_limitations: bool,
+    pub show_badge_warnings: bool,
+    pub show_badge_paywall: bool,
+    pub show_badge_citations: bool,
     /// Whether the analysis-confidence badge should carry an expand/
     /// collapse arrow at all - true when at least one of
     /// qualities/penalties/limitations/warnings/paywall/citations is
     /// enabled, so there's actually something for it to reveal.
-    has_expandable_badges: bool,
+    pub has_expandable_badges: bool,
+    /// Set when the search backend couldn't fully do its job: an internal
+    /// DB/search error (`SERVICE_MODE=all`/`api`, built straight into this
+    /// field by `build_page_data`) or the UI service's HTTP call to the API
+    /// service failing outright (`SERVICE_MODE=ui`, set by `ui_handler`
+    /// instead, since in that case `build_page_data` never even ran).
+    /// Always a short, generic, visitor-facing message - never the
+    /// underlying cause, which is logged (`tracing::error!`/`warn!`) at the
+    /// point of failure instead. Rendered as a Bootstrap alert above the
+    /// results column when `Some`.
+    pub api_error: Option<String>,
+}
+
+/// The trimmed query/topic/type derived from `UiQuery`, and whether any of
+/// them is actually set - shared by [`build_page_data`] (which needs it to
+/// decide what to search for) and `ui_handler`'s fallback path (which needs
+/// it to fill in a "search unavailable" response without ever calling
+/// `build_page_data` at all, since there's no `db` to call it with).
+struct QueryState {
+    query: String,
+    has_query: bool,
+    active_topic: Option<String>,
+    active_type: Option<String>,
+}
+
+fn resolve_query_state(params: &UiQuery) -> QueryState {
+    let query = params.q.clone().unwrap_or_default();
+    let trimmed = query.trim().to_string();
+    let active_topic = params
+        .topic
+        .clone()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let active_type = params
+        .r#type
+        .clone()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let has_query = !trimmed.is_empty() || active_topic.is_some() || active_type.is_some();
+
+    QueryState {
+        query: trimmed,
+        has_query,
+        active_topic,
+        active_type,
+    }
+}
+
+/// Build the full page data for `GET /` / `GET /api/ui/page-data`: runs the
+/// free-text/topic/type search (or badge counts for the empty landing
+/// page) directly against `state.db`/`state.semantic`, and always returns a
+/// `UiPageData` - even when the search backend isn't configured
+/// (`search_available: false`) or an internal DB/search call fails
+/// (`api_error: Some(...)`, empty results), never an `Err`, since there's
+/// always *something* valid to render.
+///
+/// Counts towards `state.stats.search_requests` - the one and only place
+/// that happens for the search UI (as opposed to the JSON `/api/search`
+/// endpoint, which counts separately in `handlers::search_handler`). This
+/// matters for `SERVICE_MODE=ui`: that process's own `ui_handler` never
+/// calls this function directly (it has no `db` to call it with) - it
+/// fetches `GET /api/ui/page-data` from the API service instead, which is
+/// what actually calls this function and does the counting, on the API
+/// service's own `stats`. So a request is counted exactly once, on
+/// whichever process actually did the search work, regardless of topology.
+pub(crate) async fn build_page_data(state: &SharedState, params: &UiQuery, is_admin: bool) -> UiPageData {
+    let query_state = resolve_query_state(params);
+    let QueryState {
+        query: trimmed,
+        has_query,
+        active_topic,
+        active_type,
+    } = query_state;
+
+    let search_available = state.db.is_some();
+
+    if has_query {
+        state.stats.search_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let mut results: Vec<UiResult> = Vec::new();
+    let mut topic_badges: Vec<Badge> = Vec::new();
+    let mut type_badges: Vec<Badge> = Vec::new();
+    let mut api_error: Option<String> = None;
+    let settings = if let Some(db) = &state.db {
+        db.load_settings().await.unwrap_or_default()
+    } else {
+        crate::db::Settings::default()
+    };
+
+    if let Some(db) = &state.db {
+        if let Some(topic) = &active_topic {
+            match db.find_by_topic(topic, MAX_DISPLAYED_RESULTS as i64, &settings).await {
+                Ok(pages) => results = pages.into_iter().map(UiResult::from).collect(),
+                Err(e) => {
+                    tracing::warn!("UI topic browse failed: {}", e);
+                    api_error = Some("Search is temporarily unavailable.".to_string());
+                }
+            }
+        } else if let Some(r#type) = &active_type {
+            match db.find_by_type(r#type, MAX_DISPLAYED_RESULTS as i64, &settings).await {
+                Ok(pages) => results = pages.into_iter().map(UiResult::from).collect(),
+                Err(e) => {
+                    tracing::warn!("UI type browse failed: {}", e);
+                    api_error = Some("Search is temporarily unavailable.".to_string());
+                }
+            }
+        } else if !trimmed.is_empty() {
+            match crate::pipeline::hybrid_search(
+                db,
+                state.semantic.as_ref(),
+                &settings,
+                &trimmed,
+                MAX_DISPLAYED_RESULTS,
+            )
+            .await
+            {
+                Ok(scored_pages) => {
+                    results = scored_pages
+                        .into_iter()
+                        .map(|scored| {
+                            let admin_score = is_admin.then(|| build_admin_score(&scored));
+                            let mut result = UiResult::from(scored.page);
+                            result.admin_score = admin_score;
+                            result
+                        })
+                        .collect();
+                }
+                Err(e) => {
+                    tracing::warn!("UI search failed: {}", e);
+                    api_error = Some("Search is temporarily unavailable.".to_string());
+                }
+            }
+        } else {
+            // `landing_page_types`/`landing_page_topics` narrow "browse by..."
+            // to a *subset* of what search focus already allows - never wider
+            // than it - so a large-enough candidate set is fetched first
+            // (still search-focus-filtered by `type_counts`/`topic_counts`
+            // itself) and then reduced to the eligible names before
+            // truncating to `max_displayed_types`/`max_displayed_topics`.
+            // Both calls are already sorted by count descending, so filtering
+            // then truncating keeps "the X largest among eligible", not just
+            // "the first X eligible in arbitrary order".
+            match db.type_counts(MAX_BADGE_CANDIDATES, &settings).await {
+                Ok(counts) => {
+                    type_badges = counts
+                        .into_iter()
+                        .filter(|(name, _)| {
+                            settings.landing_page_types.is_empty()
+                                || settings.landing_page_types.iter().any(|f| f.eq_ignore_ascii_case(name))
+                        })
+                        .take(settings.max_displayed_types)
+                        .map(|(name, count)| Badge::new(name, count))
+                        .collect()
+                }
+                Err(e) => {
+                    tracing::warn!("UI type_counts failed: {}", e);
+                    api_error = Some("Search is temporarily unavailable.".to_string());
+                }
+            }
+            match db.topic_counts(MAX_BADGE_CANDIDATES, &settings).await {
+                Ok(counts) => {
+                    topic_badges = counts
+                        .into_iter()
+                        .filter(|(name, _)| {
+                            settings.landing_page_topics.is_empty()
+                                || settings.landing_page_topics.iter().any(|f| f.eq_ignore_ascii_case(name))
+                        })
+                        .take(settings.max_displayed_topics)
+                        .map(|(name, count)| Badge::new(name, count))
+                        .collect()
+                }
+                Err(e) => {
+                    tracing::warn!("UI topic_counts failed: {}", e);
+                    api_error = Some("Search is temporarily unavailable.".to_string());
+                }
+            }
+        }
+    }
+
+    let result_count = results.len();
+    let result_label = format!(
+        "{} result{}",
+        result_count,
+        if result_count == 1 { "" } else { "s" }
+    );
+
+    let has_expandable_badges = settings.show_badge_qualities
+        || settings.show_badge_penalties
+        || settings.show_badge_limitations
+        || settings.show_badge_warnings
+        || settings.show_badge_paywall
+        || settings.show_badge_citations;
+
+    UiPageData {
+        query: trimmed,
+        has_query,
+        active_topic,
+        active_type,
+        search_available,
+        result_count,
+        result_label,
+        results,
+        topic_badges,
+        type_badges,
+        show_badge_type: settings.show_badge_type,
+        show_badge_topic: settings.show_badge_topic,
+        show_badge_confidence: settings.show_badge_confidence,
+        show_badge_qualities: settings.show_badge_qualities,
+        show_badge_penalties: settings.show_badge_penalties,
+        show_badge_limitations: settings.show_badge_limitations,
+        show_badge_warnings: settings.show_badge_warnings,
+        show_badge_paywall: settings.show_badge_paywall,
+        show_badge_citations: settings.show_badge_citations,
+        has_expandable_badges,
+        api_error,
+    }
+}
+
+/// The `index` template's actual render context: `UiPageData`'s fields
+/// flattened alongside `git_commit`, which every service stamps with its
+/// own build rather than carrying it over the wire (see `UiPageData`'s doc
+/// comment).
+#[derive(Debug, Clone, Serialize)]
+struct RenderContext<'a> {
+    #[serde(flatten)]
+    page: &'a UiPageData,
     git_commit: String,
 }
 
@@ -281,163 +543,77 @@ pub async fn bootstrap_js_handler() -> impl IntoResponse {
 /// Handler for the search UI (`GET /`). Renders the landing state (with
 /// topic/type badges), free-text search results (`?q=...`), topic browsing
 /// (`?topic=...`), and type browsing (`?type=...`) from the same template.
+///
+/// Two different data sources depending on `state.api_client`:
+/// - `None` (`SERVICE_MODE=all`/`api`): calls [`build_page_data`] directly.
+/// - `Some` (`SERVICE_MODE=ui`): fetches the same shape from
+///   `GET {API_BASE_URL}/api/ui/page-data` instead - this process has no
+///   `db` to call `build_page_data` with. A failure there (connect error,
+///   timeout, non-2xx, bad JSON) renders the page anyway, with empty
+///   results and a generic `api_error` - the underlying cause is logged via
+///   `tracing::error!`, never shown to the visitor.
 pub async fn ui_handler(
     State(state): State<SharedState>,
     Query(params): Query<UiQuery>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let is_admin = is_admin_request(&state, &headers);
-    let query = params.q.unwrap_or_default();
-    let trimmed = query.trim().to_string();
-    let active_topic = params
-        .topic
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
-    let active_type = params
-        .r#type
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
-    let has_query = !trimmed.is_empty() || active_topic.is_some() || active_type.is_some();
-    let search_available = state.db.is_some();
 
-    // The admin "Search requests" counter previously only counted hits to
-    // the JSON API (`search_handler`), so it stayed at 0 for the site's
-    // actual primary usage - a person searching via this page. Free-text
-    // search, topic browsing, and type browsing all count as a search
-    // request here; the empty landing page (`has_query == false`) doesn't.
-    if has_query {
-        state.stats.search_requests.fetch_add(1, Ordering::Relaxed);
-    }
-
-    let mut results: Vec<UiResult> = Vec::new();
-    let mut topic_badges: Vec<Badge> = Vec::new();
-    let mut type_badges: Vec<Badge> = Vec::new();
-    let settings = if let Some(db) = &state.db {
-        db.load_settings().await.unwrap_or_default()
-    } else {
-        crate::db::Settings::default()
-    };
-
-    if let Some(db) = &state.db {
-        if let Some(topic) = &active_topic {
-            match db.find_by_topic(topic, MAX_DISPLAYED_RESULTS as i64, &settings).await {
-                Ok(pages) => results = pages.into_iter().map(UiResult::from).collect(),
-                Err(e) => tracing::warn!("UI topic browse failed: {}", e),
-            }
-        } else if let Some(r#type) = &active_type {
-            match db.find_by_type(r#type, MAX_DISPLAYED_RESULTS as i64, &settings).await {
-                Ok(pages) => results = pages.into_iter().map(UiResult::from).collect(),
-                Err(e) => tracing::warn!("UI type browse failed: {}", e),
-            }
-        } else if !trimmed.is_empty() {
-            match crate::pipeline::hybrid_search(
-                db,
-                state.semantic.as_ref(),
-                &settings,
-                &trimmed,
-                MAX_DISPLAYED_RESULTS,
-            )
-            .await
-            {
-                Ok(scored_pages) => {
-                    results = scored_pages
-                        .into_iter()
-                        .map(|scored| {
-                            let admin_score = is_admin.then(|| build_admin_score(&scored));
-                            let mut result = UiResult::from(scored.page);
-                            result.admin_score = admin_score;
-                            result
-                        })
-                        .collect();
+    let page = if let Some(client) = &state.api_client {
+        match client.fetch_page_data(&params).await {
+            Ok(data) => data,
+            Err(e) => {
+                tracing::error!("Failed to fetch page data from API backend: {}", e);
+                let query_state = resolve_query_state(&params);
+                UiPageData {
+                    query: query_state.query,
+                    has_query: query_state.has_query,
+                    active_topic: query_state.active_topic,
+                    active_type: query_state.active_type,
+                    result_label: "0 results".to_string(),
+                    api_error: Some(
+                        "Search is temporarily unavailable - the API backend could not be reached.".to_string(),
+                    ),
+                    ..Default::default()
                 }
-                Err(e) => tracing::warn!("UI search failed: {}", e),
-            }
-        } else {
-            // `landing_page_types`/`landing_page_topics` narrow "browse by..."
-            // to a *subset* of what search focus already allows - never wider
-            // than it - so a large-enough candidate set is fetched first
-            // (still search-focus-filtered by `type_counts`/`topic_counts`
-            // itself) and then reduced to the eligible names before
-            // truncating to `max_displayed_types`/`max_displayed_topics`.
-            // Both calls are already sorted by count descending, so filtering
-            // then truncating keeps "the X largest among eligible", not just
-            // "the first X eligible in arbitrary order".
-            match db.type_counts(MAX_BADGE_CANDIDATES, &settings).await {
-                Ok(counts) => {
-                    type_badges = counts
-                        .into_iter()
-                        .filter(|(name, _)| {
-                            settings.landing_page_types.is_empty()
-                                || settings.landing_page_types.iter().any(|f| f.eq_ignore_ascii_case(name))
-                        })
-                        .take(settings.max_displayed_types)
-                        .map(|(name, count)| Badge::new(name, count))
-                        .collect()
-                }
-                Err(e) => tracing::warn!("UI type_counts failed: {}", e),
-            }
-            match db.topic_counts(MAX_BADGE_CANDIDATES, &settings).await {
-                Ok(counts) => {
-                    topic_badges = counts
-                        .into_iter()
-                        .filter(|(name, _)| {
-                            settings.landing_page_topics.is_empty()
-                                || settings.landing_page_topics.iter().any(|f| f.eq_ignore_ascii_case(name))
-                        })
-                        .take(settings.max_displayed_topics)
-                        .map(|(name, count)| Badge::new(name, count))
-                        .collect()
-                }
-                Err(e) => tracing::warn!("UI topic_counts failed: {}", e),
             }
         }
-    }
+    } else {
+        build_page_data(&state, &params, is_admin).await
+    };
 
-    let result_count = results.len();
-    let result_label = format!(
-        "{} result{}",
-        result_count,
-        if result_count == 1 { "" } else { "s" }
-    );
-
-    let has_expandable_badges = settings.show_badge_qualities
-        || settings.show_badge_penalties
-        || settings.show_badge_limitations
-        || settings.show_badge_warnings
-        || settings.show_badge_paywall
-        || settings.show_badge_citations;
-
-    let data = UiTemplateData {
-        query: trimmed,
-        has_query,
-        active_topic,
-        active_type,
-        search_available,
-        result_count,
-        result_label,
-        results,
-        topic_badges,
-        type_badges,
-        show_badge_type: settings.show_badge_type,
-        show_badge_topic: settings.show_badge_topic,
-        show_badge_confidence: settings.show_badge_confidence,
-        show_badge_qualities: settings.show_badge_qualities,
-        show_badge_penalties: settings.show_badge_penalties,
-        show_badge_limitations: settings.show_badge_limitations,
-        show_badge_warnings: settings.show_badge_warnings,
-        show_badge_paywall: settings.show_badge_paywall,
-        show_badge_citations: settings.show_badge_citations,
-        has_expandable_badges,
+    let context = RenderContext {
+        page: &page,
         git_commit: state.config.git_commit.clone(),
     };
 
-    match state.templates.render("index", &data) {
+    match state.templates.render("index", &context) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!("Template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
+}
+
+/// `SERVICE_MODE=ui` forwarder for `POST /api/link-check`: the searcher's
+/// browser only ever knows about this (the UI) service, so its
+/// `navigator.sendBeacon` call (see `templates/index.hbs`) lands here
+/// first; this just re-POSTs it on to the API service, which owns
+/// `state.verify_queue` and actually queues it (see
+/// `handlers::link_check_handler`). Fire-and-forget: always responds `204`
+/// regardless of whether the forward itself succeeded, same as the
+/// API-side handler it's standing in for (`sendBeacon` never reads the
+/// response body/status anyway) - a forward failure is logged at `warn`,
+/// not surfaced to the caller.
+pub async fn link_check_forward_handler(
+    State(state): State<SharedState>,
+    Query(params): Query<crate::models::LinkCheckQuery>,
+) -> impl IntoResponse {
+    if let Some(client) = &state.api_client {
+        client.forward_link_check(&params.url).await;
+    }
+    StatusCode::NO_CONTENT
 }
 
 #[cfg(test)]
@@ -450,6 +626,14 @@ mod tests {
             .register_template_string("index", include_str!("../../templates/index.hbs"))
             .expect("template should register");
         templates
+    }
+
+    fn render(page: &UiPageData) -> String {
+        let context = RenderContext {
+            page,
+            git_commit: "test".to_string(),
+        };
+        registry().render("index", &context).unwrap()
     }
 
     fn scored_page(quality: crate::models::Quality) -> crate::pipeline::ScoredPage {
@@ -509,96 +693,48 @@ mod tests {
         assert_eq!(score.quality, "-2.00");
     }
 
-    /// A minimal, valid `UiTemplateData` (empty landing page, default badge
+    /// A minimal, valid `UiPageData` (empty landing page, default badge
     /// visibility) for tests that only care about a couple of fields -
     /// callers override what they need with struct-update syntax.
-    fn landing_data() -> UiTemplateData {
-        UiTemplateData {
-            query: String::new(),
-            has_query: false,
-            active_topic: None,
-            active_type: None,
+    fn landing_data() -> UiPageData {
+        UiPageData {
             search_available: true,
-            result_count: 0,
             result_label: "0 results".to_string(),
-            results: vec![],
-            topic_badges: vec![],
-            type_badges: vec![],
             show_badge_type: true,
             show_badge_topic: true,
             show_badge_confidence: true,
-            show_badge_qualities: false,
-            show_badge_penalties: false,
-            show_badge_limitations: false,
-            show_badge_warnings: false,
-            show_badge_paywall: false,
-            show_badge_citations: false,
-            has_expandable_badges: false,
-            git_commit: "test".to_string(),
+            ..Default::default()
         }
     }
 
     #[test]
     fn renders_landing_state_without_db() {
-        let data = UiTemplateData {
-            query: String::new(),
-            has_query: false,
-            active_topic: None,
-            active_type: None,
+        let data = UiPageData {
             search_available: false,
-            result_count: 0,
             result_label: "0 results".to_string(),
-            results: vec![],
-            topic_badges: vec![],
-            type_badges: vec![],
             show_badge_type: true,
             show_badge_topic: true,
             show_badge_confidence: true,
-            show_badge_qualities: false,
-            show_badge_penalties: false,
-            show_badge_limitations: false,
-            show_badge_warnings: false,
-            show_badge_paywall: false,
-            show_badge_citations: false,
-            has_expandable_badges: false,
-            git_commit: "test".to_string(),
+            ..Default::default()
         };
 
-        let html = registry().render("index", &data).unwrap();
+        let html = render(&data);
         assert!(html.contains("Ask a question."));
         assert!(html.contains("MONGODB_URI"));
     }
 
     #[test]
     fn renders_topic_and_type_badges_on_landing_page() {
-        let data = UiTemplateData {
-            query: String::new(),
-            has_query: false,
-            active_topic: None,
-            active_type: None,
-            search_available: true,
-            result_count: 0,
-            result_label: "0 results".to_string(),
-            results: vec![],
+        let data = UiPageData {
             topic_badges: vec![
                 Badge::new("technology".to_string(), 5),
                 Badge::new("peace & conflict".to_string(), 2),
             ],
             type_badges: vec![Badge::new("blog".to_string(), 3)],
-            show_badge_type: true,
-            show_badge_topic: true,
-            show_badge_confidence: true,
-            show_badge_qualities: false,
-            show_badge_penalties: false,
-            show_badge_limitations: false,
-            show_badge_warnings: false,
-            show_badge_paywall: false,
-            show_badge_citations: false,
-            has_expandable_badges: false,
-            git_commit: "test".to_string(),
+            ..landing_data()
         };
 
-        let html = registry().render("index", &data).unwrap();
+        let html = render(&data);
         assert!(html.contains("technology"));
         assert!(html.contains("peace &amp; conflict"));
         assert!(html.contains("?topic=technology"));
@@ -610,12 +746,9 @@ mod tests {
 
     #[test]
     fn renders_result_cards_with_badges_and_detail_sections() {
-        let data = UiTemplateData {
+        let data = UiPageData {
             query: "how do I avoid X".to_string(),
             has_query: true,
-            active_topic: None,
-            active_type: None,
-            search_available: true,
             result_count: 1,
             result_label: "1 result".to_string(),
             results: vec![UiResult {
@@ -651,22 +784,12 @@ mod tests {
                 },
                 admin_score: None,
             }],
-            topic_badges: vec![],
-            type_badges: vec![],
-            show_badge_type: true,
-            show_badge_topic: true,
-            show_badge_confidence: true,
             show_badge_qualities: true,
-            show_badge_penalties: false,
-            show_badge_limitations: false,
-            show_badge_warnings: false,
-            show_badge_paywall: false,
-            show_badge_citations: false,
             has_expandable_badges: true,
-            git_commit: "test".to_string(),
+            ..landing_data()
         };
 
-        let html = registry().render("index", &data).unwrap();
+        let html = render(&data);
         assert!(html.contains("Avoiding X"));
         assert!(html.contains("https://example.com/article"));
         assert!(html.contains("badge-type"));
@@ -715,7 +838,7 @@ mod tests {
             admin_score: None,
         }];
 
-        let html = registry().render("index", &data).unwrap();
+        let html = render(&data);
         assert!(html.contains("analysis confidence"));
         // The inline <script> always references the ".quality-toggle" CSS
         // class (it's static boilerplate, not conditional), so check for
@@ -759,21 +882,87 @@ mod tests {
             admin_score: None,
         }];
 
-        let html = registry().render("index", &data).unwrap();
+        let html = render(&data);
         assert!(!html.contains("analysis confidence"));
         assert!(html.contains("class=\"quality-toggle\""));
     }
 
     #[test]
     fn renders_no_results_state() {
-        let data = UiTemplateData {
+        let data = UiPageData {
             query: "nonexistent topic".to_string(),
             has_query: true,
             result_label: "0 results".to_string(),
             ..landing_data()
         };
 
-        let html = registry().render("index", &data).unwrap();
+        let html = render(&data);
         assert!(html.contains("No indexed pages answer that yet."));
+    }
+
+    #[test]
+    fn renders_api_error_alert_when_set() {
+        let data = UiPageData {
+            has_query: true,
+            api_error: Some("Search is temporarily unavailable.".to_string()),
+            ..landing_data()
+        };
+
+        let html = render(&data);
+        assert!(html.contains("alert alert-warning"));
+        assert!(html.contains("Search is temporarily unavailable."));
+    }
+
+    #[test]
+    fn omits_api_error_alert_when_unset() {
+        let html = render(&landing_data());
+        assert!(!html.contains("alert alert-warning"));
+    }
+
+    #[test]
+    fn ui_page_data_round_trips_through_json() {
+        // UiPageData is the wire format GET /api/ui/page-data returns and a
+        // SERVICE_MODE=ui process's ui_handler deserializes back - confirm
+        // a value with every kind of field populated survives that trip
+        // unchanged, not just the trivial all-default case.
+        let mut data = landing_data();
+        data.results.push(UiResult {
+            url: "https://example.com".to_string(),
+            title: "T".to_string(),
+            summary: "S".to_string(),
+            r#type: Some("blog".to_string()),
+            topic: Some("technology".to_string()),
+            confidence_pct: Some(90),
+            authors: Some("Jane Doe".to_string()),
+            detail_sections: vec![DetailSection {
+                label: "Claims".to_string(),
+                items: vec!["x".to_string()],
+                count: 1,
+            }],
+            quality_badges: QualityBadges {
+                answer_quality: "0.80".to_string(),
+                evidence_quality: "0.50".to_string(),
+                solving_quality: "0.10".to_string(),
+                unanswered_penalty: "0.00".to_string(),
+                unsupported_claims_penalty: "0.00".to_string(),
+                limitations_penalty: "0.00".to_string(),
+                warnings_penalty: "0.00".to_string(),
+                is_paywalled: true,
+                citation_count: Some("3".to_string()),
+            },
+            admin_score: Some(AdminScoreView {
+                relevance: "0.5".to_string(),
+                quality: "1.0".to_string(),
+                overall: "0.6".to_string(),
+            }),
+        });
+        data.api_error = Some("Search is temporarily unavailable.".to_string());
+
+        let json = serde_json::to_string(&data).unwrap();
+        let round_tripped: UiPageData = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped.results.len(), 1);
+        assert_eq!(round_tripped.api_error, data.api_error);
+        assert_eq!(round_tripped.results[0].url, "https://example.com");
+        assert!(round_tripped.results[0].admin_score.is_some());
     }
 }
