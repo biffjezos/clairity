@@ -46,6 +46,12 @@
         resumed on <a href="/admin">/admin</a>.
       </div>
     {{/if}}
+    {{#if daily_budget_at_limit}}
+      <div class="alert alert-warning">
+        Daily budget reached ({{daily_spent_so_far}} / {{llm_daily_budget_usd}}) - crawler blocked until the next
+        UTC day, or raise the daily budget below.
+      </div>
+    {{/if}}
 
     <form method="post" action="/api/admin/llm-settings">
       <div class="card mb-4">
@@ -86,14 +92,24 @@
           <h6 class="card-subtitle mb-3">Budget <a href="/admin/handbook#llm-cost-budget" class="text-muted">(?)</a></h6>
           <div class="row g-2 mb-2">
             <div class="col-6 col-md-3">
-              <label for="llm-max-budget" class="form-label hero-tagline small mb-1">Max budget (0 = unlimited)</label>
+              <label for="llm-max-budget" class="form-label hero-tagline small mb-1">Lifetime max budget (0 = unlimited)</label>
               <input type="number" min="0" step="0.01" id="llm-max-budget" name="llm_max_budget_usd"
                      class="form-control form-control-sm" value="{{llm_max_budget_usd}}">
+            </div>
+            <div class="col-6 col-md-3">
+              <label for="llm-daily-budget" class="form-label hero-tagline small mb-1">Daily max budget, UTC (0 = unlimited)</label>
+              <input type="number" min="0" step="0.01" id="llm-daily-budget" name="llm_daily_budget_usd"
+                     class="form-control form-control-sm" value="{{llm_daily_budget_usd}}">
             </div>
           </div>
           <p class="hero-tagline small mb-0">
             ≈<strong><span id="pages-for-budget">{{#if has_cost_estimate}}{{#if has_budget}}{{pages_for_budget}}{{else}}—{{/if}}{{else}}—{{/if}}</span></strong> pages
             &nbsp;·&nbsp; spent since last reset: {{spent_so_far}}{{#if has_budget}} / {{llm_max_budget_usd}}{{/if}}
+          </p>
+          <p class="hero-tagline small mb-0 text-muted">
+            Spent today (UTC): {{daily_spent_so_far}}{{#if has_daily_budget}} / {{llm_daily_budget_usd}}{{/if}} -
+            unlike the lifetime budget, this one clears itself automatically at the next UTC day, on top of
+            (not instead of) the lifetime ceiling above.
           </p>
         </div>
       </div>

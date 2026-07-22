@@ -154,6 +154,8 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
         batch_processing_enabled,
         llm_max_budget_usd,
         spent_so_far,
+        llm_daily_budget_usd,
+        daily_spent_so_far,
     ) = if let Some(db) = &state.db {
         let total = db.count().await.unwrap_or(0);
         let usable = db.count_usable().await.unwrap_or(0);
@@ -175,6 +177,14 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
             settings.llm_price_per_million_input_tokens,
             settings.llm_price_per_million_output_tokens,
         );
+        // Read-only display of today's spend, computed the same way
+        // `crawler::bot::run_one_tick` does (see `Settings::daily_budget_gate`) -
+        // this handler never mutates/persists the baseline itself (that only
+        // happens on an actual crawler tick), so a stale (not-yet-rolled)
+        // baseline here just means "today's spend since whenever it last
+        // rolled," same live-computed-not-stored spirit as `spent_so_far`.
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let daily_spent_so_far = settings.daily_budget_gate(&stats, &today).day_spend_usd;
         (
             true,
             Some(total),
@@ -185,6 +195,8 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
             settings.batch_processing_enabled,
             settings.llm_max_budget_usd,
             spent_so_far,
+            settings.llm_daily_budget_usd,
+            daily_spent_so_far,
         )
     } else {
         (
@@ -195,6 +207,8 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
             state.config.crawler.max_indexed_pages,
             state.config.crawler.min_content_words,
             false,
+            0.0,
+            0.0,
             0.0,
             0.0,
         )
@@ -221,8 +235,15 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
         // Same idea as `crawler_at_index_limit`, for the LLM budget cap -
         // see `crawler::bot::run_one_tick`.
         "crawler_at_budget_limit": state.crawl_queue.is_at_budget_limit(),
+        // Same idea again, for the *daily* LLM budget cap (see
+        // `Settings::llm_daily_budget_usd`) - distinct from
+        // `crawler_at_budget_limit` above since it self-clears at the next
+        // UTC day rather than needing an admin to raise the lifetime cap.
+        "crawler_at_daily_budget_limit": state.crawl_queue.is_at_daily_budget_limit(),
         "llm_max_budget_usd": llm_max_budget_usd,
         "llm_spent_so_far": format!("{:.4}", spent_so_far),
+        "llm_daily_budget_usd": llm_daily_budget_usd,
+        "llm_daily_spent_so_far": format!("{:.4}", daily_spent_so_far),
         "crawler_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
         "queue_len": state.crawl_queue.queue_len(),
         "seen_len": state.crawl_queue.seen_len(),
@@ -1281,6 +1302,11 @@ pub async fn resume_crawler_handler(State(state): State<SharedState>) -> impl In
         Some("still blocked: max indexed pages limit reached - raise the limit or delete some documents".to_string())
     } else if state.crawl_queue.is_at_budget_limit() {
         Some("still blocked: LLM budget limit reached - raise the budget on /admin/llm".to_string())
+    } else if state.crawl_queue.is_at_daily_budget_limit() {
+        Some(
+            "still blocked: daily LLM budget limit reached - resumes automatically at the next UTC day, or raise it on /admin/llm"
+                .to_string(),
+        )
     } else if state.priority_queue.len() == 0 && state.crawl_queue.queue_len() == 0 {
         Some("queue is empty - add a seed URL to give the crawler something to do".to_string())
     } else {
@@ -1542,6 +1568,12 @@ pub async fn admin_llm_handler(State(state): State<SharedState>) -> impl IntoRes
         settings.llm_price_per_million_input_tokens,
         settings.llm_price_per_million_output_tokens,
     );
+    // See `overview_stats_json`'s own comment - this is purely a read-only
+    // display, computed live rather than from whatever's currently
+    // persisted, so it always reflects "spend since the baseline would roll
+    // to if a tick ran right now."
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let daily_spent_so_far = settings.daily_budget_gate(&stats_snapshot, &today).day_spend_usd;
 
     let data = serde_json::json!({
         "db_configured": state.db.is_some(),
@@ -1549,6 +1581,10 @@ pub async fn admin_llm_handler(State(state): State<SharedState>) -> impl IntoRes
         "llm_price_per_million_output_tokens": settings.llm_price_per_million_output_tokens,
         "llm_max_budget_usd": settings.llm_max_budget_usd,
         "has_budget": settings.llm_max_budget_usd > 0.0,
+        "llm_daily_budget_usd": settings.llm_daily_budget_usd,
+        "has_daily_budget": settings.llm_daily_budget_usd > 0.0,
+        "daily_spent_so_far": format!("{:.4}", daily_spent_so_far),
+        "daily_budget_at_limit": state.crawl_queue.is_at_daily_budget_limit(),
         "batch_size": settings.batch_size,
         "estimated_cost_per_batch": estimated_batch_cost(&settings, &stats_snapshot),
         "cost_estimate_uses_real_data": tokens_are_real_data,
@@ -1587,6 +1623,8 @@ pub struct LlmSettingsForm {
     pub llm_price_per_million_output_tokens: f64,
     #[serde(default)]
     pub llm_max_budget_usd: f64,
+    #[serde(default)]
+    pub llm_daily_budget_usd: f64,
 }
 
 /// Snapshot the current cumulative token counters as the budget baseline -
@@ -1600,6 +1638,20 @@ fn reset_llm_budget_baseline(settings: &mut crate::db::Settings, stats: &crate::
     settings.llm_budget_baseline_prompt_tokens = stats.llm_prompt_tokens;
     settings.llm_budget_baseline_completion_tokens = stats.llm_completion_tokens;
     settings.llm_budget_baseline_cached_tokens = stats.llm_cached_tokens;
+}
+
+/// Same idea as `reset_llm_budget_baseline`, for the *daily* budget (see
+/// `Settings::llm_daily_budget_usd`). Unlike the lifetime baseline, the
+/// daily one already rolls forward automatically every UTC day with no
+/// admin action needed (see `Settings::daily_budget_gate`) - this is an
+/// *additional* deliberate reset, called when LLM settings are saved, so an
+/// admin who raises (or newly sets) the daily budget while already blocked
+/// for the day doesn't have to wait for UTC midnight to see it take effect.
+fn reset_llm_daily_budget_baseline(settings: &mut crate::db::Settings, stats: &crate::admin::RequestStatsSnapshot) {
+    settings.llm_daily_baseline_prompt_tokens = stats.llm_prompt_tokens;
+    settings.llm_daily_baseline_completion_tokens = stats.llm_completion_tokens;
+    settings.llm_daily_baseline_cached_tokens = stats.llm_cached_tokens;
+    settings.llm_daily_baseline_date = chrono::Utc::now().format("%Y-%m-%d").to_string();
 }
 
 /// `POST /api/admin/llm-settings`: persist LLM pricing and the budget cap.
@@ -1616,7 +1668,10 @@ pub async fn update_llm_settings_handler(
         settings.llm_price_per_million_input_tokens = form.llm_price_per_million_input_tokens.max(0.0);
         settings.llm_price_per_million_output_tokens = form.llm_price_per_million_output_tokens.max(0.0);
         settings.llm_max_budget_usd = form.llm_max_budget_usd.max(0.0);
-        reset_llm_budget_baseline(&mut settings, &state.stats.snapshot());
+        settings.llm_daily_budget_usd = form.llm_daily_budget_usd.max(0.0);
+        let stats_snapshot = state.stats.snapshot();
+        reset_llm_budget_baseline(&mut settings, &stats_snapshot);
+        reset_llm_daily_budget_baseline(&mut settings, &stats_snapshot);
 
         if let Err(e) = db.save_settings(&settings).await {
             tracing::warn!("Failed to save LLM settings: {}", e);
@@ -1625,10 +1680,11 @@ pub async fn update_llm_settings_handler(
                 "(admin)",
                 "LLM settings updated",
                 Some(format!(
-                    "llm_price_per_million_input_tokens={}, llm_price_per_million_output_tokens={}, llm_max_budget_usd={}",
+                    "llm_price_per_million_input_tokens={}, llm_price_per_million_output_tokens={}, llm_max_budget_usd={}, llm_daily_budget_usd={}",
                     settings.llm_price_per_million_input_tokens,
                     settings.llm_price_per_million_output_tokens,
                     settings.llm_max_budget_usd,
+                    settings.llm_daily_budget_usd,
                 )),
             );
         }
@@ -1665,6 +1721,16 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
     let effective_word_allowance =
         pipeline::adaptive_allowance(settings.max_content_words, settings.adaptive_word_pool, usable_document_count);
 
+    // Current link_only count, purely informational context for the GC
+    // fields below (see `Settings::link_only_retention_days`/
+    // `link_only_max_count`) - lets an admin see at a glance whether GC is
+    // even relevant yet, without having to cross-reference `/admin/corpus`.
+    let link_only_count = if let Some(db) = &state.db {
+        db.count_link_only().await.unwrap_or(0)
+    } else {
+        0
+    };
+
     let detect_aggregator_pages = matches!(settings.near_duplicate_detection.as_str(), "llm" | "both");
     let schema_preview = crate::prompt::preview_schema(&settings.document_types, detect_aggregator_pages);
     let instructions_preview = crate::prompt::preview_instructions(detect_aggregator_pages);
@@ -1687,6 +1753,12 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "max_queue_size": settings.max_queue_size,
         "max_queue_domains": settings.max_queue_domains,
         "queue_len": state.crawl_queue.queue_len(),
+        "store_overflow_stubs": settings.store_overflow_stubs,
+        "link_only_retention_days": settings.link_only_retention_days,
+        "link_only_max_count": settings.link_only_max_count,
+        "revisit_link_only_before_gc": settings.revisit_link_only_before_gc,
+        "link_only_count": link_only_count,
+        "link_only_gc_enabled": settings.link_only_retention_days > 0 || settings.link_only_max_count > 0,
         "random_order": settings.random_order,
         "require_title": settings.require_title,
         "count_usable_only": settings.count_usable_only,
@@ -1711,6 +1783,8 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "near_duplicate_detection_is_llm": settings.near_duplicate_detection == "llm",
         "near_duplicate_detection_is_both": settings.near_duplicate_detection == "both",
         "near_duplicate_similarity_threshold": settings.near_duplicate_similarity_threshold,
+        "min_quality_total_enabled": settings.min_quality_total_enabled,
+        "min_quality_total": settings.min_quality_total,
         "document_types": settings.document_types.join(", "),
         "non_html_extensions": settings.non_html_extensions.join(", "),
         "llm_prompt_caching_enabled": settings.llm_prompt_caching_enabled,
@@ -1878,6 +1952,14 @@ pub struct CrawlerSettingsForm {
     #[serde(default)]
     pub max_queue_domains: usize,
     #[serde(default)]
+    pub store_overflow_stubs: bool,
+    #[serde(default)]
+    pub link_only_retention_days: u64,
+    #[serde(default)]
+    pub link_only_max_count: u64,
+    #[serde(default)]
+    pub revisit_link_only_before_gc: bool,
+    #[serde(default)]
     pub random_order: bool,
     #[serde(default)]
     pub require_title: bool,
@@ -1901,6 +1983,10 @@ pub struct CrawlerSettingsForm {
     #[serde(default)]
     pub near_duplicate_detection: String,
     pub near_duplicate_similarity_threshold: f64,
+    #[serde(default)]
+    pub min_quality_total_enabled: bool,
+    #[serde(default)]
+    pub min_quality_total: f64,
     #[serde(default)]
     pub document_types: String,
     #[serde(default)]
@@ -1935,6 +2021,10 @@ pub async fn update_crawler_settings_handler(
         settings.max_indexed_pages = form.max_indexed_pages;
         settings.max_queue_size = form.max_queue_size.max(1);
         settings.max_queue_domains = form.max_queue_domains;
+        settings.store_overflow_stubs = form.store_overflow_stubs;
+        settings.link_only_retention_days = form.link_only_retention_days;
+        settings.link_only_max_count = form.link_only_max_count;
+        settings.revisit_link_only_before_gc = form.revisit_link_only_before_gc;
         settings.random_order = form.random_order;
         settings.require_title = form.require_title;
         settings.count_usable_only = form.count_usable_only;
@@ -1976,6 +2066,8 @@ pub async fn update_crawler_settings_handler(
         .to_string();
         settings.near_duplicate_similarity_threshold =
             form.near_duplicate_similarity_threshold.clamp(-1.0, 1.0);
+        settings.min_quality_total_enabled = form.min_quality_total_enabled;
+        settings.min_quality_total = form.min_quality_total;
         let document_types: Vec<String> = form
             .document_types
             .split(',')
@@ -2012,12 +2104,16 @@ pub async fn update_crawler_settings_handler(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, max_queue_size={}, max_queue_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, link_density_threshold={}, allowed_languages={:?}, max_content_words={}, min_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, non_html_extensions={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
+                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, max_queue_size={}, max_queue_domains={}, store_overflow_stubs={}, link_only_retention_days={}, link_only_max_count={}, revisit_link_only_before_gc={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, link_density_threshold={}, allowed_languages={:?}, max_content_words={}, min_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, min_quality_total_enabled={}, min_quality_total={}, document_types={:?}, non_html_extensions={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
                     settings.max_concurrent_domains,
                     settings.crawl_interval_secs,
                     settings.max_indexed_pages,
                     settings.max_queue_size,
                     settings.max_queue_domains,
+                    settings.store_overflow_stubs,
+                    settings.link_only_retention_days,
+                    settings.link_only_max_count,
+                    settings.revisit_link_only_before_gc,
                     settings.random_order,
                     settings.require_title,
                     settings.count_usable_only,
@@ -2032,6 +2128,8 @@ pub async fn update_crawler_settings_handler(
                     settings.crawl_link_mode,
                     settings.near_duplicate_detection,
                     settings.near_duplicate_similarity_threshold,
+                    settings.min_quality_total_enabled,
+                    settings.min_quality_total,
                     settings.document_types,
                     settings.non_html_extensions,
                     settings.batch_processing_enabled,

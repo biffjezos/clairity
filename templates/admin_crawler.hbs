@@ -121,6 +121,47 @@
 
           <hr class="my-3">
 
+          <div class="form-check mb-3">
+            <input type="checkbox" class="form-check-input" id="store-overflow-stubs" name="store_overflow_stubs"
+                   value="true" {{#if store_overflow_stubs}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="store-overflow-stubs">
+              Store a link_only stub for URLs dropped when the queue is full <a href="/admin/handbook#crawler-overflow-stubs" class="text-muted">(?)</a>
+              <span class="text-muted">(off = fewer stubs, but a dropped URL can be re-discovered and re-queued later)</span>
+            </label>
+          </div>
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Link-only garbage collection <a href="/admin/handbook#crawler-link-only-gc" class="text-muted">(?)</a>
+            <span class="text-muted">({{link_only_count}} link_only page(s) currently stored{{#if link_only_gc_enabled}}, GC enabled{{else}}, GC disabled{{/if}})</span>
+          </label>
+          <div class="row g-2 mb-2">
+            <div class="col-6 col-md-4">
+              <label for="link-only-retention-days" class="form-label hero-tagline small mb-1">
+                Delete stubs older than N days (0 = off)
+              </label>
+              <input type="number" min="0" step="1" id="link-only-retention-days"
+                     name="link_only_retention_days" class="form-control form-control-sm"
+                     value="{{link_only_retention_days}}">
+            </div>
+            <div class="col-6 col-md-4">
+              <label for="link-only-max-count" class="form-label hero-tagline small mb-1">
+                Max stubs to keep (0 = no cap)
+              </label>
+              <input type="number" min="0" step="1" id="link-only-max-count"
+                     name="link_only_max_count" class="form-control form-control-sm"
+                     value="{{link_only_max_count}}">
+            </div>
+          </div>
+          <div class="form-check mb-3">
+            <input type="checkbox" class="form-check-input" id="revisit-link-only-before-gc"
+                   name="revisit_link_only_before_gc" value="true" {{#if revisit_link_only_before_gc}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="revisit-link-only-before-gc">
+              Give the oldest stubs one crawl chance before deleting them <a href="/admin/handbook#crawler-link-only-gc" class="text-muted">(?)</a>
+            </label>
+          </div>
+
+          <hr class="my-3">
+
           <div class="form-check">
             <input type="checkbox" class="form-check-input" id="random-order" name="random_order"
                    value="true" {{#if random_order}}checked{{/if}}>
@@ -398,6 +439,26 @@
               <input type="number" min="-1" max="1" step="0.01" id="near-dup-threshold"
                      name="near_duplicate_similarity_threshold" class="form-control form-control-sm"
                      value="{{near_duplicate_similarity_threshold}}">
+            </div>
+          </div>
+
+          <hr class="my-3">
+
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="min-quality-total-enabled"
+                   name="min_quality_total_enabled" value="true" {{#if min_quality_total_enabled}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="min-quality-total-enabled">
+              Enforce a minimum quality floor <a href="/admin/handbook#post-analysis-quality-floor" class="text-muted">(?)</a>
+            </label>
+          </div>
+          <div class="row g-2 mb-3">
+            <div class="col-6 col-md-3">
+              <label for="min-quality-total" class="form-label hero-tagline small mb-1">
+                Min. quality total (range roughly -2.0 to 3.0)
+              </label>
+              <input type="number" step="0.05" id="min-quality-total"
+                     name="min_quality_total" class="form-control form-control-sm"
+                     value="{{min_quality_total}}">
             </div>
           </div>
 

@@ -20,6 +20,24 @@ use crate::prompt::PromptBuilder;
 /// tied to `max_concurrent_domains`.
 const VERIFY_BATCH_SIZE: usize = 5;
 
+/// How often (in crawler ticks) to run link-only garbage collection (see
+/// `Settings::link_only_retention_days`/`link_only_max_count`,
+/// `run_link_only_gc`). Deliberately not every tick: the candidate query
+/// costs one document read per current `link_only` page in the worst case
+/// (see `Store::link_only_gc_candidates`), and stub churn is slow enough
+/// (day-scale retention) that running this at tick granularity would be
+/// needless overhead for zero practical benefit.
+const LINK_ONLY_GC_TICK_INTERVAL: u64 = 20;
+
+/// Max `link_only` stubs revisited (see `Settings::revisit_link_only_before_gc`)
+/// per GC run rather than deleted outright. Bounded deliberately: with
+/// `random_order` dequeueing, an old link can otherwise starve in a large
+/// queue forever, so revisiting the *oldest* stubs before they'd be deleted
+/// gives them one deliberate chance - but reviving every candidate every GC
+/// run would turn "garbage collection" into "re-crawl the entire
+/// link-only backlog," defeating the point of having a cap at all.
+const LINK_ONLY_REVISIT_CAP: usize = 20;
+
 /// Run the crawler loop until the process exits. Also drains
 /// `state.verify_queue` (link-liveness checks from `/api/link-check`) on
 /// the same tick - so, notably, that queue only gets processed when the
@@ -59,8 +77,15 @@ pub async fn run(state: SharedState) {
         state.config.crawler.max_indexed_pages,
     );
 
+    // Counts every tick this bot has run in this process's lifetime - not
+    // persisted, and deliberately not: it only paces `run_link_only_gc`
+    // (see `LINK_ONLY_GC_TICK_INTERVAL`), a periodic maintenance sweep with
+    // no correctness dependency on which exact tick number it lands on
+    // across a restart.
+    let mut tick_count: u64 = 0;
     loop {
-        let interval_secs = run_one_tick(&state, &db).await;
+        tick_count += 1;
+        let interval_secs = run_one_tick(&state, &db, tick_count).await;
         tokio::time::sleep(Duration::from_secs(interval_secs.max(1))).await;
     }
 }
@@ -71,7 +96,7 @@ pub async fn run(state: SharedState) {
 /// returns a real interval, computed right after settings load - a quiet
 /// tick (paused, nothing queued, at MAX_INDEXED_PAGES) waits exactly as
 /// long as a busy one, never busy-looping.
-async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
+async fn run_one_tick(state: &SharedState, db: &Store, tick_count: u64) -> u64 {
     let paused = state.crawl_queue.is_paused();
 
     // Link-liveness checks (queued via POST /api/link-check) - still
@@ -101,12 +126,24 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
         }
     }
 
-    let settings = db.load_settings().await.unwrap_or_default();
+    let mut settings = db.load_settings().await.unwrap_or_default();
     let interval_secs = if settings.crawl_interval_secs > 0 {
         settings.crawl_interval_secs
     } else {
         state.config.crawler.interval_secs
     };
+
+    // Link-only GC (see `Settings::link_only_retention_days`/
+    // `link_only_max_count`) is maintenance, not new crawling - it runs
+    // regardless of `at_index_limit`/`at_budget_limit` below (deleting
+    // junk never costs LLM budget or grows the corpus), but still respects
+    // the admin's own pause (same reasoning as the verify-queue gating
+    // above: nothing autonomous happens while deliberately paused, and a
+    // GC run's revisit path pushes onto the priority queue, which is a
+    // form of scheduling new crawling).
+    if !paused && tick_count % LINK_ONLY_GC_TICK_INTERVAL == 0 {
+        run_link_only_gc(state, db, &settings).await;
+    }
     let max_indexed_pages = if settings.max_indexed_pages > 0 {
         settings.max_indexed_pages
     } else {
@@ -192,11 +229,50 @@ async fn run_one_tick(state: &SharedState, db: &Store) -> u64 {
         state.events.push("(crawler)", "crawler resumed: back under LLM budget limit", None);
     }
 
-    // Either cap blocks the same way: no new crawling (priority or
+    // `llm_daily_budget_usd` is a *daily* companion to `llm_max_budget_usd`
+    // above - the pure gate/rollover logic lives in
+    // `Settings::daily_budget_gate` (see its doc comment) so it's
+    // unit-testable without a live clock or DB; here, the impure parts
+    // (reading "today," persisting a rolled-forward baseline) are applied.
+    // Rolling forward is checked, and persisted if stale, on every tick -
+    // not just the first tick of a new day - so a crawler that's been down
+    // across a UTC midnight still rolls forward the moment it's back up,
+    // rather than staying stuck measuring spend against a stale
+    // yesterday's baseline.
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let daily_gate = settings.daily_budget_gate(&state.stats.snapshot(), &today);
+    if let Some((prompt, completion, cached, date)) = daily_gate.rolled_baseline {
+        settings.llm_daily_baseline_prompt_tokens = prompt;
+        settings.llm_daily_baseline_completion_tokens = completion;
+        settings.llm_daily_baseline_cached_tokens = cached;
+        settings.llm_daily_baseline_date = date;
+        if let Err(e) = db.save_settings(&settings).await {
+            tracing::warn!("Failed to persist daily LLM budget baseline: {}", e);
+        }
+    }
+    let at_daily_budget_limit = daily_gate.at_daily_budget_limit;
+    if at_daily_budget_limit {
+        tracing::debug!(
+            "Crawler paused: ${:.4} spent today, at llm_daily_budget_usd=${:.2}",
+            daily_gate.day_spend_usd,
+            settings.llm_daily_budget_usd
+        );
+        if !state.crawl_queue.set_at_daily_budget_limit(true) {
+            state.events.push(
+                "(crawler)",
+                "crawler paused: daily LLM budget reached (resumes at next UTC day)",
+                Some(format!("${:.4} / ${:.2}", daily_gate.day_spend_usd, settings.llm_daily_budget_usd)),
+            );
+        }
+    } else if state.crawl_queue.set_at_daily_budget_limit(false) {
+        state.events.push("(crawler)", "crawler resumed: new UTC day", None);
+    }
+
+    // All three caps block the same way: no new crawling (priority or
     // regular), and no writing a completed batch's pages to the DB. See
     // `process_batches`'s own comments for why polling/timeout-requeue stay
     // unconditional regardless.
-    let blocked = at_index_limit || at_budget_limit;
+    let blocked = at_index_limit || at_budget_limit || at_daily_budget_limit;
     process_batches(state, db, &settings, blocked).await;
 
     if blocked {
@@ -744,6 +820,10 @@ async fn finish_page(
         state.events.push(url.as_str(), "downgraded: near-duplicate", Some(reason));
         page.status = crate::db::STATUS_LINK_ONLY.to_string();
     }
+    if let Some(reason) = pipeline::quality_floor_reason(&page, settings) {
+        state.events.push(url.as_str(), "downgraded: below quality floor", Some(reason));
+        page.status = crate::db::STATUS_LINK_ONLY.to_string();
+    }
     db.upsert(&page).await?;
     state.stats.pages_indexed.fetch_add(1, Ordering::Relaxed);
     state.events.push(url.as_str(), "stored in db", None);
@@ -839,7 +919,12 @@ async fn distribute_links(
     // produce. One count check per page (not per dropped link) keeps this
     // cheap while still bounding the overshoot to roughly one page's worth
     // instead of unbounded.
-    if !report.dropped_queue_full_urls.is_empty() {
+    //
+    // Gated by `Settings::store_overflow_stubs` (`true` = today's behavior)
+    // - when off, a queue-full drop is still counted and event-logged above
+    // in aggregate, it just doesn't become a new stub document. See that
+    // field's doc comment for the tradeoff.
+    if settings.store_overflow_stubs && !report.dropped_queue_full_urls.is_empty() {
         let max_indexed_pages = if settings.max_indexed_pages > 0 {
             settings.max_indexed_pages
         } else {
@@ -876,6 +961,122 @@ async fn distribute_links(
             state.priority_queue.enqueue(link, &state.crawl_queue, settings.max_queue_size, &settings.non_html_extensions);
         }
     }
+}
+
+/// Every `LINK_ONLY_GC_TICK_INTERVAL`th tick, delete accumulated
+/// `link_only` stub pages that have overstayed
+/// `Settings::link_only_retention_days` and/or pushed the corpus over
+/// `Settings::link_only_max_count` - see those fields' doc comments for the
+/// operator motivation (an indefinitely-running crawler otherwise fills the
+/// DB, and the `max_indexed_pages` cap, with junk it can never reclaim on
+/// its own, forcing periodic manual deletion via `/admin/corpus`).
+///
+/// No-op (doesn't even touch the DB) when both settings are `0` (GC
+/// disabled, the default - checked by the caller before this is even
+/// called, and again here so this function is safe to call unconditionally
+/// too). When enabled, a cheap `count_link_only` short-circuits the more
+/// expensive candidate query below whenever there's plainly nothing to do.
+///
+/// Logs exactly one event per GC run (with counts), not one per URL - a run
+/// that deletes hundreds of stubs at once (the exact backlog this feature
+/// exists to clear) would otherwise flood the event log for a routine
+/// maintenance sweep.
+async fn run_link_only_gc(state: &SharedState, db: &Store, settings: &crate::db::Settings) {
+    if settings.link_only_retention_days == 0 && settings.link_only_max_count == 0 {
+        return;
+    }
+
+    let link_only_count = match db.count_link_only().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("Link-only GC: failed to count link_only pages: {}", e);
+            return;
+        }
+    };
+    if link_only_count == 0 {
+        return;
+    }
+    // The count alone only lets us short-circuit the pure count-cap case -
+    // if retention is configured at all, there's no way to tell from a bare
+    // count whether anything is actually past the age cutoff, so the
+    // (more expensive) candidate query below still has to run.
+    if settings.link_only_retention_days == 0
+        && settings.link_only_max_count > 0
+        && link_only_count <= settings.link_only_max_count
+    {
+        return;
+    }
+
+    let candidates = match db
+        .link_only_gc_candidates(settings.link_only_retention_days, settings.link_only_max_count)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("Link-only GC: failed to select candidates: {}", e);
+            return;
+        }
+    };
+    if candidates.is_empty() {
+        return;
+    }
+
+    // See `Settings::revisit_link_only_before_gc`: give the oldest stubs
+    // (candidates is already oldest-first - see `Store::link_only_gc_candidates`)
+    // one crawl chance instead of deleting them outright, bounded by
+    // `LINK_ONLY_REVISIT_CAP` so a large backlog can't turn this into a
+    // full re-crawl - anything beyond the cap in this run is deleted
+    // normally instead, same as if the setting were off.
+    let (revisit, to_delete): (Vec<String>, Vec<String>) = if settings.revisit_link_only_before_gc {
+        if candidates.len() > LINK_ONLY_REVISIT_CAP {
+            let mut candidates = candidates;
+            let rest = candidates.split_off(LINK_ONLY_REVISIT_CAP);
+            (candidates, rest)
+        } else {
+            (candidates, Vec::new())
+        }
+    } else {
+        (Vec::new(), candidates)
+    };
+
+    let revisited_count = revisit.len();
+    for url in &revisit {
+        // Clear the seen-mark so it's actually eligible to be dequeued
+        // again (mirrors `CrawlQueue::clear_seen`'s other caller,
+        // force-re-index seeding) - a stub's whole point is normally "don't
+        // re-crawl this," but a revisit is a deliberate, capped exception,
+        // not the default GC path (see `Settings::revisit_link_only_before_gc`'s
+        // doc comment for the operator motivation). The priority queue
+        // bypasses every other cap, same as an admin-prioritized seed,
+        // since this is effectively that: a one-time, deliberate re-crawl
+        // request generated by the GC sweep rather than an admin's click.
+        state.crawl_queue.clear_seen(url);
+        state
+            .priority_queue
+            .enqueue(url, &state.crawl_queue, settings.max_queue_size, &settings.non_html_extensions);
+    }
+
+    let deleted_count = to_delete.len();
+    if !to_delete.is_empty() {
+        if let Err(e) = db.delete_by_urls(&to_delete).await {
+            tracing::warn!("Link-only GC: failed to delete candidates: {}", e);
+        }
+        // Deliberately does NOT clear their seen-mark (see
+        // `Settings::link_only_retention_days`'s doc comment for why doing
+        // so would defeat the point of GC entirely) - just purges them from
+        // the in-memory queue, mirroring the manual "delete link-only"
+        // admin action's own bookkeeping (`delete_link_only_handler`).
+        state.crawl_queue.remove_urls(&to_delete);
+    }
+
+    state.events.push(
+        "(crawler)",
+        "link-only GC ran",
+        Some(format!(
+            "{} deleted, {} revisited (given a fresh crawl chance instead of deleted)",
+            deleted_count, revisited_count
+        )),
+    );
 }
 
 /// Submit full (or timed-out) batches, and check already-submitted ones for

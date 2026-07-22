@@ -137,13 +137,16 @@
             </h6>
             <ul class="list-unstyled admin-kv">
               <li><span>Enabled</span><span>{{crawler_enabled}}</span></li>
-              <li><span>Status</span><span id="crawler-status">{{#if crawler_at_index_limit}}paused (index limit reached){{else if crawler_at_budget_limit}}paused (LLM budget limit reached){{else if crawler_paused}}paused{{else}}running{{/if}}</span></li>
+              <li><span>Status</span><span id="crawler-status">{{#if crawler_at_index_limit}}paused (index limit reached){{else if crawler_at_budget_limit}}paused (LLM budget limit reached){{else if crawler_at_daily_budget_limit}}paused (daily LLM budget reached){{else if crawler_paused}}paused{{else}}running{{/if}}</span></li>
               <li><span>Scope</span><span>{{crawler_scope}}</span></li>
               <li><span>Max indexed pages</span><span>{{max_indexed_pages}}</span></li>
               <li><span>Interval (s)</span><span>{{interval_secs}}</span></li>
               <li><span>Min content words</span><span>{{min_content_words}}</span></li>
               {{#if llm_max_budget_usd}}
                 <li><span>LLM budget spent (since last reset)</span><span id="crawler-llm-spent">{{llm_spent_so_far}} / {{llm_max_budget_usd}}</span></li>
+              {{/if}}
+              {{#if llm_daily_budget_usd}}
+                <li><span>LLM budget spent today (UTC)</span><span id="crawler-llm-daily-spent">{{llm_daily_spent_so_far}} / {{llm_daily_budget_usd}}</span></li>
               {{/if}}
               <li><span>API auth enabled</span><span>{{api_auth_enabled}}</span></li>
               <li><span>Links pending verification</span><span id="crawler-verify-queue">{{verify_queue_len}}</span></li>
@@ -163,6 +166,10 @@
                 {{else if crawler_at_budget_limit}}
                   <span class="hero-tagline small align-self-center text-muted">
                     Resuming resets the <a href="/admin/llm">LLM budget</a> clock, so it should unblock immediately.
+                  </span>
+                {{else if crawler_at_daily_budget_limit}}
+                  <span class="hero-tagline small align-self-center text-muted">
+                    Daily <a href="/admin/llm">LLM budget</a> reached - resumes automatically at the next UTC day, or raise the daily budget to unblock sooner.
                   </span>
                 {{/if}}
               {{else}}
@@ -344,7 +351,8 @@
               'crawler-status',
               d.crawler_at_index_limit ? 'paused (index limit reached)'
                 : (d.crawler_at_budget_limit ? 'paused (LLM budget limit reached)'
-                : (d.crawler_paused ? 'paused' : 'running'))
+                : (d.crawler_at_daily_budget_limit ? 'paused (daily LLM budget reached)'
+                : (d.crawler_paused ? 'paused' : 'running')))
             );
             setText('crawler-verify-queue', d.verify_queue_len);
             setText('crawler-priority-queue', d.priority_queue_len);
@@ -352,6 +360,9 @@
             setText('crawler-batch-inflight', d.batch_in_flight_len);
             if (d.llm_max_budget_usd) {
               setText('crawler-llm-spent', d.llm_spent_so_far + ' / ' + d.llm_max_budget_usd);
+            }
+            if (d.llm_daily_budget_usd) {
+              setText('crawler-llm-daily-spent', d.llm_daily_spent_so_far + ' / ' + d.llm_daily_budget_usd);
             }
 
             setText('counter-analyze-requests', d.stats.analyze_requests);

@@ -689,6 +689,10 @@ pub async fn analyze_handler(
                 state.events.push(event_subject.as_str(), "downgraded: near-duplicate", Some(reason));
                 page.status = crate::db::STATUS_LINK_ONLY.to_string();
             }
+            if let Some(reason) = pipeline::quality_floor_reason(&page, &settings) {
+                state.events.push(event_subject.as_str(), "downgraded: below quality floor", Some(reason));
+                page.status = crate::db::STATUS_LINK_ONLY.to_string();
+            }
             match db.upsert(&page).await {
                 Ok(()) => {
                     state.stats.pages_indexed.fetch_add(1, Ordering::Relaxed);
@@ -734,11 +738,15 @@ pub async fn analyze_handler(
             );
             // Same reasoning as the crawler's own distribute_links: a
             // queue-full drop would otherwise vanish with no trace and no
-            // dedup - store a link_only stub for each one instead.
-            if let Some(db) = &state.db {
-                for dropped_url in &report.dropped_queue_full_urls {
-                    if let Err(e) = db.store_link_stub_if_new(dropped_url).await {
-                        tracing::warn!("Failed to store link stub for {}: {}", dropped_url, e);
+            // dedup - store a link_only stub for each one instead. Gated by
+            // `Settings::store_overflow_stubs` (`true` = today's behavior) -
+            // see that field's doc comment for the tradeoff of turning it off.
+            if settings.store_overflow_stubs {
+                if let Some(db) = &state.db {
+                    for dropped_url in &report.dropped_queue_full_urls {
+                        if let Err(e) = db.store_link_stub_if_new(dropped_url).await {
+                            tracing::warn!("Failed to store link stub for {}: {}", dropped_url, e);
+                        }
                     }
                 }
             }

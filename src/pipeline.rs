@@ -765,6 +765,34 @@ pub async fn near_duplicate_reason(
     }
 }
 
+/// Whether `page` (already headed for `STATUS_INDEXED`) should be
+/// downgraded to `link_only` for scoring below `Settings::min_quality_total`
+/// - the quality-floor counterpart to `near_duplicate_reason` above,
+/// deliberately mirroring its shape (same "one shared helper, checked at
+/// both places a page is finished" pattern - `crawler::bot::finish_page` and
+/// `handlers::analyze_handler`) so the two downgrade checks can't drift on
+/// what "not fit for search" means between the crawler and `/analyze`.
+///
+/// A no-op (`None`) unless `page.status` is already `STATUS_INDEXED` (a page
+/// already headed for `link_only` for some other reason - missing title,
+/// overview page, a near-duplicate, etc. - doesn't need a second downgrade
+/// or a second event) or unless `Settings::min_quality_total_enabled` is
+/// `false` (the default - see that field's doc comment for why this is a
+/// separate bool rather than a magic sentinel on `min_quality_total`
+/// itself). Purely synchronous, unlike `near_duplicate_reason`: no DB
+/// lookup, no embedding call, just arithmetic already available on `page`.
+pub fn quality_floor_reason(page: &StoredPage, settings: &crate::db::Settings) -> Option<String> {
+    if page.status != crate::db::STATUS_INDEXED || !settings.min_quality_total_enabled {
+        return None;
+    }
+    let total = page.analysis.quality.total();
+    if total < settings.min_quality_total {
+        Some(format!("total {:.2} < {:.2}", total, settings.min_quality_total))
+    } else {
+        None
+    }
+}
+
 /// One near-duplicate pair found by `find_near_duplicate_clusters`, most
 /// similar first.
 #[derive(Debug, Clone, PartialEq)]
@@ -1771,6 +1799,56 @@ mod hybrid_search_tests {
             ..Default::default()
         };
         assert_eq!(near_duplicate_reason(None, None, &p, &settings).await, None);
+    }
+
+    #[test]
+    fn quality_floor_reason_is_none_when_disabled() {
+        let p = page("https://a.com", 0.1); // total 0.1, would fail any real floor
+        let settings = crate::db::Settings {
+            min_quality_total_enabled: false,
+            min_quality_total: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(quality_floor_reason(&p, &settings), None);
+    }
+
+    #[test]
+    fn quality_floor_reason_downgrades_a_page_below_the_floor() {
+        let p = page("https://a.com", 0.2); // total = 0.2 (only answer_quality set)
+        let settings = crate::db::Settings {
+            min_quality_total_enabled: true,
+            min_quality_total: 0.5,
+            ..Default::default()
+        };
+        assert!(quality_floor_reason(&p, &settings).is_some());
+    }
+
+    #[test]
+    fn quality_floor_reason_is_none_when_at_or_above_the_floor() {
+        let p = page("https://a.com", 0.5);
+        let settings = crate::db::Settings {
+            min_quality_total_enabled: true,
+            min_quality_total: 0.5,
+            ..Default::default()
+        };
+        // Exactly at the floor should NOT be downgraded - only strictly
+        // below it (`total < min_quality_total`, not `<=`).
+        assert_eq!(quality_floor_reason(&p, &settings), None);
+
+        let p_above = page("https://a.com", 0.9);
+        assert_eq!(quality_floor_reason(&p_above, &settings), None);
+    }
+
+    #[test]
+    fn quality_floor_reason_ignores_a_page_not_headed_for_indexed() {
+        let mut p = page("https://a.com", 0.0);
+        p.status = crate::db::STATUS_LINK_ONLY.to_string();
+        let settings = crate::db::Settings {
+            min_quality_total_enabled: true,
+            min_quality_total: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(quality_floor_reason(&p, &settings), None);
     }
 }
 
