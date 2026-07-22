@@ -49,6 +49,11 @@ handlebars = "6"
 # Random token generation for API auth
 rand = "0.8"
 
+# Constant-time equality for the admin login check (already in the
+# dependency tree transitively via rustls, so this adds no new download) -
+# see `api::admin::constant_time_eq`.
+subtle = "2"
+
 # Wraps the event log's broadcast channel as a Stream for SSE
 tokio-stream = { version = "0.1", features = ["sync"] }
 
@@ -57,6 +62,32 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 # body itself (see its doc comment for why axum::Form alone can't handle a
 # repeated checkbox field there).
 serde_urlencoded = "0.7"
+
+# HTTPS listener (TLS_CERT_PATH/TLS_KEY_PATH or TLS_SELF_SIGNED - see
+# config::TlsMode and main.rs's `serve`). axum::serve itself is HTTP-only;
+# this wraps the same Router with a rustls-backed acceptor for the cases
+# where this process, not an edge proxy, needs to terminate TLS (e.g. a
+# split SERVICE_MODE=ui/api deployment talking to each other directly).
+#
+# "tls-rustls-no-provider" (not the plain "tls-rustls" feature) - the
+# latter forces on rustls's "aws-lc-rs" crypto provider unconditionally,
+# which conflicts with the "ring" provider reqwest's own rustls-tls feature
+# already selects: two providers compiled into the same process makes
+# rustls unable to pick a default at all, panicking the first time either
+# is used (see main.rs's explicit `install_default()` call, which is what
+# this feature choice defers to instead).
+axum-server = { version = "0.8", default-features = false, features = ["tls-rustls-no-provider"] }
+
+# Generates the TLS_SELF_SIGNED dev-only certificate (main.rs's
+# `ensure_self_signed_cert`) - never used for TLS_CERT_PATH/TLS_KEY_PATH,
+# where an operator supplies their own.
+rcgen = "0.14"
+
+# Already pulled in transitively (via reqwest's rustls-tls feature); made
+# direct so main.rs can call `rustls::crypto::ring::default_provider()
+# .install_default()` once at startup - see the axum-server comment above
+# for why that's necessary.
+rustls = "0.23"
 
 [build-dependencies]
 # SCSS -> CSS compilation at build time (pure Rust, no Node required)

@@ -9,6 +9,7 @@ use mongodb::bson::doc;
 use mongodb::options::{ClientOptions, IndexOptions};
 use mongodb::{Client, Collection, IndexModel};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 use crate::admin::RequestStatsSnapshot;
 use crate::config::DbConfig;
@@ -285,6 +286,18 @@ pub struct Settings {
     /// `MAX_INDEXED_PAGES` env var (which needs a redeploy to change). Any
     /// value > 0 overrides it live, no redeploy needed.
     pub max_indexed_pages: u64,
+    /// Live override for which links the crawler bot is allowed to follow
+    /// (see `config::CrawlScope`), normally fixed at deploy time by the
+    /// `CRAWL_SCOPE` env var. Empty string (the default) means "not
+    /// overridden here" - same "0/empty falls back to the env var"
+    /// convention as `crawl_interval_secs` above - falls back to
+    /// `AppConfig.crawler.scope`. Any of `"internal"`/`"external"`/
+    /// `"both"` overrides it live, no redeploy needed; any other value is
+    /// treated the same as empty. See `config::effective_scope`, used at
+    /// every site that reads the crawler's scope, so this override
+    /// actually takes effect everywhere scope is consulted rather than
+    /// only some of them.
+    pub crawl_scope_override: String,
     /// Hard cap on how many URLs the regular crawl queue (and, separately,
     /// the priority queue) may hold at once. Distinct from `max_indexed_pages`:
     /// this bounds *discovered-but-not-yet-crawled* URLs sitting in memory,
@@ -779,6 +792,86 @@ pub struct Settings {
     /// Whether a result card shows a citation-count badge (see
     /// `DocumentAnalysis.citation_count`) when that field is present.
     pub show_badge_citations: bool,
+    /// Whether a result card shows a relevance-score badge to every
+    /// visitor - `ScoredPage::relevance_score`, formatted the same way as
+    /// the confidence badge (a rounded percentage-style value). `false` by
+    /// default. Distinct from the admin-only score breakdown
+    /// (`ui::pages::AdminScoreView`), which stays gated by
+    /// `is_admin_request` regardless of this setting. Only ever populated
+    /// for a genuine ranked free-text search result
+    /// (`pipeline::hybrid_search`) - a topic/type browse has no query to
+    /// rank against, so `UiResult.relevance_pct` is `None` there even when
+    /// this setting is on (see `ui::pages::UiResult::build`).
+    pub show_badge_relevance: bool,
+    /// Whether a result card shows `DocumentAnalysis.education_level`
+    /// (e.g. "undergraduate") as a badge, when the LLM was able to
+    /// determine one. `false` by default - this field was previously
+    /// captured in every analysis but never surfaced anywhere.
+    pub show_badge_education_level: bool,
+    /// Same idea as `show_badge_education_level`, for
+    /// `DocumentAnalysis.stance` (positive/negative/neutral/mixed).
+    pub show_badge_stance: bool,
+    /// Same idea as `show_badge_education_level`, for
+    /// `DocumentAnalysis.language` (the detected ISO 639-1 code) - distinct
+    /// from `allowed_languages`, which filters what gets indexed at all;
+    /// this only controls whether the already-stored value is shown.
+    pub show_badge_language: bool,
+    /// Whether a result card shows a "promotional NN%" badge derived from
+    /// `DocumentAnalysis.promotional` - only rendered when the value is at
+    /// least `0.5` (a document more promotional than not), same "only show
+    /// when it says something" spirit as the Paywall badge. `false` by
+    /// default.
+    pub show_badge_promotional: bool,
+    /// Whether a result card shows its summary paragraph at all. `true` by
+    /// default (today's behavior). Unlike the `show_badge_*` toggles above,
+    /// which only ever governed whether a *template* drew a badge from
+    /// data that was always fetched, this (and every other `show_*` field
+    /// below) is hardened one level further: turning it off means
+    /// `UiResult.summary` is never populated in the first place (see
+    /// `ui::pages::UiResult::build`) - the summary text never reaches the
+    /// rendered HTML *or* the `/api/ui/page-data` JSON wire format, not
+    /// just hidden by CSS.
+    pub show_summary: bool,
+    /// Whether a result card shows its "by ..." authors line. `true` by
+    /// default (today's behavior). Same never-populated-when-off contract
+    /// as `show_summary`.
+    pub show_authors: bool,
+    /// Whether a result card shows the plain-text URL line at the bottom
+    /// of the card - distinct from the card title's own link
+    /// (`UiResult.url`), which always renders regardless of this setting
+    /// since the title needs somewhere to link to either way. `true` by
+    /// default; this only governs the separate, redundant text-only URL
+    /// display below the title.
+    pub show_result_url: bool,
+    /// Whether a result card shows its whole row of expandable detail
+    /// badges (Questions/Answers/Unanswered/Claims/Methods/Results/
+    /// Assumptions/Prerequisites/Limitations/Warnings, plus whichever of
+    /// the optional groups below are also enabled) and their panels.
+    /// `true` by default (today's behavior, minus the optional groups,
+    /// which stay off by default regardless of this). Off means
+    /// `UiResult.detail_sections` is built as an empty list rather than
+    /// populated and then hidden - the three toggles below are only ever
+    /// consulted when this one is also on.
+    pub show_detail_sections: bool,
+    /// Whether the detail-sections row (above) additionally includes
+    /// "Problems solved"/"Problems discussed"/"Problems raised"
+    /// (`DocumentAnalysis.problems.*`) and "Solves"/"Raises"
+    /// (`DocumentAnalysis.solves`/`raises`) - five more sections, all
+    /// captured on every analysis today but never surfaced anywhere.
+    /// `false` by default; only consulted at all when `show_detail_sections`
+    /// is also on.
+    pub show_section_problems: bool,
+    /// Same idea as `show_section_problems`, for a "People"/
+    /// "Organizations"/"Locations"/"Dates" group of sections drawn from
+    /// `DocumentAnalysis.entities` (deliberately excluding `authors` and
+    /// `owner`, which are already surfaced elsewhere - the "by ..." line
+    /// and nowhere, respectively). `false` by default.
+    pub show_section_entities: bool,
+    /// Same idea as `show_section_problems`, for a single "Related topics"
+    /// section drawn from `DocumentAnalysis.related_topics` - topics the
+    /// document meaningfully touches on beyond its single primary `topic`.
+    /// `false` by default.
+    pub show_section_related_topics: bool,
     /// How many "Browse by type"/"Browse by topic" badges the landing page
     /// shows, most-common first - a display cap, not a corpus-wide limit
     /// (the full corpus is still fully searchable regardless of this
@@ -823,6 +916,124 @@ pub struct Settings {
     /// same reason: clearing this field by accident should not silently
     /// let every PDF/image/etc. back into the crawl queue.
     pub non_html_extensions: Vec<String>,
+
+    /// Daily companion to `llm_max_budget_usd`: caps LLM spend *within a
+    /// single UTC day*, enforced *in addition to* (not instead of) the
+    /// lifetime ceiling above - both are checked every tick, so a corpus
+    /// well under its lifetime budget can still be paced day-to-day. `0.0`
+    /// (the default) means disabled, same "0 means unlimited" convention as
+    /// `llm_max_budget_usd`. Unlike the lifetime cap, hitting this one
+    /// self-clears at the next UTC day with no admin action required - see
+    /// `daily_budget_gate` (the pure gate/rollover logic,
+    /// used by `crawler::bot::run_one_tick`) and
+    /// `CrawlQueue::at_daily_budget_limit`. This is the piece that lets an
+    /// operator run the crawler unattended indefinitely under a steady
+    /// spend rate, instead of either hitting the lifetime cap and staying
+    /// stuck until a human notices and raises it, or having no spend
+    /// pacing at all.
+    pub llm_daily_budget_usd: f64,
+    /// Snapshot of `RequestStatsSnapshot.llm_prompt_tokens` at the start of
+    /// the UTC day `llm_daily_baseline_date` names - together with the
+    /// completion/cached siblings below, this is what `llm_daily_budget_usd`
+    /// is measured *from*. Rolled forward automatically (see
+    /// `daily_budget_gate`) the first tick of each new UTC day - no admin
+    /// action needed, unlike `llm_budget_baseline_prompt_tokens`'s
+    /// reset-on-save/resume. `0` until the first roll.
+    pub llm_daily_baseline_prompt_tokens: u64,
+    /// Same idea as `llm_daily_baseline_prompt_tokens`, for `llm_completion_tokens`.
+    pub llm_daily_baseline_completion_tokens: u64,
+    /// Same idea as `llm_daily_baseline_prompt_tokens`, for `llm_cached_tokens`.
+    pub llm_daily_baseline_cached_tokens: u64,
+    /// UTC calendar date (`"YYYY-MM-DD"`) the three baselines above were
+    /// last rolled forward for - compared against the current UTC date
+    /// every tick (see `daily_budget_gate`) to detect "a new day has
+    /// started, reset the daily counter." Empty string (the default) means
+    /// "never rolled yet," which - being unequal to any real date string -
+    /// is what makes the very first tick after this feature is used roll
+    /// the baseline immediately, exactly like a stale date would.
+    pub llm_daily_baseline_date: String,
+
+    /// How many days a `link_only` stub page (see `STATUS_LINK_ONLY`) may
+    /// sit in the corpus, measured from `StoredPage::fetched_at`, before the
+    /// crawler's periodic GC sweep deletes it (see
+    /// `crawler::bot::run_link_only_gc`). `0` (the default) disables
+    /// age-based GC entirely - stubs then accumulate forever unless
+    /// `link_only_max_count` (below) catches them, or an admin manually runs
+    /// "delete link-only pages" on `/admin/corpus`. Exists because an
+    /// operator running the crawler indefinitely under budget safeguards
+    /// otherwise finds their DB and `max_indexed_pages` cap silently filling
+    /// with stub pages that were never going to be search results anyway,
+    /// forcing periodic manual deletion. Deleting a stub this way does NOT
+    /// scrub it from other pages' `internal_links`/`external_links`, and
+    /// (unless `revisit_link_only_before_gc` is on) does NOT clear its
+    /// in-memory seen-mark - same non-scrubbing convention as
+    /// `delete_link_only_pages`, and for the same reason the seen-mark
+    /// survives: a stub's whole point is "don't re-crawl this," so deleting
+    /// it while also clearing the seen-mark would cause it to be
+    /// immediately rediscovered and re-crawled via a link on some other
+    /// page, defeating the GC entirely.
+    pub link_only_retention_days: u64,
+    /// Companion cap to `link_only_retention_days`, on absolute count rather
+    /// than age: if the corpus still has more than this many `link_only`
+    /// pages after the retention sweep runs (or if retention is disabled
+    /// entirely), the oldest ones beyond the cap are deleted too - same
+    /// non-scrubbing, seen-mark-preserving treatment. `0` (the default)
+    /// means no count cap.
+    pub link_only_max_count: u64,
+    /// When GC (either field above) is enabled, whether the oldest stubs
+    /// about to be deleted in a given GC run instead get one crawl chance:
+    /// their seen-mark is cleared and they're pushed onto the priority queue
+    /// (bypassing every other cap - see `crawler::PriorityQueue`) rather
+    /// than deleted this run. `false` (the default) preserves plain GC
+    /// behavior - straight deletion, no revisit. Motivation: with
+    /// `random_order` dequeueing, an old link sitting deep in a large
+    /// regular queue can starve indefinitely, never actually getting
+    /// crawled before GC would otherwise delete its stub outright - this
+    /// gives the truly oldest stubs a deliberate shot at being properly
+    /// analyzed before they'd be thrown away unseen. Capped at
+    /// `crawler::bot::LINK_ONLY_REVISIT_CAP` per GC run - anything beyond
+    /// that cap in a given run is deleted normally instead, because an
+    /// unbounded revisit would turn "garbage collection" into "re-crawl the
+    /// entire link-only backlog every GC interval," defeating the point of
+    /// having a cap at all.
+    pub revisit_link_only_before_gc: bool,
+
+    /// Whether `min_quality_total` (below) is enforced at all. Kept as an
+    /// explicit separate bool rather than a magic sentinel value (e.g. a
+    /// negative "disabled" number) on `min_quality_total` itself:
+    /// `Quality::total()`'s documented range is `-2.0..3.0`, so *any* single
+    /// f64 value collides with a floor an operator might genuinely want (a
+    /// floor of `-2.0`, the worst possible score, is a legitimate - if
+    /// unusual - configuration), and BSON round-tripping a non-finite
+    /// sentinel like negative infinity is an awkward alternative too.
+    /// `false` (the default) preserves today's behavior: no floor.
+    pub min_quality_total_enabled: bool,
+    /// Minimum `analysis.quality.total()` (see `Quality::total`) a page must
+    /// clear to stay `indexed` - below this, it's downgraded to `link_only`
+    /// before upsert, the same treatment `near_duplicate_reason`'s downgrade
+    /// gets (see `pipeline::quality_floor_reason`, checked at both places a
+    /// page is finished: `crawler::bot::finish_page` and
+    /// `handlers::analyze_handler`). Only consulted when
+    /// `min_quality_total_enabled` is `true`. `0.0` by default (inert while
+    /// disabled).
+    pub min_quality_total: f64,
+
+    /// Whether a URL dropped for exceeding `max_queue_size` (see
+    /// `EnqueueReport::dropped_queue_full_urls`) still gets a `link_only`
+    /// stub stored for it (see `Store::store_link_stub_if_new`) so it's at
+    /// least findable/deduped, even though there's no room to actively crawl
+    /// it right now. `true` (the default) preserves today's behavior
+    /// exactly. `false`: the dropped URL just vanishes (still counted and
+    /// event-logged in aggregate, same as today - see `distribute_links`/
+    /// `analyze_handler`'s "links dropped: queue limits" event) instead of
+    /// becoming a new stub document. Tradeoff: `false` means fewer stub
+    /// pages piling up in the corpus (less for `link_only_retention_days`/
+    /// `link_only_max_count` GC to ever need to clean up in the first
+    /// place), at the cost that a dropped URL rediscovered later via some
+    /// other page's link has no record of ever having been seen before, and
+    /// gets queued (and, eventually, crawled) again from scratch - whereas a
+    /// stored stub would have permanently deduped it.
+    pub store_overflow_stubs: bool,
 }
 
 impl Settings {
@@ -866,6 +1077,7 @@ impl Default for Settings {
             max_concurrent_domains: 1,
             crawl_interval_secs: 0,
             max_indexed_pages: 0,
+            crawl_scope_override: String::new(),
             max_queue_size: 10_000,
             max_queue_domains: 0,
             random_order: false,
@@ -920,6 +1132,18 @@ impl Default for Settings {
             show_badge_warnings: false,
             show_badge_paywall: false,
             show_badge_citations: false,
+            show_badge_relevance: false,
+            show_badge_education_level: false,
+            show_badge_stance: false,
+            show_badge_language: false,
+            show_badge_promotional: false,
+            show_summary: true,
+            show_authors: true,
+            show_result_url: true,
+            show_detail_sections: true,
+            show_section_problems: false,
+            show_section_entities: false,
+            show_section_related_topics: false,
             max_displayed_types: 12,
             max_displayed_topics: 12,
             landing_page_types: Vec::new(),
@@ -929,8 +1153,149 @@ impl Default for Settings {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            llm_daily_budget_usd: 0.0,
+            llm_daily_baseline_prompt_tokens: 0,
+            llm_daily_baseline_completion_tokens: 0,
+            llm_daily_baseline_cached_tokens: 0,
+            llm_daily_baseline_date: String::new(),
+            link_only_retention_days: 0,
+            link_only_max_count: 0,
+            revisit_link_only_before_gc: false,
+            min_quality_total_enabled: false,
+            min_quality_total: 0.0,
+            store_overflow_stubs: true,
         }
     }
+}
+
+/// Result of `Settings::daily_budget_gate` - see its doc comment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DailyBudgetGate {
+    /// `Some((prompt, completion, cached, date))` when the stored daily
+    /// baseline is stale (unset, or dated before `today`) and needs to be
+    /// rolled forward - the caller (not this pure function/method) is
+    /// responsible for actually persisting it via `Store::save_settings`.
+    /// `None` when the existing baseline is already dated `today`, i.e.
+    /// nothing to roll this tick.
+    pub rolled_baseline: Option<(u64, u64, u64, String)>,
+    /// LLM spend so far today, measured from whichever baseline is in
+    /// effect (the rolled-forward one when `rolled_baseline` is `Some`,
+    /// otherwise whatever's already stored in `Settings`).
+    pub day_spend_usd: f64,
+    /// Whether `day_spend_usd` has reached `Settings.llm_daily_budget_usd`.
+    /// Always `false` when that's `0.0` (disabled) - same "0 means
+    /// unlimited" convention as `llm_max_budget_usd`.
+    pub at_daily_budget_limit: bool,
+}
+
+impl Settings {
+    /// Pure gate/rollover logic for `llm_daily_budget_usd` - factored out of
+    /// `crawler::bot::run_one_tick` so the date-roll-forward and
+    /// spend-vs-cap logic is unit-testable without a live database or a
+    /// real UTC clock: `today` is passed in (rather than read internally
+    /// via `chrono::Utc::now()`) precisely so a test can simulate "a new
+    /// day arrived" without needing to actually wait one.
+    ///
+    /// Rolling the baseline forward here does NOT mutate `self` - this is
+    /// a pure read producing a description of what *should* change; the
+    /// caller applies `rolled_baseline` to its own mutable `Settings` and
+    /// persists it. Keeping the roll itself pure (rather than a `&mut
+    /// self` method) is what makes this callable from a test with a bare
+    /// `Settings` value and no `Store` at all.
+    pub fn daily_budget_gate(&self, snapshot: &RequestStatsSnapshot, today: &str) -> DailyBudgetGate {
+        let stale = self.llm_daily_baseline_date != today;
+        let (baseline_prompt, baseline_completion, baseline_cached) = if stale {
+            (
+                snapshot.llm_prompt_tokens,
+                snapshot.llm_completion_tokens,
+                snapshot.llm_cached_tokens,
+            )
+        } else {
+            (
+                self.llm_daily_baseline_prompt_tokens,
+                self.llm_daily_baseline_completion_tokens,
+                self.llm_daily_baseline_cached_tokens,
+            )
+        };
+        let day_spend_usd = snapshot.llm_cost_usd_since(
+            baseline_prompt,
+            baseline_completion,
+            baseline_cached,
+            self.llm_price_per_million_input_tokens,
+            self.llm_price_per_million_output_tokens,
+        );
+        let at_daily_budget_limit = self.llm_daily_budget_usd > 0.0 && day_spend_usd >= self.llm_daily_budget_usd;
+        let rolled_baseline = stale.then(|| (baseline_prompt, baseline_completion, baseline_cached, today.to_string()));
+        DailyBudgetGate {
+            rolled_baseline,
+            day_spend_usd,
+            at_daily_budget_limit,
+        }
+    }
+}
+
+/// Pure selection logic behind `Store::link_only_gc_candidates` - given
+/// every current `link_only` page's URL and `fetched_at` (as Unix
+/// milliseconds, to sidestep any bson/chrono conversion-feature question -
+/// see that method), plus the GC settings and "now" (also millis), returns
+/// which URLs would be GC'd this run, oldest-first. Factored out purely so
+/// the "who gets selected" logic is unit-testable with plain synthetic
+/// fixtures, independent of Mongo - `link_only_gc_candidates` itself only
+/// adapts this to one narrow-projection query.
+///
+/// Two phases, matching `Settings::link_only_retention_days`/
+/// `link_only_max_count`'s doc comments exactly: (a) anything older than
+/// `retention_days` (skipped entirely if `retention_days == 0`), then (b) if
+/// the *remaining* count (after (a)'s removals) is still over `max_count`,
+/// the oldest ones beyond the cap (skipped entirely if `max_count == 0`).
+/// Returns an empty list immediately if both are `0` (GC disabled).
+pub fn select_link_only_gc_candidates(
+    mut pages: Vec<(String, i64)>,
+    retention_days: u64,
+    max_count: u64,
+    now_millis: i64,
+) -> Vec<String> {
+    if retention_days == 0 && max_count == 0 {
+        return Vec::new();
+    }
+    pages.sort_by_key(|(_, fetched_at)| *fetched_at);
+
+    let mut selected: Vec<String> = Vec::new();
+    let mut selected_set: HashSet<String> = HashSet::new();
+
+    if retention_days > 0 {
+        // Same `chrono::Duration::days` cutoff style as `Store::delete_stale`,
+        // just computed against millis directly rather than a chrono
+        // `DateTime` - see this function's own doc comment on why millis.
+        let cutoff = now_millis - (retention_days as i64) * 24 * 60 * 60 * 1000;
+        for (url, fetched_at) in &pages {
+            if *fetched_at < cutoff {
+                selected.push(url.clone());
+                selected_set.insert(url.clone());
+            }
+        }
+    }
+
+    if max_count > 0 {
+        let remaining = pages.len() as u64 - selected.len() as u64;
+        if remaining > max_count {
+            let excess = remaining - max_count;
+            let mut taken = 0u64;
+            for (url, _) in &pages {
+                if taken >= excess {
+                    break;
+                }
+                if selected_set.contains(url) {
+                    continue;
+                }
+                selected.push(url.clone());
+                selected_set.insert(url.clone());
+                taken += 1;
+            }
+        }
+    }
+
+    selected
 }
 
 /// Whether one topic `part` (already trimmed/lowercased - a single item out
@@ -1140,6 +1505,10 @@ impl Store {
                 .get_i64("max_indexed_pages")
                 .unwrap_or(defaults.max_indexed_pages as i64)
                 .max(0) as u64,
+            crawl_scope_override: doc
+                .get_str("crawl_scope_override")
+                .map(|s| s.to_lowercase())
+                .unwrap_or(defaults.crawl_scope_override),
             max_queue_size: doc
                 .get_i64("max_queue_size")
                 .unwrap_or(defaults.max_queue_size as i64)
@@ -1307,6 +1676,38 @@ impl Store {
             show_badge_citations: doc
                 .get_bool("show_badge_citations")
                 .unwrap_or(defaults.show_badge_citations),
+            show_badge_relevance: doc
+                .get_bool("show_badge_relevance")
+                .unwrap_or(defaults.show_badge_relevance),
+            show_badge_education_level: doc
+                .get_bool("show_badge_education_level")
+                .unwrap_or(defaults.show_badge_education_level),
+            show_badge_stance: doc
+                .get_bool("show_badge_stance")
+                .unwrap_or(defaults.show_badge_stance),
+            show_badge_language: doc
+                .get_bool("show_badge_language")
+                .unwrap_or(defaults.show_badge_language),
+            show_badge_promotional: doc
+                .get_bool("show_badge_promotional")
+                .unwrap_or(defaults.show_badge_promotional),
+            show_summary: doc.get_bool("show_summary").unwrap_or(defaults.show_summary),
+            show_authors: doc.get_bool("show_authors").unwrap_or(defaults.show_authors),
+            show_result_url: doc
+                .get_bool("show_result_url")
+                .unwrap_or(defaults.show_result_url),
+            show_detail_sections: doc
+                .get_bool("show_detail_sections")
+                .unwrap_or(defaults.show_detail_sections),
+            show_section_problems: doc
+                .get_bool("show_section_problems")
+                .unwrap_or(defaults.show_section_problems),
+            show_section_entities: doc
+                .get_bool("show_section_entities")
+                .unwrap_or(defaults.show_section_entities),
+            show_section_related_topics: doc
+                .get_bool("show_section_related_topics")
+                .unwrap_or(defaults.show_section_related_topics),
             max_displayed_types: doc
                 .get_i64("max_displayed_types")
                 .unwrap_or(defaults.max_displayed_types as i64)
@@ -1319,6 +1720,46 @@ impl Store {
             landing_page_topics,
             document_types,
             non_html_extensions,
+            llm_daily_budget_usd: doc
+                .get_f64("llm_daily_budget_usd")
+                .unwrap_or(defaults.llm_daily_budget_usd)
+                .max(0.0),
+            llm_daily_baseline_prompt_tokens: doc
+                .get_i64("llm_daily_baseline_prompt_tokens")
+                .unwrap_or(defaults.llm_daily_baseline_prompt_tokens as i64)
+                .max(0) as u64,
+            llm_daily_baseline_completion_tokens: doc
+                .get_i64("llm_daily_baseline_completion_tokens")
+                .unwrap_or(defaults.llm_daily_baseline_completion_tokens as i64)
+                .max(0) as u64,
+            llm_daily_baseline_cached_tokens: doc
+                .get_i64("llm_daily_baseline_cached_tokens")
+                .unwrap_or(defaults.llm_daily_baseline_cached_tokens as i64)
+                .max(0) as u64,
+            llm_daily_baseline_date: doc
+                .get_str("llm_daily_baseline_date")
+                .map(|s| s.to_string())
+                .unwrap_or(defaults.llm_daily_baseline_date),
+            link_only_retention_days: doc
+                .get_i64("link_only_retention_days")
+                .unwrap_or(defaults.link_only_retention_days as i64)
+                .max(0) as u64,
+            link_only_max_count: doc
+                .get_i64("link_only_max_count")
+                .unwrap_or(defaults.link_only_max_count as i64)
+                .max(0) as u64,
+            revisit_link_only_before_gc: doc
+                .get_bool("revisit_link_only_before_gc")
+                .unwrap_or(defaults.revisit_link_only_before_gc),
+            min_quality_total_enabled: doc
+                .get_bool("min_quality_total_enabled")
+                .unwrap_or(defaults.min_quality_total_enabled),
+            min_quality_total: doc
+                .get_f64("min_quality_total")
+                .unwrap_or(defaults.min_quality_total),
+            store_overflow_stubs: doc
+                .get_bool("store_overflow_stubs")
+                .unwrap_or(defaults.store_overflow_stubs),
         })
     }
 
@@ -1331,6 +1772,7 @@ impl Store {
                     "max_concurrent_domains": settings.max_concurrent_domains as i64,
                     "crawl_interval_secs": settings.crawl_interval_secs as i64,
                     "max_indexed_pages": settings.max_indexed_pages as i64,
+                    "crawl_scope_override": &settings.crawl_scope_override,
                     "max_queue_size": settings.max_queue_size as i64,
                     "max_queue_domains": settings.max_queue_domains as i64,
                     "random_order": settings.random_order,
@@ -1385,12 +1827,35 @@ impl Store {
                     "show_badge_warnings": settings.show_badge_warnings,
                     "show_badge_paywall": settings.show_badge_paywall,
                     "show_badge_citations": settings.show_badge_citations,
+                    "show_badge_relevance": settings.show_badge_relevance,
+                    "show_badge_education_level": settings.show_badge_education_level,
+                    "show_badge_stance": settings.show_badge_stance,
+                    "show_badge_language": settings.show_badge_language,
+                    "show_badge_promotional": settings.show_badge_promotional,
+                    "show_summary": settings.show_summary,
+                    "show_authors": settings.show_authors,
+                    "show_result_url": settings.show_result_url,
+                    "show_detail_sections": settings.show_detail_sections,
+                    "show_section_problems": settings.show_section_problems,
+                    "show_section_entities": settings.show_section_entities,
+                    "show_section_related_topics": settings.show_section_related_topics,
                     "max_displayed_types": settings.max_displayed_types as i64,
                     "max_displayed_topics": settings.max_displayed_topics as i64,
                     "landing_page_types": settings.landing_page_types.join(", "),
                     "landing_page_topics": settings.landing_page_topics.join(", "),
                     "document_types": settings.document_types.join(", "),
                     "non_html_extensions": settings.non_html_extensions.join(", "),
+                    "llm_daily_budget_usd": settings.llm_daily_budget_usd,
+                    "llm_daily_baseline_prompt_tokens": settings.llm_daily_baseline_prompt_tokens as i64,
+                    "llm_daily_baseline_completion_tokens": settings.llm_daily_baseline_completion_tokens as i64,
+                    "llm_daily_baseline_cached_tokens": settings.llm_daily_baseline_cached_tokens as i64,
+                    "llm_daily_baseline_date": &settings.llm_daily_baseline_date,
+                    "link_only_retention_days": settings.link_only_retention_days as i64,
+                    "link_only_max_count": settings.link_only_max_count as i64,
+                    "revisit_link_only_before_gc": settings.revisit_link_only_before_gc,
+                    "min_quality_total_enabled": settings.min_quality_total_enabled,
+                    "min_quality_total": settings.min_quality_total,
+                    "store_overflow_stubs": settings.store_overflow_stubs,
                 } },
             )
             .upsert(true)
@@ -2363,6 +2828,84 @@ impl Store {
         Ok(urls)
     }
 
+    /// Cheap count of `link_only` pages - the short-circuit
+    /// `crawler::bot::run_link_only_gc` checks *before* running the more
+    /// expensive candidate query (`link_only_gc_candidates`) below, so a GC
+    /// tick with nothing to do (the common case once the corpus settles)
+    /// costs one count query, not a full scan.
+    pub async fn count_link_only(&self) -> Result<u64, String> {
+        self.pages
+            .count_documents(doc! { "status": STATUS_LINK_ONLY })
+            .await
+            .map_err(|e| format!("Failed to count link-only pages: {}", e))
+    }
+
+    /// URLs of `link_only` pages the periodic GC sweep (see
+    /// `Settings::link_only_retention_days`/`link_only_max_count`,
+    /// `crawler::bot::run_link_only_gc`) would remove this run - a pure
+    /// selection query, no deletion happens here. Fetches every current
+    /// `link_only` page's URL and `fetched_at` (a narrow two-field
+    /// projection - cheap per document, though still one document read per
+    /// `link_only` page in the corpus; acceptable since this only runs
+    /// every `LINK_ONLY_GC_TICK_INTERVAL` ticks, not on every request) and
+    /// hands them to `select_link_only_gc_candidates` for the actual
+    /// selection logic - see that function's doc comment for why the
+    /// selection itself is factored out as a pure, independently
+    /// unit-tested function rather than inlined here.
+    ///
+    /// Returned oldest-first: a caller with only room to revisit or delete
+    /// a bounded subset (see `Settings::revisit_link_only_before_gc`)
+    /// should prefer the front of this list, since those are the pages
+    /// that have been waiting longest.
+    pub async fn link_only_gc_candidates(&self, retention_days: u64, max_count: u64) -> Result<Vec<String>, String> {
+        if retention_days == 0 && max_count == 0 {
+            return Ok(Vec::new());
+        }
+        let raw: Collection<mongodb::bson::Document> = self.pages.clone_with_type();
+        let mut cursor = raw
+            .find(doc! { "status": STATUS_LINK_ONLY })
+            .projection(doc! { "url": 1, "fetched_at": 1, "_id": 0 })
+            .await
+            .map_err(|e| format!("Failed to list link-only pages for GC: {}", e))?;
+
+        let mut pages = Vec::new();
+        while let Some(doc) = cursor
+            .try_next()
+            .await
+            .map_err(|e| format!("Failed to read link-only pages for GC: {}", e))?
+        {
+            let (Ok(url), Ok(fetched_at)) = (doc.get_str("url"), doc.get_datetime("fetched_at")) else {
+                continue;
+            };
+            pages.push((url.to_string(), fetched_at.timestamp_millis()));
+        }
+        Ok(select_link_only_gc_candidates(
+            pages,
+            retention_days,
+            max_count,
+            Utc::now().timestamp_millis(),
+        ))
+    }
+
+    /// Delete specific pages by URL, without scrubbing them from other
+    /// pages' link lists - shared by the link-only GC sweep
+    /// (`crawler::bot::run_link_only_gc`). Same "don't scrub" reasoning as
+    /// `delete_link_only_pages`: a `link_only` stub is meant to stay
+    /// rediscoverable via whatever other page still links to it, not
+    /// permanently forgotten by wiping every mention of it - see that
+    /// method's own doc comment.
+    pub async fn delete_by_urls(&self, urls: &[String]) -> Result<u64, String> {
+        if urls.is_empty() {
+            return Ok(0);
+        }
+        let result = self
+            .pages
+            .delete_many(doc! { "url": { "$in": urls } })
+            .await
+            .map_err(|e| format!("Failed to delete pages by url: {}", e))?;
+        Ok(result.deleted_count)
+    }
+
     /// Find every URL matching `filter`, delete those documents, and scrub
     /// them from other pages' link lists. Shared by the corpus-sanitize
     /// bulk-delete actions above. Returns the deleted URLs.
@@ -2741,5 +3284,195 @@ mod tests {
         let page: StoredPage = mongodb::bson::from_document(doc).expect("should deserialize");
         assert_eq!(page.title, None);
         assert_eq!(page.topic, None);
+    }
+
+    fn snapshot_with_prompt_tokens(prompt_tokens: u64) -> RequestStatsSnapshot {
+        RequestStatsSnapshot {
+            llm_prompt_tokens: prompt_tokens,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn daily_budget_gate_disabled_never_trips_regardless_of_spend() {
+        let settings = Settings {
+            llm_daily_budget_usd: 0.0,
+            llm_price_per_million_input_tokens: 10.0,
+            ..Settings::default()
+        };
+        let snapshot = snapshot_with_prompt_tokens(1_000_000);
+        let gate = settings.daily_budget_gate(&snapshot, "2026-07-22");
+        assert!(!gate.at_daily_budget_limit);
+    }
+
+    #[test]
+    fn daily_budget_gate_rolls_baseline_forward_on_first_use() {
+        // No baseline date yet (fresh Settings) - the very first call should
+        // report a fresh roll to today, snapshotting current usage as the
+        // new starting point, and day_spend should be zero since nothing's
+        // been spent *since* that just-rolled baseline.
+        let settings = Settings {
+            llm_daily_budget_usd: 1.0,
+            llm_price_per_million_input_tokens: 10.0,
+            ..Settings::default()
+        };
+        let snapshot = snapshot_with_prompt_tokens(500_000);
+        let gate = settings.daily_budget_gate(&snapshot, "2026-07-22");
+        assert_eq!(
+            gate.rolled_baseline,
+            Some((500_000, 0, 0, "2026-07-22".to_string()))
+        );
+        assert_eq!(gate.day_spend_usd, 0.0);
+        assert!(!gate.at_daily_budget_limit);
+    }
+
+    #[test]
+    fn daily_budget_gate_rolls_baseline_forward_on_a_new_utc_day() {
+        let settings = Settings {
+            llm_daily_budget_usd: 1.0,
+            llm_price_per_million_input_tokens: 10.0,
+            llm_daily_baseline_date: "2026-07-21".to_string(),
+            llm_daily_baseline_prompt_tokens: 100_000,
+            ..Settings::default()
+        };
+        // Yesterday's baseline was 100_000 - today's snapshot has grown to
+        // 900_000, but since the stored date is stale, the gate should roll
+        // to today's live count (900_000) rather than measuring spend from
+        // yesterday's baseline.
+        let snapshot = snapshot_with_prompt_tokens(900_000);
+        let gate = settings.daily_budget_gate(&snapshot, "2026-07-22");
+        assert_eq!(
+            gate.rolled_baseline,
+            Some((900_000, 0, 0, "2026-07-22".to_string()))
+        );
+        assert_eq!(gate.day_spend_usd, 0.0);
+    }
+
+    #[test]
+    fn daily_budget_gate_measures_spend_from_the_existing_same_day_baseline() {
+        let settings = Settings {
+            llm_daily_budget_usd: 10.0,
+            llm_price_per_million_input_tokens: 10.0,
+            llm_daily_baseline_date: "2026-07-22".to_string(),
+            llm_daily_baseline_prompt_tokens: 100_000,
+            ..Settings::default()
+        };
+        let snapshot = snapshot_with_prompt_tokens(1_100_000);
+        let gate = settings.daily_budget_gate(&snapshot, "2026-07-22");
+        // No roll needed - the baseline is already dated today.
+        assert_eq!(gate.rolled_baseline, None);
+        // (1_100_000 - 100_000) / 1_000_000 * $10 = $10.00
+        assert_eq!(gate.day_spend_usd, 10.0);
+        assert!(gate.at_daily_budget_limit);
+    }
+
+    #[test]
+    fn daily_budget_gate_trips_only_once_spend_reaches_the_cap() {
+        let settings = Settings {
+            llm_daily_budget_usd: 10.0,
+            llm_price_per_million_input_tokens: 10.0,
+            llm_daily_baseline_date: "2026-07-22".to_string(),
+            llm_daily_baseline_prompt_tokens: 0,
+            ..Settings::default()
+        };
+        let under = settings.daily_budget_gate(&snapshot_with_prompt_tokens(500_000), "2026-07-22");
+        assert!(!under.at_daily_budget_limit);
+        let at_cap = settings.daily_budget_gate(&snapshot_with_prompt_tokens(1_000_000), "2026-07-22");
+        assert!(at_cap.at_daily_budget_limit);
+    }
+
+    #[test]
+    fn select_link_only_gc_candidates_disabled_returns_nothing() {
+        let pages = vec![("https://a.com/1".to_string(), 0)];
+        assert_eq!(select_link_only_gc_candidates(pages, 0, 0, 1_000), Vec::<String>::new());
+    }
+
+    #[test]
+    fn select_link_only_gc_candidates_retention_selects_only_older_than_cutoff() {
+        let day_ms = 24 * 60 * 60 * 1000;
+        let now = 10 * day_ms;
+        let pages = vec![
+            ("https://a.com/old".to_string(), 0),       // 10 days old
+            ("https://a.com/mid".to_string(), 6 * day_ms), // 4 days old
+            ("https://a.com/new".to_string(), 9 * day_ms), // 1 day old
+        ];
+        // retention = 5 days: only "old" (10d) and "mid" (4d is NOT older
+        // than 5d... wait, mid is 4 days old, under the 5-day cutoff).
+        let selected = select_link_only_gc_candidates(pages, 5, 0, now);
+        assert_eq!(selected, vec!["https://a.com/old".to_string()]);
+    }
+
+    #[test]
+    fn select_link_only_gc_candidates_count_cap_selects_oldest_beyond_cap() {
+        let pages = vec![
+            ("https://a.com/1".to_string(), 100),
+            ("https://a.com/2".to_string(), 200),
+            ("https://a.com/3".to_string(), 300),
+            ("https://a.com/4".to_string(), 400),
+        ];
+        // No retention, cap at 2 - the two oldest (1, 2) should be selected,
+        // leaving the two newest (3, 4) alone.
+        let selected = select_link_only_gc_candidates(pages, 0, 2, 1_000_000);
+        assert_eq!(
+            selected,
+            vec!["https://a.com/1".to_string(), "https://a.com/2".to_string()]
+        );
+    }
+
+    #[test]
+    fn select_link_only_gc_candidates_count_cap_is_a_noop_when_under_the_cap() {
+        let pages = vec![("https://a.com/1".to_string(), 100), ("https://a.com/2".to_string(), 200)];
+        let selected = select_link_only_gc_candidates(pages, 0, 10, 1_000_000);
+        assert_eq!(selected, Vec::<String>::new());
+    }
+
+    #[test]
+    fn select_link_only_gc_candidates_combines_retention_and_count_cap_without_double_counting() {
+        let day_ms = 24 * 60 * 60 * 1000;
+        let now = 10 * day_ms;
+        let pages = vec![
+            ("https://a.com/ancient".to_string(), 0),        // 10 days old - retention hit
+            ("https://a.com/older".to_string(), 3 * day_ms), // 7 days old - retention hit
+            ("https://a.com/recent1".to_string(), 8 * day_ms),
+            ("https://a.com/recent2".to_string(), 9 * day_ms),
+        ];
+        // Retention = 5 days catches "ancient" and "older" (2 pages).
+        // Remaining after that: 2 pages ("recent1", "recent2"). Cap = 1
+        // means 1 more must go - the oldest of what's left ("recent1").
+        let selected = select_link_only_gc_candidates(pages, 5, 1, now);
+        assert_eq!(
+            selected,
+            vec![
+                "https://a.com/ancient".to_string(),
+                "https://a.com/older".to_string(),
+                "https://a.com/recent1".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn select_link_only_gc_candidates_orders_oldest_first() {
+        let pages = vec![
+            ("https://a.com/3".to_string(), 300),
+            ("https://a.com/1".to_string(), 100),
+            ("https://a.com/2".to_string(), 200),
+        ];
+        let selected = select_link_only_gc_candidates(pages, 0, 0, 1_000_000);
+        // Disabled (both 0) returns nothing regardless of order, so use a
+        // count cap of 0 with retention on to actually exercise ordering -
+        // covered by the dedicated cap test above. This test instead checks
+        // the cap path directly picks in ascending fetched_at order.
+        assert_eq!(selected, Vec::<String>::new());
+
+        let pages = vec![
+            ("https://a.com/3".to_string(), 300),
+            ("https://a.com/1".to_string(), 100),
+            ("https://a.com/2".to_string(), 200),
+        ];
+        let selected = select_link_only_gc_candidates(pages, 0, 1, 1_000_000);
+        assert_eq!(
+            selected,
+            vec!["https://a.com/1".to_string(), "https://a.com/2".to_string()]
+        );
     }
 }

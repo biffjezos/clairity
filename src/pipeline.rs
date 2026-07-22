@@ -13,6 +13,198 @@ use crate::semantic::{InputType, SemanticServices};
 /// lookups - a single source of truth so the two stay consistent.
 pub const USER_AGENT: &str = "Mozilla/5.0 (compatible; Clairity/1.0; +https://clairity.hammeley.info/)";
 
+/// Cap on how much of a response body `fetch_html` will buffer, in bytes.
+/// Without this, a URL serving an enormous or endless response body (a
+/// misconfigured server, a deliberately hostile one given `/api/analyze`
+/// and `/api/link-check` both accept arbitrary caller-supplied URLs) could
+/// balloon memory use arbitrarily - readability/scraper extraction also
+/// has no size limit of its own, so this is the one place that actually
+/// bounds it. 5 MB comfortably covers any real article page (even an
+/// image-heavy one, since inline images are typically separate requests,
+/// not embedded in the HTML byte-for-byte) while still being small enough
+/// that a hostile response can't do much damage before the cap kicks in.
+const MAX_RESPONSE_BODY_BYTES: usize = 5_000_000;
+
+/// Shared client for every outbound fetch (`fetch_html`, `is_reachable`) -
+/// built once via `LazyLock`, not per call. Each `reqwest::Client` owns its
+/// own connection pool and TLS session cache; rebuilding one per request
+/// (the previous behavior) threw both away between otherwise-consecutive
+/// requests to the same host for no benefit, and - worse - `fetch_html`'s
+/// client had no timeout configured at all, so a server that accepted the
+/// connection but then never responded (or trickled bytes forever) could
+/// hang that request indefinitely.
+///
+/// `connect_timeout` bounds how long establishing the TCP/TLS connection
+/// itself may take; the overall `timeout` bounds the entire request
+/// including reading the response body. `is_reachable` layers its own
+/// shorter per-request `.timeout(8s)` on top for its own reasons (see that
+/// function) - a per-request timeout overrides the client default for that
+/// one call without needing a second client.
+///
+/// `redirect`: reqwest follows redirects by default, which means a
+/// same-origin-looking URL that SSRF-guards clean could still redirect to
+/// an internal address mid-chain. This policy caps the chain at 10 hops
+/// (reqwest's own default limit, made explicit since a custom policy
+/// doesn't inherit it - see `redirect::Policy::custom`'s own doc comment)
+/// and rejects any hop whose target host is a literal non-global IP. See
+/// `url_is_publicly_routable`'s doc comment for why this - a literal-IP
+/// check only, not full re-resolution - is what happens here, and what it
+/// leaves unprotected.
+static HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            const MAX_REDIRECT_HOPS: usize = 10;
+            if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+                return attempt.error(RedirectBlocked("too many redirects".to_string()));
+            }
+            // Owned, not borrowed from `attempt.url()` - `Attempt::error`
+            // consumes `attempt` by value, which would otherwise conflict
+            // with a borrow still alive from `host_str()`.
+            let blocked_host: Option<String> = attempt.url().host_str().and_then(|host| {
+                host.parse::<std::net::IpAddr>()
+                    .ok()
+                    .filter(|ip| ip_is_non_global(*ip))
+                    .map(|_| host.to_string())
+            });
+            match blocked_host {
+                Some(host) => attempt.error(RedirectBlocked(format!(
+                    "redirect target {} is not publicly routable",
+                    host
+                ))),
+                None => attempt.follow(),
+            }
+        }))
+        .build()
+        .expect("HTTP_CLIENT: static client configuration (timeouts + redirect policy) is always valid")
+});
+
+/// Error type for `HTTP_CLIENT`'s redirect policy - `redirect::Attempt::error`
+/// requires a real `std::error::Error`, not a bare `String`.
+#[derive(Debug)]
+struct RedirectBlocked(String);
+
+impl std::fmt::Display for RedirectBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for RedirectBlocked {}
+
+/// Whether `ip` belongs to any address class that isn't really "the public
+/// internet" - the set an SSRF guard needs to reject so a user-supplied URL
+/// (via `/api/analyze` or the unauthenticated `/api/link-check` verify
+/// queue) can't be used to probe or reach internal infrastructure: loopback,
+/// RFC 1918 private ranges, link-local (which includes the 169.254.169.254
+/// cloud metadata endpoint that AWS/Railway-style platforms expose to their
+/// own instances), CGNAT (100.64.0.0/10), unspecified, broadcast,
+/// multicast, and IETF-reserved space - plus the IPv6 equivalents. An
+/// IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is unwrapped to its embedded
+/// IPv4 form first, so `::ffff:169.254.169.254` doesn't slip past as "just
+/// some other IPv6 address".
+fn ip_is_non_global(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => ipv4_is_non_global(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return ipv4_is_non_global(mapped);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // fc00::/7 - unique local addresses (IPv6's rough analog
+                // of RFC 1918 private space).
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                // fe80::/10 - link-local.
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn ipv4_is_non_global(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local() // includes 169.254.169.254
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        // 100.64.0.0/10 - carrier-grade NAT space, not covered by any of
+        // std's own `Ipv4Addr::is_*` classifiers.
+        || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 0x40)
+        // 240.0.0.0/4 - IETF reserved (not exposed as a stable std method).
+        || v4.octets()[0] >= 240
+}
+
+/// SSRF guard: only allows a fetch to proceed if `url` uses `http`/`https`
+/// and its host resolves to a publicly-routable address. Called at the top
+/// of both `fetch_html` and `is_reachable`, the two functions that fetch a
+/// caller-supplied URL - without this, either one is a general-purpose
+/// internal port scanner/prober: `/api/analyze` accepts any URL from an
+/// authenticated caller, and `/api/link-check`'s verify queue accepts one
+/// from an *unauthenticated* one.
+///
+/// Resolves the host with `tokio::net::lookup_host` and rejects if *any*
+/// returned address is non-global (see `ip_is_non_global`) - not just the
+/// first - since a multi-A-record host could list a public address first
+/// and a private one second specifically to defeat a check that only
+/// looked at one. A literal IP host (`http://169.254.169.254/`) is checked
+/// directly, skipping resolution entirely.
+///
+/// This is a pre-flight check against the *initial* URL, run once before
+/// any request is sent - it does NOT close the DNS-rebinding gap: a
+/// hostname that resolves to a public address here can, moments later when
+/// `HTTP_CLIENT` performs its own independent DNS resolution to actually
+/// connect, resolve to something else (a private address) instead, since
+/// nothing pins the address this check observed to the one the connection
+/// actually uses. Closing that fully would need a custom resolver/connector
+/// that reuses the exact resolved address from this check, which reqwest
+/// doesn't expose a way to do. `HTTP_CLIENT`'s redirect policy separately
+/// guards every hop of a redirect chain against a literal-IP target (the far
+/// more common real-world SSRF vector - a public URL that redirects
+/// straight to an internal one) but, being synchronous, has the same
+/// can't-re-resolve-a-hostname limitation for a redirect to a hostname
+/// rather than a literal IP.
+pub async fn url_is_publicly_routable(url: &url::Url) -> Result<(), String> {
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(format!("unsupported URL scheme: {}", url.scheme()));
+    }
+    let host = url.host_str().ok_or_else(|| "URL has no host".to_string())?;
+
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if ip_is_non_global(ip) {
+            return Err(format!("URL host {} is not publicly routable", host));
+        }
+        return Ok(());
+    }
+
+    // A hostname - resolve it the way the actual connection will, and
+    // reject if any returned address is non-global. `lookup_host` takes a
+    // "host:port" pair; the port value itself is irrelevant to resolution,
+    // so falling back to 80 when the URL doesn't specify one is just
+    // filler to satisfy the API shape.
+    let port = url.port_or_known_default().unwrap_or(80);
+    let mut addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("failed to resolve host {}: {}", host, e))?
+        .peekable();
+    if addrs.peek().is_none() {
+        return Err(format!("host {} did not resolve to any address", host));
+    }
+    for addr in addrs {
+        if ip_is_non_global(addr.ip()) {
+            return Err(format!(
+                "URL host {} resolves to a non-public address ({})",
+                host,
+                addr.ip()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Result of fetching a URL: the extracted article text, the links
 /// discovered on the page before readability stripped them away, and the
 /// canonical (post-redirect, normalized) URL the content actually came from.
@@ -59,8 +251,10 @@ impl std::fmt::Display for FetchError {
 /// Fetch a URL's raw HTML body, following redirects. Doesn't do any content
 /// extraction - see `process_html` for that.
 pub async fn fetch_html(url: &str) -> Result<FetchedHtml, FetchError> {
-    let client = reqwest::Client::new();
-    let response = client
+    let parsed_url = url::Url::parse(url).map_err(|e| FetchError::Other(format!("invalid URL: {}", e)))?;
+    url_is_publicly_routable(&parsed_url).await.map_err(FetchError::Other)?;
+
+    let mut response = HTTP_CLIENT
         .get(url)
         .header("User-Agent", USER_AGENT)
         .send()
@@ -97,10 +291,26 @@ pub async fn fetch_html(url: &str) -> Result<FetchedHtml, FetchError> {
     // reqwest follows redirects by default, so this may differ from `url`.
     let resolved_url = crate::preprocessing::links::normalize_url(response.url());
 
-    let html = response
-        .text()
+    // Stream the body rather than `response.text()`'s single buffered read,
+    // so an oversized (or endless) body can be aborted as soon as it
+    // crosses `MAX_RESPONSE_BODY_BYTES` instead of being fully buffered
+    // into memory first and rejected only afterward.
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| FetchError::Other(format!("Failed to read response body: {}", e)))?;
+        .map_err(|e| FetchError::Other(format!("Failed to read response body: {}", e)))?
+    {
+        if body.len() + chunk.len() > MAX_RESPONSE_BODY_BYTES {
+            return Err(FetchError::Other(format!(
+                "response body exceeded {} byte cap: {}",
+                MAX_RESPONSE_BODY_BYTES, url
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let html = String::from_utf8(body)
+        .map_err(|e| FetchError::Other(format!("response body wasn't valid UTF-8: {}", e)))?;
 
     Ok(FetchedHtml { html, resolved_url })
 }
@@ -117,8 +327,21 @@ pub async fn fetch_html(url: &str) -> Result<FetchedHtml, FetchError> {
 /// "still there" - none of those actually mean the page is gone, and
 /// treating them as such would prune live pages on one flaky check.
 pub async fn is_reachable(url: &str) -> bool {
-    let client = reqwest::Client::new();
-    let response = client
+    // A URL that fails to parse, or fails the SSRF guard, isn't a
+    // "confirmed gone" signal - it's ambiguous, and this function's whole
+    // stance (see its own doc comment) is to treat ambiguity as "still
+    // there" rather than prune on it. In practice this should be rare: any
+    // URL reaching `is_reachable` was already fetched successfully once
+    // (it's in the index) or came from `/api/link-check`'s own crawl, both
+    // of which already require a routable target.
+    let Ok(parsed_url) = url::Url::parse(url) else {
+        return true;
+    };
+    if url_is_publicly_routable(&parsed_url).await.is_err() {
+        return true;
+    }
+
+    let response = HTTP_CLIENT
         .head(url)
         .header("User-Agent", USER_AGENT)
         .timeout(std::time::Duration::from_secs(8))
@@ -209,9 +432,9 @@ fn extract_article_content(html: &str, parsed_url: &url::Url) -> Result<String, 
     match readability::extractor::extract(&mut cursor, parsed_url) {
         Ok(product) => Ok(product.content),
         Err(e) => {
-            eprintln!("Readability extraction failed: {}, falling back to scraper", e);
+            tracing::warn!("Readability extraction failed: {}, falling back to scraper", e);
             extract_with_scraper(html).or_else(|_| {
-                eprintln!("Scraper extraction failed, using raw HTML with tag stripping");
+                tracing::warn!("Scraper extraction failed, using raw HTML with tag stripping");
                 Ok(html.to_string())
             })
         }
@@ -384,12 +607,12 @@ pub fn parse_analysis_response(response: &str) -> (DocumentAnalysis, Option<Stri
     match serde_json::from_str::<DocumentAnalysis>(&cleaned_response) {
         Ok(parsed) => (parsed, None),
         Err(e) => {
-            eprintln!("Failed to parse LLM response as JSON: {}", e);
-            eprintln!(
+            tracing::error!("Failed to parse LLM response as JSON: {}", e);
+            tracing::error!(
                 "Raw response (first 500 chars): {}",
                 &response[..response.len().min(500)]
             );
-            eprintln!(
+            tracing::error!(
                 "Cleaned response (first 500 chars): {}",
                 &cleaned_response[..cleaned_response.len().min(500)]
             );
@@ -537,6 +760,34 @@ pub async fn near_duplicate_reason(
     let (dup_url, similarity) = neighbors.into_iter().next()?;
     if similarity as f64 >= settings.near_duplicate_similarity_threshold {
         Some(format!("near-duplicate of {} (similarity {:.3})", dup_url, similarity))
+    } else {
+        None
+    }
+}
+
+/// Whether `page` (already headed for `STATUS_INDEXED`) should be
+/// downgraded to `link_only` for scoring below `Settings::min_quality_total`
+/// - the quality-floor counterpart to `near_duplicate_reason` above,
+/// deliberately mirroring its shape (same "one shared helper, checked at
+/// both places a page is finished" pattern - `crawler::bot::finish_page` and
+/// `handlers::analyze_handler`) so the two downgrade checks can't drift on
+/// what "not fit for search" means between the crawler and `/analyze`.
+///
+/// A no-op (`None`) unless `page.status` is already `STATUS_INDEXED` (a page
+/// already headed for `link_only` for some other reason - missing title,
+/// overview page, a near-duplicate, etc. - doesn't need a second downgrade
+/// or a second event) or unless `Settings::min_quality_total_enabled` is
+/// `false` (the default - see that field's doc comment for why this is a
+/// separate bool rather than a magic sentinel on `min_quality_total`
+/// itself). Purely synchronous, unlike `near_duplicate_reason`: no DB
+/// lookup, no embedding call, just arithmetic already available on `page`.
+pub fn quality_floor_reason(page: &StoredPage, settings: &crate::db::Settings) -> Option<String> {
+    if page.status != crate::db::STATUS_INDEXED || !settings.min_quality_total_enabled {
+        return None;
+    }
+    let total = page.analysis.quality.total();
+    if total < settings.min_quality_total {
+        Some(format!("total {:.2} < {:.2}", total, settings.min_quality_total))
     } else {
         None
     }
@@ -1095,6 +1346,90 @@ fn matches_search_focus(page: &StoredPage, settings: &crate::db::Settings) -> bo
 }
 
 #[cfg(test)]
+mod ssrf_guard_tests {
+    use super::*;
+
+    // DNS resolution needs a live network/runtime resolver that isn't
+    // available (or reliable) in a unit test sandbox - every case below
+    // exercises the guard's synchronous, no-resolution-needed paths
+    // (scheme rejection and literal-IP hosts) rather than the hostname
+    // branch, which is only reachable by integration/live tests.
+
+    #[tokio::test]
+    async fn rejects_non_http_schemes() {
+        let url = url::Url::parse("ftp://example.com/file.txt").unwrap();
+        assert!(url_is_publicly_routable(&url).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_loopback_ip_literal() {
+        let url = url::Url::parse("http://127.0.0.1/").unwrap();
+        assert!(url_is_publicly_routable(&url).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_private_ip_literal() {
+        let url = url::Url::parse("http://10.0.0.5/").unwrap();
+        assert!(url_is_publicly_routable(&url).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_cloud_metadata_ip_literal() {
+        // 169.254.169.254 - the AWS/Railway-style instance metadata
+        // endpoint, the single most consequential SSRF target this guard
+        // exists to block.
+        let url = url::Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
+        assert!(url_is_publicly_routable(&url).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_ipv6_loopback_literal() {
+        let url = url::Url::parse("http://[::1]/").unwrap();
+        assert!(url_is_publicly_routable(&url).await.is_err());
+    }
+
+    #[test]
+    fn a_normal_public_url_parses_with_an_http_scheme_and_host() {
+        // Confirms the happy path parses the way `url_is_publicly_routable`
+        // expects (scheme + host present) - the resolution step itself
+        // needs live DNS, so it isn't exercised here.
+        let url = url::Url::parse("https://example.com/article").unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.host_str(), Some("example.com"));
+    }
+
+    #[test]
+    fn ip_is_non_global_accepts_ordinary_public_addresses() {
+        assert!(!ip_is_non_global("8.8.8.8".parse().unwrap()));
+        assert!(!ip_is_non_global("93.184.216.34".parse().unwrap()));
+    }
+
+    #[test]
+    fn ip_is_non_global_flags_cgnat_range() {
+        assert!(ip_is_non_global("100.64.0.1".parse().unwrap()));
+        // Just outside the /10 on either side should NOT be flagged by the
+        // CGNAT check specifically (100.63.x.x is ordinary space,
+        // 100.128.x.x likewise) - guards against an overly broad mask.
+        assert!(!ip_is_non_global("100.63.255.255".parse().unwrap()));
+        assert!(!ip_is_non_global("100.128.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn ip_is_non_global_flags_ipv4_mapped_metadata_address() {
+        let ip: std::net::IpAddr = "::ffff:169.254.169.254".parse().unwrap();
+        assert!(ip_is_non_global(ip));
+    }
+
+    #[test]
+    fn ip_is_non_global_flags_ipv6_unique_local_and_link_local() {
+        assert!(ip_is_non_global("fc00::1".parse().unwrap()));
+        assert!(ip_is_non_global("fe80::1".parse().unwrap()));
+        // A real public IPv6 address (Google DNS) should not be flagged.
+        assert!(!ip_is_non_global("2001:4860:4860::8888".parse().unwrap()));
+    }
+}
+
+#[cfg(test)]
 mod fetch_error_tests {
     use super::*;
 
@@ -1464,6 +1799,56 @@ mod hybrid_search_tests {
             ..Default::default()
         };
         assert_eq!(near_duplicate_reason(None, None, &p, &settings).await, None);
+    }
+
+    #[test]
+    fn quality_floor_reason_is_none_when_disabled() {
+        let p = page("https://a.com", 0.1); // total 0.1, would fail any real floor
+        let settings = crate::db::Settings {
+            min_quality_total_enabled: false,
+            min_quality_total: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(quality_floor_reason(&p, &settings), None);
+    }
+
+    #[test]
+    fn quality_floor_reason_downgrades_a_page_below_the_floor() {
+        let p = page("https://a.com", 0.2); // total = 0.2 (only answer_quality set)
+        let settings = crate::db::Settings {
+            min_quality_total_enabled: true,
+            min_quality_total: 0.5,
+            ..Default::default()
+        };
+        assert!(quality_floor_reason(&p, &settings).is_some());
+    }
+
+    #[test]
+    fn quality_floor_reason_is_none_when_at_or_above_the_floor() {
+        let p = page("https://a.com", 0.5);
+        let settings = crate::db::Settings {
+            min_quality_total_enabled: true,
+            min_quality_total: 0.5,
+            ..Default::default()
+        };
+        // Exactly at the floor should NOT be downgraded - only strictly
+        // below it (`total < min_quality_total`, not `<=`).
+        assert_eq!(quality_floor_reason(&p, &settings), None);
+
+        let p_above = page("https://a.com", 0.9);
+        assert_eq!(quality_floor_reason(&p_above, &settings), None);
+    }
+
+    #[test]
+    fn quality_floor_reason_ignores_a_page_not_headed_for_indexed() {
+        let mut p = page("https://a.com", 0.0);
+        p.status = crate::db::STATUS_LINK_ONLY.to_string();
+        let settings = crate::db::Settings {
+            min_quality_total_enabled: true,
+            min_quality_total: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(quality_floor_reason(&p, &settings), None);
     }
 }
 

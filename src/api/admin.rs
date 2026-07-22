@@ -19,7 +19,9 @@ use axum::{
 use serde::Deserialize;
 use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
 
+use crate::api::handlers::client_id;
 use crate::api::SharedState;
+use crate::auth::constant_time_eq;
 use crate::pipeline;
 use mongodb::bson::doc;
 
@@ -44,15 +46,33 @@ pub struct LoginForm {
 /// on success, issue a session and set it as a cookie, then redirect to
 /// `/admin`. On failure, re-render the login form with an error - a plain
 /// page reload, not a stuck browser-native auth prompt.
+///
+/// Throttled per client IP (see `AdminSessions::is_login_throttled`) before
+/// any credential check happens - `/admin/login` has no other gate in front
+/// of it (it's the login page itself), so without this it's an open,
+/// unauthenticated brute-force target for the admin token.
 pub async fn admin_login_handler(
     State(state): State<SharedState>,
+    headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> impl IntoResponse {
     let Some(admin) = &state.config.admin else {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     };
 
-    if form.email == admin.email && form.token == admin.token {
+    let client = client_id(&headers);
+    if state.admin_sessions.is_login_throttled(&client) {
+        return render_login_page_with_status(&state, true, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    // Both sides are always compared - `&`, not `&&` - even though nothing
+    // here is lazily evaluated either way (both booleans are already fully
+    // computed before this line runs): kept as `&` so a future edit can't
+    // accidentally reintroduce a short-circuiting `&&` between them without
+    // it standing out as the odd one out.
+    let email_ok = constant_time_eq(&form.email, &admin.email);
+    let token_ok = constant_time_eq(&form.token, &admin.token);
+    if email_ok & token_ok {
         let session_token = state.admin_sessions.issue();
         let cookie = format!(
             "{}={}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=86400",
@@ -67,6 +87,7 @@ pub async fn admin_login_handler(
         return ([(header::SET_COOKIE, cookie)], Redirect::to("/admin")).into_response();
     }
 
+    state.admin_sessions.record_login_failure(&client);
     render_login_page(&state, true)
 }
 
@@ -89,17 +110,22 @@ pub async fn admin_logout_handler(State(state): State<SharedState>, headers: Hea
 }
 
 fn render_login_page(state: &SharedState, error: bool) -> axum::response::Response {
+    let status = if error { StatusCode::UNAUTHORIZED } else { StatusCode::OK };
+    render_login_page_with_status(state, error, status)
+}
+
+/// Same as `render_login_page`, but with an explicit status - lets
+/// `admin_login_handler` render the same error form with a `429` when the
+/// login throttle trips, instead of the `401` a bad credential guess gets.
+fn render_login_page_with_status(state: &SharedState, error: bool, status: StatusCode) -> axum::response::Response {
     let data = serde_json::json!({
         "error": error,
         "git_commit": state.config.git_commit,
     });
     match state.templates.render("admin_login", &data) {
-        Ok(html) => {
-            let status = if error { StatusCode::UNAUTHORIZED } else { StatusCode::OK };
-            (status, Html(html)).into_response()
-        }
+        Ok(html) => (status, Html(html)).into_response(),
         Err(e) => {
-            eprintln!("Admin login template render failed: {}", e);
+            tracing::error!("Admin login template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -128,10 +154,14 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
         batch_processing_enabled,
         llm_max_budget_usd,
         spent_so_far,
+        llm_daily_budget_usd,
+        daily_spent_so_far,
+        crawler_scope,
     ) = if let Some(db) = &state.db {
         let total = db.count().await.unwrap_or(0);
         let usable = db.count_usable().await.unwrap_or(0);
         let settings = db.load_settings().await.unwrap_or_default();
+        let crawler_scope = crate::config::effective_scope(&settings, &state.config.crawler);
         let max_indexed_pages = if settings.max_indexed_pages > 0 {
             settings.max_indexed_pages
         } else {
@@ -149,6 +179,14 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
             settings.llm_price_per_million_input_tokens,
             settings.llm_price_per_million_output_tokens,
         );
+        // Read-only display of today's spend, computed the same way
+        // `crawler::bot::run_one_tick` does (see `Settings::daily_budget_gate`) -
+        // this handler never mutates/persists the baseline itself (that only
+        // happens on an actual crawler tick), so a stale (not-yet-rolled)
+        // baseline here just means "today's spend since whenever it last
+        // rolled," same live-computed-not-stored spirit as `spent_so_far`.
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let daily_spent_so_far = settings.daily_budget_gate(&stats, &today).day_spend_usd;
         (
             true,
             Some(total),
@@ -159,6 +197,9 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
             settings.batch_processing_enabled,
             settings.llm_max_budget_usd,
             spent_so_far,
+            settings.llm_daily_budget_usd,
+            daily_spent_so_far,
+            crawler_scope,
         )
     } else {
         (
@@ -171,6 +212,9 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
             false,
             0.0,
             0.0,
+            0.0,
+            0.0,
+            state.config.crawler.scope,
         )
     };
 
@@ -195,9 +239,20 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
         // Same idea as `crawler_at_index_limit`, for the LLM budget cap -
         // see `crawler::bot::run_one_tick`.
         "crawler_at_budget_limit": state.crawl_queue.is_at_budget_limit(),
+        // Same idea again, for the *daily* LLM budget cap (see
+        // `Settings::llm_daily_budget_usd`) - distinct from
+        // `crawler_at_budget_limit` above since it self-clears at the next
+        // UTC day rather than needing an admin to raise the lifetime cap.
+        "crawler_at_daily_budget_limit": state.crawl_queue.is_at_daily_budget_limit(),
         "llm_max_budget_usd": llm_max_budget_usd,
         "llm_spent_so_far": format!("{:.4}", spent_so_far),
-        "crawler_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
+        "llm_daily_budget_usd": llm_daily_budget_usd,
+        "llm_daily_spent_so_far": format!("{:.4}", daily_spent_so_far),
+        // Live effective scope (see `Settings.crawl_scope_override`/
+        // `config::effective_scope`) - not the raw `CRAWL_SCOPE` env var,
+        // so this stays honest after a live override, unlike
+        // `admin_settings_handler`'s deliberately-raw `env_crawl_scope`.
+        "crawler_scope": format!("{:?}", crawler_scope).to_lowercase(),
         "queue_len": state.crawl_queue.queue_len(),
         "seen_len": state.crawl_queue.seen_len(),
         "verify_queue_len": state.verify_queue.len(),
@@ -255,7 +310,7 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
     match state.templates.render("admin", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin template render failed: {}", e);
+            tracing::error!("Admin template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -452,7 +507,7 @@ pub async fn add_exclusion_handler(
     if !pattern.is_empty() {
         if let Some(db) = &state.db {
             if let Err(e) = db.add_exclusion(pattern).await {
-                eprintln!("Failed to add exclusion pattern: {}", e);
+                tracing::warn!("Failed to add exclusion pattern: {}", e);
             }
         }
         let removed_queue = state.crawl_queue.remove_matching(pattern);
@@ -481,7 +536,7 @@ pub async fn remove_exclusion_handler(
 ) -> impl IntoResponse {
     if let Some(db) = &state.db {
         if let Err(e) = db.remove_exclusion(&form.pattern).await {
-            eprintln!("Failed to remove exclusion pattern: {}", e);
+            tracing::warn!("Failed to remove exclusion pattern: {}", e);
         }
     }
     Redirect::to("/admin/crawler")
@@ -503,14 +558,14 @@ pub async fn delete_all_pages_handler(State(state): State<SharedState>) -> impl 
                 );
             }
             Err(e) => {
-                eprintln!("Failed to delete all pages: {}", e);
+                tracing::warn!("Failed to delete all pages: {}", e);
                 state.events.push("(admin)", "index wipe failed", Some(e));
             }
         }
     }
     if let Some(semantic) = &state.semantic {
         if let Err(e) = semantic.qdrant.delete_all().await {
-            eprintln!("Failed to wipe Qdrant collection: {}", e);
+            tracing::warn!("Failed to wipe Qdrant collection: {}", e);
             state.events.push("(admin)", "Qdrant wipe failed", Some(e));
         }
     }
@@ -530,7 +585,7 @@ pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl Into
         return match state.templates.render("admin_corpus", &data) {
             Ok(html) => Html(html).into_response(),
             Err(e) => {
-                eprintln!("Admin corpus template render failed: {}", e);
+                tracing::error!("Admin corpus template render failed: {}", e);
                 (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
             }
         };
@@ -597,7 +652,7 @@ pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl Into
     match state.templates.render("admin_corpus", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin corpus template render failed: {}", e);
+            tracing::error!("Admin corpus template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -617,7 +672,7 @@ pub async fn admin_corpus_duplicates_handler(State(state): State<SharedState>) -
         return match state.templates.render("admin_corpus_duplicates", &data) {
             Ok(html) => Html(html).into_response(),
             Err(e) => {
-                eprintln!("Admin corpus duplicates template render failed: {}", e);
+                tracing::error!("Admin corpus duplicates template render failed: {}", e);
                 (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
             }
         };
@@ -649,7 +704,7 @@ pub async fn admin_corpus_duplicates_handler(State(state): State<SharedState>) -
     match state.templates.render("admin_corpus_duplicates", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin corpus duplicates template render failed: {}", e);
+            tracing::error!("Admin corpus duplicates template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -848,7 +903,7 @@ pub async fn admin_corpus_query_handler(
         return match state.templates.render("admin_corpus_query", &data) {
             Ok(html) => Html(html).into_response(),
             Err(e) => {
-                eprintln!("Admin corpus query template render failed: {}", e);
+                tracing::error!("Admin corpus query template render failed: {}", e);
                 (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
             }
         };
@@ -895,7 +950,7 @@ pub async fn admin_corpus_query_handler(
     match state.templates.render("admin_corpus_query", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin corpus query template render failed: {}", e);
+            tracing::error!("Admin corpus query template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -913,7 +968,7 @@ pub async fn admin_corpus_query_handler(
 async fn scrub_qdrant(state: &SharedState, urls: &[String]) {
     let Some(semantic) = &state.semantic else { return };
     if let Err(e) = semantic.qdrant.delete_points(urls).await {
-        eprintln!("Failed to remove {} Qdrant point(s): {}", urls.len(), e);
+        tracing::warn!("Failed to remove {} Qdrant point(s): {}", urls.len(), e);
         state.events.push(
             "(admin)",
             "corpus: Qdrant cleanup failed",
@@ -955,7 +1010,7 @@ pub async fn delete_domain_handler(
                 scrub_qdrant(&state, &urls).await;
             }
             Err(e) => {
-                eprintln!("Failed to delete domain {}: {}", domain, e);
+                tracing::warn!("Failed to delete domain {}: {}", domain, e);
                 state.events.push("(admin)", "corpus: domain delete failed", Some(e));
             }
         }
@@ -987,7 +1042,7 @@ pub async fn delete_url_pattern_handler(
             Ok(urls) => {
                 let purged = state.crawl_queue.remove_matching(pattern);
                 if let Err(e) = db.add_exclusion(pattern).await {
-                    eprintln!("Failed to add exclusion pattern {}: {}", pattern, e);
+                    tracing::warn!("Failed to add exclusion pattern {}: {}", pattern, e);
                 }
                 state.events.push(
                     "(admin)",
@@ -1003,7 +1058,7 @@ pub async fn delete_url_pattern_handler(
                 scrub_qdrant(&state, &urls).await;
             }
             Err(e) => {
-                eprintln!("Failed to delete URL pattern {}: {}", pattern, e);
+                tracing::warn!("Failed to delete URL pattern {}: {}", pattern, e);
                 state.events.push("(admin)", "corpus: URL pattern delete failed", Some(e));
             }
         }
@@ -1041,7 +1096,7 @@ pub async fn delete_low_quality_handler(
                 scrub_qdrant(&state, &urls).await;
             }
             Err(e) => {
-                eprintln!("Failed to delete low-quality pages: {}", e);
+                tracing::warn!("Failed to delete low-quality pages: {}", e);
                 state
                     .events
                     .push("(admin)", "corpus: low-quality delete failed", Some(e));
@@ -1081,7 +1136,7 @@ pub async fn delete_stale_handler(
                 scrub_qdrant(&state, &urls).await;
             }
             Err(e) => {
-                eprintln!("Failed to delete stale pages: {}", e);
+                tracing::warn!("Failed to delete stale pages: {}", e);
                 state.events.push("(admin)", "corpus: stale delete failed", Some(e));
             }
         }
@@ -1122,7 +1177,7 @@ pub async fn delete_link_only_handler(State(state): State<SharedState>) -> impl 
                 );
             }
             Err(e) => {
-                eprintln!("Failed to delete link-only pages: {}", e);
+                tracing::warn!("Failed to delete link-only pages: {}", e);
                 state.events.push("(admin)", "corpus: link-only delete failed", Some(e));
             }
         }
@@ -1155,7 +1210,7 @@ pub async fn backfill_embeddings_handler(State(state): State<SharedState>) -> im
         let pages = match db.list_pages(BATCH_SIZE, offset).await {
             Ok(pages) => pages,
             Err(e) => {
-                eprintln!("Backfill: failed to list pages at offset {}: {}", offset, e);
+                tracing::warn!("Backfill: failed to list pages at offset {}: {}", offset, e);
                 break;
             }
         };
@@ -1167,7 +1222,7 @@ pub async fn backfill_embeddings_handler(State(state): State<SharedState>) -> im
             match crate::pipeline::embed_and_index(semantic, &page).await {
                 Ok(()) => embedded += 1,
                 Err(e) => {
-                    eprintln!("Backfill: failed to embed {}: {}", page.url, e);
+                    tracing::warn!("Backfill: failed to embed {}: {}", page.url, e);
                     failed += 1;
                 }
             }
@@ -1196,7 +1251,7 @@ pub async fn rebuild_queue_handler(State(state): State<SharedState>) -> impl Int
             );
         }
         Err(e) => {
-            eprintln!("Failed to rebuild queue: {}", e);
+            tracing::warn!("Failed to rebuild queue: {}", e);
             state.events.push("(admin)", "queue rebuild failed", Some(e));
         }
     }
@@ -1211,7 +1266,7 @@ pub async fn reset_stats_handler(State(state): State<SharedState>) -> impl IntoR
     state.stats.reset();
     if let Some(db) = &state.db {
         if let Err(e) = db.save_stats(&state.stats.snapshot()).await {
-            eprintln!("Failed to persist reset stats: {}", e);
+            tracing::warn!("Failed to persist reset stats: {}", e);
         }
     }
     state.events.push("(admin)", "request counters reset", None);
@@ -1247,7 +1302,7 @@ pub async fn resume_crawler_handler(State(state): State<SharedState>) -> impl In
         let mut settings = db.load_settings().await.unwrap_or_default();
         reset_llm_budget_baseline(&mut settings, &state.stats.snapshot());
         if let Err(e) = db.save_settings(&settings).await {
-            eprintln!("Failed to reset LLM budget baseline on resume: {}", e);
+            tracing::warn!("Failed to reset LLM budget baseline on resume: {}", e);
         }
     }
 
@@ -1255,6 +1310,11 @@ pub async fn resume_crawler_handler(State(state): State<SharedState>) -> impl In
         Some("still blocked: max indexed pages limit reached - raise the limit or delete some documents".to_string())
     } else if state.crawl_queue.is_at_budget_limit() {
         Some("still blocked: LLM budget limit reached - raise the budget on /admin/llm".to_string())
+    } else if state.crawl_queue.is_at_daily_budget_limit() {
+        Some(
+            "still blocked: daily LLM budget limit reached - resumes automatically at the next UTC day, or raise it on /admin/llm"
+                .to_string(),
+        )
     } else if state.priority_queue.len() == 0 && state.crawl_queue.queue_len() == 0 {
         Some("queue is empty - add a seed URL to give the crawler something to do".to_string())
     } else {
@@ -1276,7 +1336,7 @@ async fn persist_crawler_paused(state: &SharedState, paused: bool) {
     let mut settings = db.load_settings().await.unwrap_or_default();
     settings.crawler_paused = paused;
     if let Err(e) = db.save_settings(&settings).await {
-        eprintln!("Failed to persist crawler pause state: {}", e);
+        tracing::warn!("Failed to persist crawler pause state: {}", e);
     }
 }
 
@@ -1293,7 +1353,7 @@ pub async fn admin_handbook_handler(State(state): State<SharedState>) -> impl In
     match state.templates.render("admin_handbook", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin handbook template render failed: {}", e);
+            tracing::error!("Admin handbook template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -1316,7 +1376,7 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
         // something" when the real story is "something else went wrong,
         // check the deploy log."
         "env_semantic_configured": state.config.semantic.is_some(),
-        "env_llm_model": &state.config.llm.model,
+        "env_llm_model": state.config.llm.as_ref().map(|c| c.model.clone()),
         "env_llm_index_configured": state.config.llm_index.is_some(),
         "env_llm_index_model": state.config.llm_index.as_ref().map(|c| c.model.clone()),
         "git_commit": state.config.git_commit,
@@ -1325,7 +1385,7 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
     match state.templates.render("admin_settings", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin settings template render failed: {}", e);
+            tracing::error!("Admin settings template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -1516,6 +1576,12 @@ pub async fn admin_llm_handler(State(state): State<SharedState>) -> impl IntoRes
         settings.llm_price_per_million_input_tokens,
         settings.llm_price_per_million_output_tokens,
     );
+    // See `overview_stats_json`'s own comment - this is purely a read-only
+    // display, computed live rather than from whatever's currently
+    // persisted, so it always reflects "spend since the baseline would roll
+    // to if a tick ran right now."
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let daily_spent_so_far = settings.daily_budget_gate(&stats_snapshot, &today).day_spend_usd;
 
     let data = serde_json::json!({
         "db_configured": state.db.is_some(),
@@ -1523,6 +1589,10 @@ pub async fn admin_llm_handler(State(state): State<SharedState>) -> impl IntoRes
         "llm_price_per_million_output_tokens": settings.llm_price_per_million_output_tokens,
         "llm_max_budget_usd": settings.llm_max_budget_usd,
         "has_budget": settings.llm_max_budget_usd > 0.0,
+        "llm_daily_budget_usd": settings.llm_daily_budget_usd,
+        "has_daily_budget": settings.llm_daily_budget_usd > 0.0,
+        "daily_spent_so_far": format!("{:.4}", daily_spent_so_far),
+        "daily_budget_at_limit": state.crawl_queue.is_at_daily_budget_limit(),
         "batch_size": settings.batch_size,
         "estimated_cost_per_batch": estimated_batch_cost(&settings, &stats_snapshot),
         "cost_estimate_uses_real_data": tokens_are_real_data,
@@ -1546,7 +1616,7 @@ pub async fn admin_llm_handler(State(state): State<SharedState>) -> impl IntoRes
     match state.templates.render("admin_llm", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin LLM template render failed: {}", e);
+            tracing::error!("Admin LLM template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -1561,6 +1631,8 @@ pub struct LlmSettingsForm {
     pub llm_price_per_million_output_tokens: f64,
     #[serde(default)]
     pub llm_max_budget_usd: f64,
+    #[serde(default)]
+    pub llm_daily_budget_usd: f64,
 }
 
 /// Snapshot the current cumulative token counters as the budget baseline -
@@ -1574,6 +1646,20 @@ fn reset_llm_budget_baseline(settings: &mut crate::db::Settings, stats: &crate::
     settings.llm_budget_baseline_prompt_tokens = stats.llm_prompt_tokens;
     settings.llm_budget_baseline_completion_tokens = stats.llm_completion_tokens;
     settings.llm_budget_baseline_cached_tokens = stats.llm_cached_tokens;
+}
+
+/// Same idea as `reset_llm_budget_baseline`, for the *daily* budget (see
+/// `Settings::llm_daily_budget_usd`). Unlike the lifetime baseline, the
+/// daily one already rolls forward automatically every UTC day with no
+/// admin action needed (see `Settings::daily_budget_gate`) - this is an
+/// *additional* deliberate reset, called when LLM settings are saved, so an
+/// admin who raises (or newly sets) the daily budget while already blocked
+/// for the day doesn't have to wait for UTC midnight to see it take effect.
+fn reset_llm_daily_budget_baseline(settings: &mut crate::db::Settings, stats: &crate::admin::RequestStatsSnapshot) {
+    settings.llm_daily_baseline_prompt_tokens = stats.llm_prompt_tokens;
+    settings.llm_daily_baseline_completion_tokens = stats.llm_completion_tokens;
+    settings.llm_daily_baseline_cached_tokens = stats.llm_cached_tokens;
+    settings.llm_daily_baseline_date = chrono::Utc::now().format("%Y-%m-%d").to_string();
 }
 
 /// `POST /api/admin/llm-settings`: persist LLM pricing and the budget cap.
@@ -1590,19 +1676,23 @@ pub async fn update_llm_settings_handler(
         settings.llm_price_per_million_input_tokens = form.llm_price_per_million_input_tokens.max(0.0);
         settings.llm_price_per_million_output_tokens = form.llm_price_per_million_output_tokens.max(0.0);
         settings.llm_max_budget_usd = form.llm_max_budget_usd.max(0.0);
-        reset_llm_budget_baseline(&mut settings, &state.stats.snapshot());
+        settings.llm_daily_budget_usd = form.llm_daily_budget_usd.max(0.0);
+        let stats_snapshot = state.stats.snapshot();
+        reset_llm_budget_baseline(&mut settings, &stats_snapshot);
+        reset_llm_daily_budget_baseline(&mut settings, &stats_snapshot);
 
         if let Err(e) = db.save_settings(&settings).await {
-            eprintln!("Failed to save LLM settings: {}", e);
+            tracing::warn!("Failed to save LLM settings: {}", e);
         } else {
             state.events.push(
                 "(admin)",
                 "LLM settings updated",
                 Some(format!(
-                    "llm_price_per_million_input_tokens={}, llm_price_per_million_output_tokens={}, llm_max_budget_usd={}",
+                    "llm_price_per_million_input_tokens={}, llm_price_per_million_output_tokens={}, llm_max_budget_usd={}, llm_daily_budget_usd={}",
                     settings.llm_price_per_million_input_tokens,
                     settings.llm_price_per_million_output_tokens,
                     settings.llm_max_budget_usd,
+                    settings.llm_daily_budget_usd,
                 )),
             );
         }
@@ -1639,6 +1729,16 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
     let effective_word_allowance =
         pipeline::adaptive_allowance(settings.max_content_words, settings.adaptive_word_pool, usable_document_count);
 
+    // Current link_only count, purely informational context for the GC
+    // fields below (see `Settings::link_only_retention_days`/
+    // `link_only_max_count`) - lets an admin see at a glance whether GC is
+    // even relevant yet, without having to cross-reference `/admin/corpus`.
+    let link_only_count = if let Some(db) = &state.db {
+        db.count_link_only().await.unwrap_or(0)
+    } else {
+        0
+    };
+
     let detect_aggregator_pages = matches!(settings.near_duplicate_detection.as_str(), "llm" | "both");
     let schema_preview = crate::prompt::preview_schema(&settings.document_types, detect_aggregator_pages);
     let instructions_preview = crate::prompt::preview_instructions(detect_aggregator_pages);
@@ -1658,9 +1758,24 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         } else {
             state.config.crawler.max_indexed_pages
         },
+        "crawl_scope_override_is_default": settings.crawl_scope_override.is_empty(),
+        "crawl_scope_override_is_internal": settings.crawl_scope_override == "internal",
+        "crawl_scope_override_is_external": settings.crawl_scope_override == "external",
+        "crawl_scope_override_is_both": settings.crawl_scope_override == "both",
+        "env_crawl_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
+        "effective_crawl_scope": format!(
+            "{:?}",
+            crate::config::effective_scope(&settings, &state.config.crawler)
+        ).to_lowercase(),
         "max_queue_size": settings.max_queue_size,
         "max_queue_domains": settings.max_queue_domains,
         "queue_len": state.crawl_queue.queue_len(),
+        "store_overflow_stubs": settings.store_overflow_stubs,
+        "link_only_retention_days": settings.link_only_retention_days,
+        "link_only_max_count": settings.link_only_max_count,
+        "revisit_link_only_before_gc": settings.revisit_link_only_before_gc,
+        "link_only_count": link_only_count,
+        "link_only_gc_enabled": settings.link_only_retention_days > 0 || settings.link_only_max_count > 0,
         "random_order": settings.random_order,
         "require_title": settings.require_title,
         "count_usable_only": settings.count_usable_only,
@@ -1685,6 +1800,8 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "near_duplicate_detection_is_llm": settings.near_duplicate_detection == "llm",
         "near_duplicate_detection_is_both": settings.near_duplicate_detection == "both",
         "near_duplicate_similarity_threshold": settings.near_duplicate_similarity_threshold,
+        "min_quality_total_enabled": settings.min_quality_total_enabled,
+        "min_quality_total": settings.min_quality_total,
         "document_types": settings.document_types.join(", "),
         "non_html_extensions": settings.non_html_extensions.join(", "),
         "llm_prompt_caching_enabled": settings.llm_prompt_caching_enabled,
@@ -1701,9 +1818,13 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         "batch_timeout_hours": settings.batch_timeout_hours,
         "schema_preview": schema_preview,
         "instructions_preview": instructions_preview,
-        "llm_backend": format!("{:?}", state.config.llm.backend_type),
-        "llm_model": &state.config.llm.model,
-        "llm_timeout_secs": state.config.llm.timeout,
+        // `state.config.llm` is only `None` in `ServiceMode::Ui`, which
+        // doesn't mount the admin UI at all (see `api::api_router`) - these
+        // render as blank fields rather than failing the whole page if that
+        // assumption is ever wrong.
+        "llm_backend": state.config.llm.as_ref().map(|c| format!("{:?}", c.backend_type)),
+        "llm_model": state.config.llm.as_ref().map(|c| c.model.clone()),
+        "llm_timeout_secs": state.config.llm.as_ref().map(|c| c.timeout),
         "env_llm_backend_set": std::env::var("LLM_BACKEND").is_ok(),
         "env_llm_api_key_set": std::env::var("LLM_API_KEY").is_ok(),
         "env_llm_model_set": std::env::var("LLM_MODEL").is_ok(),
@@ -1726,7 +1847,7 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
     match state.templates.render("admin_crawler", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin crawler template render failed: {}", e);
+            tracing::error!("Admin crawler template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -1807,7 +1928,7 @@ pub async fn admin_search_handler(State(state): State<SharedState>) -> impl Into
     match state.templates.render("admin_search", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin search template render failed: {}", e);
+            tracing::error!("Admin search template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -1844,9 +1965,19 @@ pub struct CrawlerSettingsForm {
     #[serde(default)]
     pub max_indexed_pages: u64,
     #[serde(default)]
+    pub crawl_scope_override: String,
+    #[serde(default)]
     pub max_queue_size: usize,
     #[serde(default)]
     pub max_queue_domains: usize,
+    #[serde(default)]
+    pub store_overflow_stubs: bool,
+    #[serde(default)]
+    pub link_only_retention_days: u64,
+    #[serde(default)]
+    pub link_only_max_count: u64,
+    #[serde(default)]
+    pub revisit_link_only_before_gc: bool,
     #[serde(default)]
     pub random_order: bool,
     #[serde(default)]
@@ -1871,6 +2002,10 @@ pub struct CrawlerSettingsForm {
     #[serde(default)]
     pub near_duplicate_detection: String,
     pub near_duplicate_similarity_threshold: f64,
+    #[serde(default)]
+    pub min_quality_total_enabled: bool,
+    #[serde(default)]
+    pub min_quality_total: f64,
     #[serde(default)]
     pub document_types: String,
     #[serde(default)]
@@ -1903,8 +2038,19 @@ pub async fn update_crawler_settings_handler(
         settings.max_concurrent_domains = form.max_concurrent_domains.max(1);
         settings.crawl_interval_secs = form.crawl_interval_secs;
         settings.max_indexed_pages = form.max_indexed_pages;
+        settings.crawl_scope_override = match form.crawl_scope_override.as_str() {
+            "internal" => "internal",
+            "external" => "external",
+            "both" => "both",
+            _ => "",
+        }
+        .to_string();
         settings.max_queue_size = form.max_queue_size.max(1);
         settings.max_queue_domains = form.max_queue_domains;
+        settings.store_overflow_stubs = form.store_overflow_stubs;
+        settings.link_only_retention_days = form.link_only_retention_days;
+        settings.link_only_max_count = form.link_only_max_count;
+        settings.revisit_link_only_before_gc = form.revisit_link_only_before_gc;
         settings.random_order = form.random_order;
         settings.require_title = form.require_title;
         settings.count_usable_only = form.count_usable_only;
@@ -1946,6 +2092,8 @@ pub async fn update_crawler_settings_handler(
         .to_string();
         settings.near_duplicate_similarity_threshold =
             form.near_duplicate_similarity_threshold.clamp(-1.0, 1.0);
+        settings.min_quality_total_enabled = form.min_quality_total_enabled;
+        settings.min_quality_total = form.min_quality_total;
         let document_types: Vec<String> = form
             .document_types
             .split(',')
@@ -1976,18 +2124,23 @@ pub async fn update_crawler_settings_handler(
         settings.llm_prompt_caching_enabled = form.llm_prompt_caching_enabled;
 
         if let Err(e) = db.save_settings(&settings).await {
-            eprintln!("Failed to save crawler settings: {}", e);
+            tracing::warn!("Failed to save crawler settings: {}", e);
         } else {
             state.events.push(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, max_queue_size={}, max_queue_domains={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, link_density_threshold={}, allowed_languages={:?}, max_content_words={}, min_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, document_types={:?}, non_html_extensions={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
+                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, crawl_scope_override={:?}, max_queue_size={}, max_queue_domains={}, store_overflow_stubs={}, link_only_retention_days={}, link_only_max_count={}, revisit_link_only_before_gc={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, link_density_threshold={}, allowed_languages={:?}, max_content_words={}, min_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, min_quality_total_enabled={}, min_quality_total={}, document_types={:?}, non_html_extensions={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
                     settings.max_concurrent_domains,
                     settings.crawl_interval_secs,
                     settings.max_indexed_pages,
+                    settings.crawl_scope_override,
                     settings.max_queue_size,
                     settings.max_queue_domains,
+                    settings.store_overflow_stubs,
+                    settings.link_only_retention_days,
+                    settings.link_only_max_count,
+                    settings.revisit_link_only_before_gc,
                     settings.random_order,
                     settings.require_title,
                     settings.count_usable_only,
@@ -2002,6 +2155,8 @@ pub async fn update_crawler_settings_handler(
                     settings.crawl_link_mode,
                     settings.near_duplicate_detection,
                     settings.near_duplicate_similarity_threshold,
+                    settings.min_quality_total_enabled,
+                    settings.min_quality_total,
                     settings.document_types,
                     settings.non_html_extensions,
                     settings.batch_processing_enabled,
@@ -2080,7 +2235,7 @@ pub async fn update_search_settings_handler(
     let form: SearchSettingsForm = match serde_urlencoded::from_bytes(&body) {
         Ok(form) => form,
         Err(e) => {
-            eprintln!("Failed to parse search settings form: {}", e);
+            tracing::warn!("Failed to parse search settings form: {}", e);
             return (StatusCode::BAD_REQUEST, "Invalid form data").into_response();
         }
     };
@@ -2133,7 +2288,7 @@ pub async fn update_search_settings_handler(
             .collect();
 
         if let Err(e) = db.save_settings(&settings).await {
-            eprintln!("Failed to save search settings: {}", e);
+            tracing::warn!("Failed to save search settings: {}", e);
         } else {
             state.events.push(
                 "(admin)",
@@ -2190,6 +2345,30 @@ pub struct UiSettingsForm {
     pub show_badge_paywall: bool,
     #[serde(default)]
     pub show_badge_citations: bool,
+    #[serde(default)]
+    pub show_badge_relevance: bool,
+    #[serde(default)]
+    pub show_badge_education_level: bool,
+    #[serde(default)]
+    pub show_badge_stance: bool,
+    #[serde(default)]
+    pub show_badge_language: bool,
+    #[serde(default)]
+    pub show_badge_promotional: bool,
+    #[serde(default)]
+    pub show_summary: bool,
+    #[serde(default)]
+    pub show_authors: bool,
+    #[serde(default)]
+    pub show_result_url: bool,
+    #[serde(default)]
+    pub show_detail_sections: bool,
+    #[serde(default)]
+    pub show_section_problems: bool,
+    #[serde(default)]
+    pub show_section_entities: bool,
+    #[serde(default)]
+    pub show_section_related_topics: bool,
     pub max_displayed_types: usize,
     pub max_displayed_topics: usize,
 }
@@ -2245,6 +2424,18 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
         "show_badge_warnings": settings.show_badge_warnings,
         "show_badge_paywall": settings.show_badge_paywall,
         "show_badge_citations": settings.show_badge_citations,
+        "show_badge_relevance": settings.show_badge_relevance,
+        "show_badge_education_level": settings.show_badge_education_level,
+        "show_badge_stance": settings.show_badge_stance,
+        "show_badge_language": settings.show_badge_language,
+        "show_badge_promotional": settings.show_badge_promotional,
+        "show_summary": settings.show_summary,
+        "show_authors": settings.show_authors,
+        "show_result_url": settings.show_result_url,
+        "show_detail_sections": settings.show_detail_sections,
+        "show_section_problems": settings.show_section_problems,
+        "show_section_entities": settings.show_section_entities,
+        "show_section_related_topics": settings.show_section_related_topics,
         "max_displayed_types": settings.max_displayed_types,
         "max_displayed_topics": settings.max_displayed_topics,
         "landing_type_options": landing_type_options,
@@ -2255,7 +2446,7 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
     match state.templates.render("admin_settings_ui", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin settings/ui template render failed: {}", e);
+            tracing::error!("Admin settings/ui template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -2275,7 +2466,7 @@ pub async fn update_ui_settings_handler(
     let form: UiSettingsForm = match serde_urlencoded::from_bytes(&body) {
         Ok(form) => form,
         Err(e) => {
-            eprintln!("Failed to parse UI settings form: {}", e);
+            tracing::warn!("Failed to parse UI settings form: {}", e);
             return (StatusCode::BAD_REQUEST, "Invalid form data").into_response();
         }
     };
@@ -2294,6 +2485,18 @@ pub async fn update_ui_settings_handler(
         settings.show_badge_warnings = form.show_badge_warnings;
         settings.show_badge_paywall = form.show_badge_paywall;
         settings.show_badge_citations = form.show_badge_citations;
+        settings.show_badge_relevance = form.show_badge_relevance;
+        settings.show_badge_education_level = form.show_badge_education_level;
+        settings.show_badge_stance = form.show_badge_stance;
+        settings.show_badge_language = form.show_badge_language;
+        settings.show_badge_promotional = form.show_badge_promotional;
+        settings.show_summary = form.show_summary;
+        settings.show_authors = form.show_authors;
+        settings.show_result_url = form.show_result_url;
+        settings.show_detail_sections = form.show_detail_sections;
+        settings.show_section_problems = form.show_section_problems;
+        settings.show_section_entities = form.show_section_entities;
+        settings.show_section_related_topics = form.show_section_related_topics;
         settings.max_displayed_types = form.max_displayed_types;
         settings.max_displayed_topics = form.max_displayed_topics;
         settings.landing_page_types = landing_types
@@ -2308,13 +2511,13 @@ pub async fn update_ui_settings_handler(
             .collect();
 
         if let Err(e) = db.save_settings(&settings).await {
-            eprintln!("Failed to save UI settings: {}", e);
+            tracing::warn!("Failed to save UI settings: {}", e);
         } else {
             state.events.push(
                 "(admin)",
                 "UI settings updated",
                 Some(format!(
-                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}, paywall={}, citations={}], max_displayed_types={}, max_displayed_topics={}, landing_page_types={:?}, landing_page_topics={:?}",
+                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}, paywall={}, citations={}, relevance={}, education_level={}, stance={}, language={}, promotional={}], show_card=[summary={}, authors={}, result_url={}, detail_sections={}, section_problems={}, section_entities={}, section_related_topics={}], max_displayed_types={}, max_displayed_topics={}, landing_page_types={:?}, landing_page_topics={:?}",
                     settings.show_badge_type,
                     settings.show_badge_topic,
                     settings.show_badge_confidence,
@@ -2324,6 +2527,18 @@ pub async fn update_ui_settings_handler(
                     settings.show_badge_warnings,
                     settings.show_badge_paywall,
                     settings.show_badge_citations,
+                    settings.show_badge_relevance,
+                    settings.show_badge_education_level,
+                    settings.show_badge_stance,
+                    settings.show_badge_language,
+                    settings.show_badge_promotional,
+                    settings.show_summary,
+                    settings.show_authors,
+                    settings.show_result_url,
+                    settings.show_detail_sections,
+                    settings.show_section_problems,
+                    settings.show_section_entities,
+                    settings.show_section_related_topics,
                     settings.max_displayed_types,
                     settings.max_displayed_topics,
                     settings.landing_page_types,
@@ -2666,7 +2881,7 @@ mod tests {
     /// nothing at all.
     #[tokio::test]
     async fn successful_login_redirects_to_admin_with_303_and_sets_cookie() {
-        let state = build_state(config_with_admin(), None, None);
+        let state = build_state(config_with_admin(), None, None, None);
         let app = create_router(state);
 
         let request = Request::builder()
@@ -2685,7 +2900,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_login_rerenders_the_form_with_401_not_a_redirect() {
-        let state = build_state(config_with_admin(), None, None);
+        let state = build_state(config_with_admin(), None, None, None);
         let app = create_router(state);
 
         let request = Request::builder()
@@ -2703,7 +2918,7 @@ mod tests {
 
     #[tokio::test]
     async fn unauthenticated_admin_page_redirects_to_login() {
-        let state = build_state(config_with_admin(), None, None);
+        let state = build_state(config_with_admin(), None, None, None);
         let app = create_router(state);
 
         let request = Request::builder()
@@ -2747,7 +2962,7 @@ mod tests {
     /// through the real router instead of just unit-testing `form_values`).
     #[tokio::test]
     async fn saving_search_settings_with_one_focus_badge_selected_succeeds() {
-        let state = build_state(config_with_admin(), None, None);
+        let state = build_state(config_with_admin(), None, None, None);
         let app = create_router(state);
 
         let login_request = Request::builder()

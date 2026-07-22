@@ -13,6 +13,12 @@
 .env.local
 .env.*.local
 
+# Dev-only self-signed TLS cert/key, generated on first run when
+# TLS_SELF_SIGNED=true and no TLS_CERT_PATH/TLS_KEY_PATH are set - see
+# main.rs's `ensure_self_signed_cert`. Never appropriate to commit: it's
+# regenerated per-machine, and its private key shouldn't be shared anyway.
+/tls-dev/
+
 # Logs
 *.log
 

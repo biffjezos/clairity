@@ -8,7 +8,7 @@
    - Go to [Railway.app](https://railway.app)
    - Click "New Project" → "Deploy from GitHub repo"
    - Select `biffjezos/clairity`
-   - Choose the `vibe/implementation-91be30` branch
+   - Choose the `dev` branch (the default branch)
 
 2. **Configure Environment Variables**
    Add these in Railway's project settings → Variables:
@@ -34,7 +34,7 @@
    curl https://your-app.railway.app/health
    
    # Analyze a document
-   curl -X POST https://your-app.railway.app/analyze \
+   curl -X POST https://your-app.railway.app/api/analyze \
      -H "Content-Type: application/json" \
      -d '{
        "document": {
@@ -79,7 +79,7 @@ docker run -d \
 curl http://localhost:3000/health
 
 # Analyze a document
-curl -X POST http://localhost:3000/analyze \
+curl -X POST http://localhost:3000/api/analyze \
   -H "Content-Type: application/json" \
   -d '{"document": {"text": "Test"}, "analysis": {}, "processing": {}}'
 ```
@@ -98,6 +98,19 @@ curl -X POST http://localhost:3000/analyze \
 | `LLM_TIMEOUT` | Request timeout in seconds | `30` | No |
 | `PORT` | Server port | `3000` | No |
 | `RUST_LOG` | Logging level: `debug`, `info`, `warn`, `error` | `info` | No |
+
+The table above covers only the core LLM/server variables. Several optional
+feature groups are configured entirely through env vars and stay disabled
+until their variables are set:
+
+- **MongoDB storage/search/crawler** - `MONGODB_URI`, `MONGODB_DATABASE`
+- **Semantic search** (Voyage + Qdrant) - `VOYAGE_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY`, and friends
+- **API auth** (bearer tokens, origin allow-list, quotas) - `API_AUTH_ENABLED`, `ALLOWED_ORIGIN`, and friends
+- **Admin area** (`/admin/*`) - `ADMIN_EMAIL`, `ADMIN_TOKEN`
+- **Crawler bot** - `CRAWLER_ENABLED` and friends (requires MongoDB storage above)
+- **Service topology & TLS** - `SERVICE_MODE`, `API_BASE_URL`, `TLS_SELF_SIGNED`, and friends - see [Running the UI and API as separate services](#running-the-ui-and-api-as-separate-services) below
+
+See [`.env.example`](.env.example) for the full list of variables, defaults, and how these groups interact.
 
 ### Example Configurations
 
@@ -123,11 +136,84 @@ RUST_LOG=info
 
 ---
 
+## Running the UI and API as separate services
+
+By default (`SERVICE_MODE` unset, or `all`) Clairity is one process serving
+the JSON API, the admin UI, and the public search UI together - everything
+above this section describes. The same binary/image can instead be deployed
+**twice**, split by `SERVICE_MODE`:
+
+- `SERVICE_MODE=api` - the JSON API + admin UI. Requires the same
+  configuration `all` does (`LLM_API_KEY`, optionally MongoDB/semantic
+  search/crawler).
+- `SERVICE_MODE=ui` - the public search UI only. Calls the `api` deployment
+  over HTTPS for its data (`API_BASE_URL`) instead of touching Mongo/Qdrant/
+  an LLM directly - it requires **none** of the API-side secrets.
+
+The admin UI always stays on the `api` deployment - there is no way to move
+it to `ui`, since it needs direct access to the database/crawler/stats that
+only the API side has.
+
+### Local split, with self-signed TLS
+
+Useful for developing/testing the split itself without owning two real
+domains. `TLS_SELF_SIGNED=true` generates (and reuses, across restarts) a
+self-signed certificate valid for `localhost`/`127.0.0.1`/`::1` under
+`./tls-dev/` the first time the API service starts; the UI service trusts
+that one specific certificate via `API_CA_CERT_PATH` rather than disabling
+certificate verification (which isn't offered as an option anywhere).
+
+```bash
+# Terminal 1: the API service, HTTPS on :8443 with a generated dev cert
+SERVICE_MODE=api PORT=8443 TLS_SELF_SIGNED=true LLM_API_KEY=sk-... cargo run
+
+# Terminal 2: the UI service, HTTP on :3000, calling the API service above
+SERVICE_MODE=ui PORT=3000 API_BASE_URL=https://localhost:8443 \
+  API_CA_CERT_PATH=./tls-dev/cert.pem cargo run
+```
+
+Visit `http://localhost:3000/` - it renders the same search page as `all`
+mode would, fetching its data from the API service on :8443 under the hood.
+If the API service is stopped or unreachable, the UI still renders (never a
+hard error) with a "Search is temporarily unavailable" banner instead of
+results; the actual cause is only ever logged on the UI service, never
+shown to a visitor.
+
+### Railway split
+
+Deploy the same repository **twice** as two separate Railway services:
+
+1. **API service**: `SERVICE_MODE=api`, plus every variable an `all`
+   deployment would need (`LLM_API_KEY`, `MONGODB_URI`, etc. - see the
+   tables above). Railway's edge already terminates HTTPS in front of this
+   service, so `TLS_CERT_PATH`/`TLS_SELF_SIGNED` are unnecessary here -
+   leave TLS unset and let this process serve plain HTTP, same as any other
+   Railway deployment.
+2. **UI service**: `SERVICE_MODE=ui`, `API_BASE_URL` set to the API
+   service's own public Railway domain (e.g.
+   `https://clairity-api-production.up.railway.app`) - no `API_CA_CERT_PATH`
+   needed, since that's a real, publicly-trusted certificate, not a
+   self-signed one.
+
+The admin UI (`/admin/*`) is only ever reachable on the **API service's**
+domain - the UI service's domain never exposes it.
+
+Recommended for this topology: set `SERVICE_API_KEY` to the same random
+value on both services, and `API_AUTH_ENABLED=true` on the API service.
+Without this, the API service's `/api/*` routes are open to anyone who
+finds its URL, not just the UI service calling on searchers' behalf -
+`SERVICE_API_KEY` lets the UI service authenticate itself as a trusted
+sibling (bypassing the normal per-token quota, since it's making requests
+on behalf of many searchers, not acting as a single caller) while still
+gating everything else behind normal token issuance.
+
+---
+
 ## API Reference
 
 ### Endpoints
 
-#### POST /analyze
+#### POST /api/analyze
 Analyze a document and return structured results.
 
 **Request:**

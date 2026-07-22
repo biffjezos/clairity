@@ -1,11 +1,13 @@
 //! API layer for the Clairity service.
 //!
-//! This module sets up the Axum router and HTTP handlers.
+//! This module sets up the Axum router and HTTP handlers. The public
+//! search UI lives in `crate::ui` instead (moved out so it can run as its
+//! own service, see `config::ServiceMode`) - this module keeps the JSON API
+//! and the admin UI, which always stay together.
 
 pub mod admin;
 pub mod handlers;
 pub mod middleware;
-pub mod ui;
 
 use axum::Router;
 
@@ -19,6 +21,7 @@ use crate::crawler::sitemap::SitemapCache;
 use crate::crawler::batch::BatchQueue;
 use crate::crawler::{CrawlQueue, PriorityQueue, VerifyQueue};
 use crate::db::Store;
+use crate::ui::api_client::ApiClient;
 use admin::{
     add_exclusion_handler, admin_corpus_duplicates_handler, admin_corpus_handler,
     admin_corpus_query_handler,
@@ -34,9 +37,8 @@ use admin::{
 };
 use handlers::{
     analyze_handler, crawler_status_handler, delete_page_handler, health_handler,
-    link_check_handler, pages_handler, search_handler, token_handler,
+    link_check_handler, pages_handler, search_handler, token_handler, ui_page_data_handler,
 };
-use ui::{bootstrap_css_handler, bootstrap_js_handler, style_handler, ui_handler};
 
 /// Shared application state passed to all handlers and the background crawler.
 pub struct AppState {
@@ -77,15 +79,25 @@ pub struct AppState {
     pub events: EventLog,
     /// Valid admin login sessions (see `/admin/login`).
     pub admin_sessions: AdminSessions,
+    /// HTTP client to the API service, when this process is
+    /// `SERVICE_MODE=ui` - `None` in `All`/`Api`, which serve data directly
+    /// instead of fetching it over HTTP. See `ui::pages::ui_handler`, which
+    /// branches on this to decide where a page's data comes from.
+    pub api_client: Option<ApiClient>,
 }
 
 pub type SharedState = Arc<AppState>;
 
 /// Build the shared application state.
+///
+/// `api_client` is `Some` only when `main.rs` builds the slim `Ui`-mode
+/// state (see `config::ServiceMode`) - `None` for `All`/`Api`, which never
+/// need one.
 pub fn build_state(
     config: AppConfig,
     db: Option<Store>,
     semantic: Option<crate::semantic::SemanticServices>,
+    api_client: Option<ApiClient>,
 ) -> SharedState {
     let mut templates = handlebars::Handlebars::new();
     templates
@@ -167,6 +179,7 @@ pub fn build_state(
         stats: RequestStats::new(),
         events: EventLog::new(),
         admin_sessions: AdminSessions::new(),
+        api_client,
     })
 }
 
@@ -220,16 +233,32 @@ mod tests {
     }
 }
 
-/// Create the Axum router with all routes, backed by the given shared state.
+/// Routes served by every service topology regardless of `SERVICE_MODE`:
+/// `/robots.txt` and `/health`. Factored out so `api_router` (`All`/`Api`)
+/// and `main.rs`'s `Ui`-mode router assembly can each merge these in without
+/// duplicating the route definitions - see `config::ServiceMode`.
+pub fn common_routes() -> Router<SharedState> {
+    Router::new()
+        .route(
+            "/robots.txt",
+            axum::routing::get(|| async { include_str!("../../robots.txt") }),
+        )
+        .route("/health", axum::routing::get(health_handler))
+}
+
+/// Build the JSON API + admin UI router - everything that stays on the API
+/// service regardless of `SERVICE_MODE` (`All` merges this with
+/// `ui::ui_router` in `create_router` below; `Api` serves this alone, see
+/// `main.rs`).
 ///
-/// Routes are split across four path spaces:
+/// Routes are split across a few path spaces:
 /// - `/api/*`: the plain, user-facing analysis API (`/api/analyze`,
-///   `/api/search`, `/api/pages`, `/api/crawler/status`, `/api/token`),
-///   gated by `middleware::require_api_auth` (a bearer token + quota check,
-///   inert unless API_AUTH_ENABLED=true) except `/api/token` itself, which
-///   issues those tokens and so can't require one, and `/api/link-check`,
-///   fired directly from the public search page by an anonymous searcher's
-///   browser.
+///   `/api/search`, `/api/pages`, `/api/crawler/status`, `/api/token`,
+///   `/api/ui/page-data`), gated by `middleware::require_api_auth` (a bearer
+///   token + quota check, inert unless API_AUTH_ENABLED=true) except
+///   `/api/token` itself, which issues those tokens and so can't require
+///   one, and `/api/link-check`, fired directly from the search page by an
+///   anonymous searcher's browser.
 /// - `/admin/*`: the admin UI - human-browsable HTML pages (overview,
 ///   settings, login).
 /// - `/api/admin/*`: the admin actions those pages submit to (form posts,
@@ -237,9 +266,10 @@ mod tests {
 ///   Both admin path spaces (other than `/admin/login` and `/admin/logout`
 ///   themselves) are gated by the same `middleware::require_admin_auth`
 ///   (a session cookie obtained by logging in with ADMIN_EMAIL/ADMIN_TOKEN).
-/// - everything else (`/`, `/static/*`, `/health`): the public search UI,
-///   static assets, and health check, all open.
-pub fn create_router(state: SharedState) -> Router {
+///   The admin UI always stays here, never in `ui::ui_router` - see
+///   `config::ServiceMode`'s doc comment for why.
+/// - `common_routes()` (`/robots.txt`, `/health`).
+pub fn api_router(state: SharedState) -> Router<SharedState> {
     let api_protected = Router::new()
         .route("/api/analyze", axum::routing::post(analyze_handler))
         .route("/api/search", axum::routing::get(search_handler))
@@ -250,6 +280,10 @@ pub fn create_router(state: SharedState) -> Router {
         .route(
             "/api/crawler/status",
             axum::routing::get(crawler_status_handler),
+        )
+        .route(
+            "/api/ui/page-data",
+            axum::routing::get(ui_page_data_handler),
         )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -356,21 +390,13 @@ pub fn create_router(state: SharedState) -> Router {
             middleware::require_admin_auth,
         ));
 
-    let public = Router::new()
-        .route("/robots.txt", axum::routing::get(|| async {
-            include_str!("../../robots.txt")
-        }))
-        .route("/", axum::routing::get(ui_handler))
-        .route("/static/style.css", axum::routing::get(style_handler))
-        .route("/static/bootstrap.min.css", axum::routing::get(bootstrap_css_handler))
-        .route(
-            "/static/bootstrap.bundle.min.js",
-            axum::routing::get(bootstrap_js_handler),
-        )
-        .route("/health", axum::routing::get(health_handler))
+    let admin_public = Router::new()
         // Fired by a searcher's browser (navigator.sendBeacon) when they
         // click through to a result - not part of the authenticated JSON
-        // API, so it stays outside api_protected/require_api_auth.
+        // API, so it stays outside api_protected/require_api_auth. This is
+        // the real, queueing implementation - the `Ui`-mode forwarder (see
+        // `ui::pages::link_check_forward_handler`) is wired up separately
+        // in `main.rs`, since it needs a route table of its own.
         .route("/api/link-check", axum::routing::post(link_check_handler))
         // Not behind require_admin_auth - this is how a session is
         // obtained in the first place (and logout, which just needs to
@@ -392,6 +418,17 @@ pub fn create_router(state: SharedState) -> Router {
         .merge(api_public)
         .merge(admin_ui)
         .merge(admin_actions)
-        .merge(public)
+        .merge(admin_public)
+        .merge(common_routes())
+}
+
+/// The `All`-mode router: `api_router` (JSON API + admin UI) merged with
+/// `ui::ui_router` (the public search UI) - this is exactly what
+/// `create_router` built before the two were split apart, so `SERVICE_MODE`
+/// left unset (or set to `all`) behaves identically to before it existed.
+/// `Api`/`Ui` mode each serve one side alone instead - see `main.rs`.
+pub fn create_router(state: SharedState) -> Router {
+    api_router(state.clone())
+        .merge(crate::ui::ui_router())
         .with_state(state)
 }

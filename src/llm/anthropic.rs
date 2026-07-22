@@ -244,7 +244,7 @@ impl LlmBackend for AnthropicBackend {
             }],
         };
 
-        eprintln!(
+        tracing::debug!(
             "Anthropic backend: model={}, api_key_len={}, api_key_start={}",
             self.model,
             self.api_key.len(),
@@ -422,7 +422,7 @@ impl LlmBackend for AnthropicBackend {
             let parsed: BatchResultLine = match serde_json::from_str(line) {
                 Ok(p) => p,
                 Err(e) => {
-                    eprintln!("Failed to parse Anthropic batch result line: {}", e);
+                    tracing::warn!("Failed to parse Anthropic batch result line: {}", e);
                     continue;
                 }
             };

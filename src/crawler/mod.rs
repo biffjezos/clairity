@@ -91,6 +91,7 @@ pub async fn rebuild_queue_from_index(
 
     let before = state.crawl_queue.queue_len();
     if settings.crawl_link_mode != "sitemap_only" {
+        let scope = crate::config::effective_scope(&settings, &state.config.crawler);
         for page in &pages {
             let internal: Vec<String> = page
                 .internal_links
@@ -107,7 +108,7 @@ pub async fn rebuild_queue_from_index(
             state.crawl_queue.enqueue_links(
                 &internal,
                 &external,
-                state.config.crawler.scope,
+                scope,
                 settings.max_queue_size,
                 settings.max_queue_domains,
             );
@@ -144,6 +145,16 @@ pub struct CrawlQueue {
     /// the admin overview and event log can say *which* cap is currently
     /// binding.
     at_budget_limit: AtomicBool,
+    /// Same idea as `at_budget_limit`, for `Settings.llm_daily_budget_usd` -
+    /// re-derived every tick from `Settings::daily_budget_gate`, not
+    /// persisted (unlike the daily *baseline*, which is - see
+    /// `Settings.llm_daily_baseline_date`). Kept as its own flag rather than
+    /// folded into `at_budget_limit` for the same reason that one is kept
+    /// separate from `at_index_limit`: the admin overview and event log
+    /// need to say *which* cap is currently binding, and this one
+    /// self-clears at the next UTC day while `at_budget_limit` needs an
+    /// admin to raise the lifetime cap or resume the crawler.
+    at_daily_budget_limit: AtomicBool,
 }
 
 impl CrawlQueue {
@@ -154,6 +165,7 @@ impl CrawlQueue {
             paused: AtomicBool::new(false),
             at_index_limit: AtomicBool::new(false),
             at_budget_limit: AtomicBool::new(false),
+            at_daily_budget_limit: AtomicBool::new(false),
         }
     }
 
@@ -190,6 +202,16 @@ impl CrawlQueue {
 
     pub fn is_at_budget_limit(&self) -> bool {
         self.at_budget_limit.load(Ordering::Relaxed)
+    }
+
+    /// Same idea as `set_at_budget_limit`, for the daily LLM budget cap -
+    /// see `at_daily_budget_limit`.
+    pub fn set_at_daily_budget_limit(&self, at_limit: bool) -> bool {
+        self.at_daily_budget_limit.swap(at_limit, Ordering::Relaxed)
+    }
+
+    pub fn is_at_daily_budget_limit(&self) -> bool {
+        self.at_daily_budget_limit.load(Ordering::Relaxed)
     }
 
     /// Mark a URL as seen (visited, errored, or otherwise handled).
@@ -1207,6 +1229,20 @@ mod tests {
 
         assert!(queue.set_at_budget_limit(false));
         assert!(!queue.is_at_budget_limit());
+    }
+
+    #[test]
+    fn set_at_daily_budget_limit_returns_the_previous_value_and_is_independent_of_the_other_two_caps() {
+        let queue = CrawlQueue::new();
+        assert!(!queue.is_at_daily_budget_limit());
+
+        assert!(!queue.set_at_daily_budget_limit(true));
+        assert!(queue.is_at_daily_budget_limit());
+        assert!(!queue.is_at_index_limit());
+        assert!(!queue.is_at_budget_limit());
+
+        assert!(queue.set_at_daily_budget_limit(false));
+        assert!(!queue.is_at_daily_budget_limit());
     }
 
     #[test]

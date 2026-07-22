@@ -2,7 +2,7 @@
 
 use axum::{
     extract::{Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -30,8 +30,12 @@ pub async fn health_handler() -> impl IntoResponse {
 /// it's possible to verify the bot is actually doing something instead of
 /// guessing from the outside.
 pub async fn crawler_status_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let settings = if let Some(db) = &state.db {
+        db.load_settings().await.unwrap_or_default()
+    } else {
+        crate::db::Settings::default()
+    };
     let (indexed_count, max_indexed_pages) = if let Some(db) = &state.db {
-        let settings = db.load_settings().await.unwrap_or_default();
         let max_indexed_pages = if settings.max_indexed_pages > 0 {
             settings.max_indexed_pages
         } else {
@@ -51,20 +55,33 @@ pub async fn crawler_status_handler(State(state): State<SharedState>) -> impl In
             "seen_len": state.crawl_queue.seen_len(),
             "indexed_count": indexed_count,
             "max_indexed_pages": max_indexed_pages,
-            "scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
+            "scope": format!("{:?}", crate::config::effective_scope(&settings, &state.config.crawler)).to_lowercase(),
             "interval_secs": state.config.crawler.interval_secs,
         })),
     )
 }
 
-/// Extract the client's IP for the token-issuance rate limit. Prefers
-/// `X-Forwarded-For` (Railway and most reverse proxies set this), falling
-/// back to a shared "unknown" bucket if it's absent.
-fn client_id(headers: &HeaderMap) -> String {
+/// Extract the client's IP for per-IP rate limiting - the token-issuance
+/// limit here, and the admin login throttle (see
+/// `admin::admin_login_handler`), which reuses this rather than
+/// duplicating the extraction logic.
+///
+/// Takes the *last* entry of `X-Forwarded-For`, not the first. The header
+/// is a comma-separated hop chain, and a proxy is only ever supposed to
+/// *append* to it, not rewrite what's already there - which means the
+/// first entry is whatever the original client claimed (nothing stops a
+/// request from arriving with `X-Forwarded-For: 1.1.1.1` already set before
+/// it ever reaches Railway's edge proxy), while the *last* entry is the one
+/// hop appended by that trusted proxy itself, reflecting the actual
+/// connecting IP it saw. Trusting the first entry - the previous behavior -
+/// let any client trivially defeat the per-IP limit by sending a different
+/// fake first hop on every request; the last entry is the one link in the
+/// chain a client can't forge.
+pub(crate) fn client_id(headers: &HeaderMap) -> String {
     headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
+        .and_then(|v| v.split(',').next_back())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string())
@@ -84,22 +101,15 @@ pub async fn token_handler(State(state): State<SharedState>, headers: HeaderMap)
             .into_response();
     }
 
-    if let Some(allowed_origin) = &state.config.auth.allowed_origin {
-        if let Some(origin) = headers.get(header::ORIGIN) {
-            match origin.to_str() {
-                Ok(origin_str) if origin_str == allowed_origin => {}
-                _ => {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(AnalysisResponse::Error(AnalysisError::new(
-                            "Origin not allowed",
-                            None,
-                        ))),
-                    )
-                        .into_response()
-                }
-            }
-        }
+    if !crate::api::middleware::origin_allowed(&headers, &state.config.auth.allowed_origin) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(AnalysisResponse::Error(AnalysisError::new(
+                "Origin not allowed",
+                None,
+            ))),
+        )
+            .into_response();
     }
 
     let client_id = client_id(&headers);
@@ -298,7 +308,7 @@ pub async fn delete_page_handler(
         Ok(true) => {
             if let Some(semantic) = &state.semantic {
                 if let Err(e) = semantic.qdrant.delete_point(&params.url).await {
-                    eprintln!("Failed to delete Qdrant point for {}: {}", params.url, e);
+                    tracing::warn!("Failed to delete Qdrant point for {}: {}", params.url, e);
                 }
             }
             (
@@ -349,12 +359,52 @@ pub async fn link_check_handler(
     StatusCode::NO_CONTENT
 }
 
+/// Handler for `GET /api/ui/page-data`: the exact page data the search
+/// UI's own `GET /` handler renders (see `ui::pages::ui_handler`), as JSON
+/// - what a `SERVICE_MODE=ui` deployment fetches over HTTPS instead of
+/// calling `ui::pages::build_page_data` directly, since that process has no
+/// `state.db`/`state.semantic` to call it with. Routed inside
+/// `api_protected` (see `api::api_router`), so `API_AUTH_ENABLED`/
+/// `SERVICE_API_KEY` gate this the same as every other JSON API route.
+///
+/// `is_admin` is always `false` here - a deliberate, known limitation of
+/// the split deployment: the admin session cookie is set on (and only ever
+/// checked against) the API host, never the UI host a split-mode visitor
+/// actually talks to, so this endpoint has no way to recognize an admin
+/// caller at all. In practice that just means `UiResult.admin_score` is
+/// never populated for a `SERVICE_MODE=ui` visitor - those badges only ever
+/// appear in `SERVICE_MODE=all`, where one process serves both the admin
+/// session and the search page.
+pub async fn ui_page_data_handler(
+    State(state): State<SharedState>,
+    Query(params): Query<crate::ui::pages::UiQuery>,
+) -> impl IntoResponse {
+    let data = crate::ui::pages::build_page_data(&state, &params, false).await;
+    (StatusCode::OK, Json(data))
+}
+
 /// Handler for the `/analyze` endpoint.
 pub async fn analyze_handler(
     State(state): State<SharedState>,
     Json(mut request): Json<AnalysisRequest>,
 ) -> impl IntoResponse {
     state.stats.analyze_requests.fetch_add(1, Ordering::Relaxed);
+
+    // `/api/analyze` always needs an LLM backend - `config.llm` is only
+    // `None` in `ServiceMode::Ui`, and this route isn't even mounted there
+    // (see `api::api_router`, only reachable in `All`/`Api`). This guard is
+    // just cheap insurance against that assumption ever being wrong (a
+    // future routing change, a test that builds the router directly), not
+    // something expected to fire in practice.
+    let Some(llm_config) = state.config.llm.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(AnalysisResponse::Error(crate::models::AnalysisError::new(
+                "Analysis is not available on this instance (SERVICE_MODE does not include an LLM backend)",
+                None,
+            ))),
+        );
+    };
 
     // Normalize the URL before it's used as an identity key anywhere
     // (cache lookup, storage, crawl-queue seen-marking) - otherwise
@@ -543,7 +593,7 @@ pub async fn analyze_handler(
                     &settings,
                 );
                 if let Err(e) = db.upsert(&page).await {
-                    eprintln!("Failed to store oversized page {}: {}", url, e);
+                    tracing::warn!("Failed to store oversized page {}: {}", url, e);
                 }
             }
 
@@ -565,7 +615,7 @@ pub async fn analyze_handler(
             settings.adaptive_word_pool =
                 pipeline::update_adaptive_pool(settings.adaptive_word_pool, settings.max_content_words, word_count);
             if let Err(e) = db.save_settings(&settings).await {
-                eprintln!("Failed to persist adaptive word pool: {}", e);
+                tracing::warn!("Failed to persist adaptive word pool: {}", e);
             }
         }
     }
@@ -577,7 +627,7 @@ pub async fn analyze_handler(
         ..request.analysis.clone()
     };
     let outcome = match pipeline::run_analysis(
-        &state.config.llm,
+        &llm_config,
         &cleaned_document,
         &analysis_config,
         settings.llm_prompt_caching_enabled,
@@ -601,7 +651,7 @@ pub async fn analyze_handler(
                         e,
                         Some(format!(
                             "Backend: {:?}, Model: {}",
-                            state.config.llm.backend_type, state.config.llm.model
+                            llm_config.backend_type, llm_config.model
                         )),
                     ),
                 )),
@@ -636,11 +686,15 @@ pub async fn analyze_handler(
                 &settings,
             );
             page.word_count = Some(word_count);
-            page.reasoning_model = Some(state.config.llm.model.clone());
+            page.reasoning_model = Some(llm_config.model.clone());
             if let Some(reason) =
                 pipeline::near_duplicate_reason(Some(db), state.semantic.as_ref(), &page, &settings).await
             {
                 state.events.push(event_subject.as_str(), "downgraded: near-duplicate", Some(reason));
+                page.status = crate::db::STATUS_LINK_ONLY.to_string();
+            }
+            if let Some(reason) = pipeline::quality_floor_reason(&page, &settings) {
+                state.events.push(event_subject.as_str(), "downgraded: below quality floor", Some(reason));
                 page.status = crate::db::STATUS_LINK_ONLY.to_string();
             }
             match db.upsert(&page).await {
@@ -657,7 +711,7 @@ pub async fn analyze_handler(
                                     None,
                                 ),
                                 Err(e) => {
-                                    eprintln!("Failed to embed {}: {}", url, e);
+                                    tracing::warn!("Failed to embed {}: {}", url, e);
                                     state.events.push(event_subject.as_str(), "embedding failed", Some(e));
                                 }
                             }
@@ -665,7 +719,7 @@ pub async fn analyze_handler(
                     }
                 }
                 Err(e) => {
-                    eprintln!("Failed to store analysis for {}: {}", url, e);
+                    tracing::warn!("Failed to store analysis for {}: {}", url, e);
                     state
                         .events
                         .push(event_subject.as_str(), "store failed", Some(e));
@@ -682,17 +736,21 @@ pub async fn analyze_handler(
             let report = state.crawl_queue.enqueue_links(
                 &internal_links,
                 &external_links,
-                state.config.crawler.scope,
+                crate::config::effective_scope(&settings, &state.config.crawler),
                 settings.max_queue_size,
                 settings.max_queue_domains,
             );
             // Same reasoning as the crawler's own distribute_links: a
             // queue-full drop would otherwise vanish with no trace and no
-            // dedup - store a link_only stub for each one instead.
-            if let Some(db) = &state.db {
-                for dropped_url in &report.dropped_queue_full_urls {
-                    if let Err(e) = db.store_link_stub_if_new(dropped_url).await {
-                        eprintln!("Failed to store link stub for {}: {}", dropped_url, e);
+            // dedup - store a link_only stub for each one instead. Gated by
+            // `Settings::store_overflow_stubs` (`true` = today's behavior) -
+            // see that field's doc comment for the tradeoff of turning it off.
+            if settings.store_overflow_stubs {
+                if let Some(db) = &state.db {
+                    for dropped_url in &report.dropped_queue_full_urls {
+                        if let Err(e) = db.store_link_stub_if_new(dropped_url).await {
+                            tracing::warn!("Failed to store link stub for {}: {}", dropped_url, e);
+                        }
                     }
                 }
             }
@@ -716,4 +774,49 @@ pub async fn analyze_handler(
     };
 
     (StatusCode::OK, Json(AnalysisResponse::Success(Box::new(result))))
+}
+
+#[cfg(test)]
+mod client_id_tests {
+    use super::*;
+
+    fn headers_with_xff(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", value.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn takes_the_last_hop_not_the_first() {
+        // The last entry is the one appended by the trusted edge proxy; a
+        // client sending its own request can put anything it likes in the
+        // earlier entries (here, a spoofed "1.1.1.1"), but not append
+        // anything *after* the proxy's own hop.
+        let headers = headers_with_xff("1.1.1.1, 203.0.113.9");
+        assert_eq!(client_id(&headers), "203.0.113.9");
+    }
+
+    #[test]
+    fn single_hop_is_used_as_is() {
+        let headers = headers_with_xff("203.0.113.9");
+        assert_eq!(client_id(&headers), "203.0.113.9");
+    }
+
+    #[test]
+    fn trims_whitespace_around_the_last_hop() {
+        let headers = headers_with_xff("1.1.1.1,  203.0.113.9 ");
+        assert_eq!(client_id(&headers), "203.0.113.9");
+    }
+
+    #[test]
+    fn falls_back_to_unknown_when_header_is_absent() {
+        let headers = HeaderMap::new();
+        assert_eq!(client_id(&headers), "unknown");
+    }
+
+    #[test]
+    fn falls_back_to_unknown_when_header_is_empty() {
+        let headers = headers_with_xff("");
+        assert_eq!(client_id(&headers), "unknown");
+    }
 }

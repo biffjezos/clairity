@@ -11,10 +11,10 @@
 //! restart resumes counting instead of dropping back to zero.
 
 use axum::http::{header, HeaderMap};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
 use serde::Serialize;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tokio::sync::broadcast;
@@ -282,6 +282,23 @@ impl Default for EventLog {
 /// Name of the cookie carrying the admin session token.
 pub const SESSION_COOKIE: &str = "admin_session";
 
+/// How long an issued session token stays valid server-side - matches the
+/// login cookie's own `Max-Age=86400` (see `admin::admin_login_handler`).
+/// Before this, a session token was valid forever once issued regardless of
+/// the cookie's lifetime, so a leaked/logged token (or a stale browser
+/// profile that somehow still had the cookie past what any browser would
+/// normally retain it for) kept working indefinitely - server-side validity
+/// now can't outlive what the cookie itself ever promised the browser.
+const SESSION_TTL_SECS: i64 = 86400;
+
+/// Login-attempt throttle window and cap - see `AdminSessions::login_attempts`.
+/// 10 attempts/15 minutes is generous enough that a human mistyping their
+/// token a few times never gets locked out, while still bounding a
+/// brute-force script to a few guesses per window against a
+/// (now constant-time, but not free) credential comparison on every one.
+const LOGIN_ATTEMPT_WINDOW_SECS: i64 = 15 * 60;
+const MAX_LOGIN_ATTEMPTS_PER_WINDOW: u32 = 10;
+
 /// Server-side session store for the admin login (see `/admin/login`).
 /// Replaces HTTP Basic Auth, which has a well-known bad UX: once a browser
 /// caches a wrong password for a realm, several browsers either won't
@@ -293,35 +310,108 @@ pub const SESSION_COOKIE: &str = "admin_session";
 /// In-memory only, like the crawl queue and event log: a restart logs
 /// everyone out, which just means logging back in.
 pub struct AdminSessions {
-    tokens: Mutex<HashSet<String>>,
+    /// Session token -> expiry. See `SESSION_TTL_SECS`/`is_valid`.
+    tokens: Mutex<HashMap<String, DateTime<Utc>>>,
+    /// Per-client login-attempt throttle: client identifier (see
+    /// `api::handlers::client_id`) -> (window start, attempt count in that
+    /// window) - the exact same window+count pattern as
+    /// `auth::AuthStore`'s issuance throttle, applied to failed admin
+    /// logins instead of token issuance. Only failed attempts are recorded
+    /// (see `record_login_failure`), so a legitimate admin who mistypes a
+    /// few times before getting it right is never at risk of locking
+    /// themselves out on the attempt that actually succeeds.
+    login_attempts: Mutex<HashMap<String, (DateTime<Utc>, u32)>>,
 }
 
 impl AdminSessions {
     pub fn new() -> Self {
         Self {
-            tokens: Mutex::new(HashSet::new()),
+            tokens: Mutex::new(HashMap::new()),
+            login_attempts: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Issue a new session token after a successful login.
+    /// Issue a new session token after a successful login, valid for
+    /// `SESSION_TTL_SECS`.
     pub fn issue(&self) -> String {
+        self.issue_with_ttl(SESSION_TTL_SECS)
+    }
+
+    /// Same as `issue`, but with an injectable TTL - factored out so a test
+    /// can exercise expiry (a zero/negative TTL issues a token that's
+    /// already expired the moment it's created) without an actual 24h wait.
+    fn issue_with_ttl(&self, ttl_secs: i64) -> String {
         let token: String = rand::thread_rng()
             .sample_iter(&rand::distributions::Alphanumeric)
             .take(48)
             .map(char::from)
             .collect();
-        self.tokens.lock().unwrap().insert(token.clone());
+        let expires_at = Utc::now() + Duration::seconds(ttl_secs);
+
+        let mut tokens = self.tokens.lock().unwrap();
+        // Opportunistic pruning: every issuance is a convenient, free
+        // moment to drop already-expired entries, so the map doesn't grow
+        // unbounded from sessions that expired without an explicit logout
+        // (`revoke`) ever being called for them. No background sweep task
+        // needed for what would otherwise be an unbounded in-memory leak.
+        let now = Utc::now();
+        tokens.retain(|_, expiry| *expiry > now);
+        tokens.insert(token.clone(), expires_at);
         token
     }
 
-    /// Whether `token` is a currently-valid session.
+    /// Whether `token` is a currently-valid, unexpired session - and if
+    /// it's present but expired, removes it (rather than leaving it for a
+    /// future `issue_with_ttl` pruning pass to eventually clear), so a
+    /// request arriving right at the expiry boundary can't observe a stale
+    /// "still valid" answer from a second, concurrent check racing the
+    /// removal.
     pub fn is_valid(&self, token: &str) -> bool {
-        self.tokens.lock().unwrap().contains(token)
+        let mut tokens = self.tokens.lock().unwrap();
+        match tokens.get(token) {
+            Some(expiry) if *expiry > Utc::now() => true,
+            Some(_) => {
+                tokens.remove(token);
+                false
+            }
+            None => false,
+        }
     }
 
     /// Invalidate a session token (logout).
     pub fn revoke(&self, token: &str) {
         self.tokens.lock().unwrap().remove(token);
+    }
+
+    /// Whether `client_id` has already hit `MAX_LOGIN_ATTEMPTS_PER_WINDOW`
+    /// failed logins within the last `LOGIN_ATTEMPT_WINDOW_SECS` - checked
+    /// before any credential comparison happens, so a brute-force script
+    /// gets a fast 429 instead of spending the (now constant-time) compare
+    /// on every single guess.
+    pub fn is_login_throttled(&self, client_id: &str) -> bool {
+        let attempts = self.login_attempts.lock().unwrap();
+        match attempts.get(client_id) {
+            Some((window_start, count)) => {
+                Utc::now() - *window_start <= Duration::seconds(LOGIN_ATTEMPT_WINDOW_SECS)
+                    && *count >= MAX_LOGIN_ATTEMPTS_PER_WINDOW
+            }
+            None => false,
+        }
+    }
+
+    /// Record one failed login attempt against `client_id`'s throttle
+    /// window - same window-reset pattern as `AuthStore::issue`'s issuance
+    /// throttle: a window older than `LOGIN_ATTEMPT_WINDOW_SECS` restarts
+    /// from zero rather than accumulating forever.
+    pub fn record_login_failure(&self, client_id: &str) {
+        let now = Utc::now();
+        let mut attempts = self.login_attempts.lock().unwrap();
+        let entry = attempts.entry(client_id.to_string()).or_insert((now, 0));
+
+        if now - entry.0 > Duration::seconds(LOGIN_ATTEMPT_WINDOW_SECS) {
+            *entry = (now, 0);
+        }
+        entry.1 += 1;
     }
 }
 
@@ -548,6 +638,69 @@ mod tests {
     fn admin_sessions_rejects_unknown_token() {
         let sessions = AdminSessions::new();
         assert!(!sessions.is_valid("not-a-real-token"));
+    }
+
+    #[test]
+    fn admin_sessions_rejects_and_removes_an_expired_token() {
+        let sessions = AdminSessions::new();
+        // Already expired the instant it's issued.
+        let token = sessions.issue_with_ttl(-1);
+        assert!(!sessions.is_valid(&token));
+
+        // A second check behaves identically - confirms it was actually
+        // removed on the first check, not just rejected while still
+        // sitting in the map.
+        assert!(!sessions.is_valid(&token));
+    }
+
+    #[test]
+    fn admin_sessions_issue_opportunistically_prunes_expired_entries() {
+        let sessions = AdminSessions::new();
+        let expired = sessions.issue_with_ttl(-1);
+        // A later issuance's own pruning pass should have dropped `expired`
+        // from the map already, before `is_valid` ever gets a chance to
+        // remove it itself - this exercises `issue`'s pruning specifically,
+        // not `is_valid`'s own expired-token removal (covered above).
+        let fresh = sessions.issue_with_ttl(3600);
+
+        assert!(sessions.is_valid(&fresh));
+        assert!(!sessions.is_valid(&expired));
+    }
+
+    #[test]
+    fn admin_sessions_accepts_a_token_still_within_its_ttl() {
+        let sessions = AdminSessions::new();
+        let token = sessions.issue_with_ttl(3600);
+        assert!(sessions.is_valid(&token));
+    }
+
+    #[test]
+    fn login_throttle_allows_attempts_under_the_cap() {
+        let sessions = AdminSessions::new();
+        for _ in 0..(MAX_LOGIN_ATTEMPTS_PER_WINDOW - 1) {
+            assert!(!sessions.is_login_throttled("1.2.3.4"));
+            sessions.record_login_failure("1.2.3.4");
+        }
+        assert!(!sessions.is_login_throttled("1.2.3.4"));
+    }
+
+    #[test]
+    fn login_throttle_blocks_once_the_cap_is_reached() {
+        let sessions = AdminSessions::new();
+        for _ in 0..MAX_LOGIN_ATTEMPTS_PER_WINDOW {
+            sessions.record_login_failure("1.2.3.4");
+        }
+        assert!(sessions.is_login_throttled("1.2.3.4"));
+    }
+
+    #[test]
+    fn login_throttle_is_scoped_per_client() {
+        let sessions = AdminSessions::new();
+        for _ in 0..MAX_LOGIN_ATTEMPTS_PER_WINDOW {
+            sessions.record_login_failure("1.2.3.4");
+        }
+        assert!(sessions.is_login_throttled("1.2.3.4"));
+        assert!(!sessions.is_login_throttled("5.6.7.8"));
     }
 
     #[test]

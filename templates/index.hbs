@@ -42,6 +42,12 @@
     <div class="row justify-content-center">
       <div class="col-lg-8">
 
+        {{#if api_error}}
+          <div class="alert alert-warning" role="alert">
+            {{api_error}}
+          </div>
+        {{/if}}
+
         {{#unless search_available}}
           <p class="empty-state text-center">
             Search isn't available yet — set <code>MONGODB_URI</code> to enable indexing and search.
@@ -84,8 +90,10 @@
                     <h5 class="card-title">
                       <a href="{{this.url}}" target="_blank" rel="noopener noreferrer">{{this.title}}</a>
                     </h5>
-                    {{#if this.authors}}
-                      <p class="result-authors mb-2">by {{this.authors}}</p>
+                    {{#if ../show_authors}}
+                      {{#if this.authors}}
+                        <p class="result-authors mb-2">by {{this.authors}}</p>
+                      {{/if}}
                     {{/if}}
                     <div class="mb-2 d-flex align-items-center flex-wrap">
                       {{#if ../show_badge_type}}
@@ -102,6 +110,33 @@
                           </span>
                         {{/if}}
                       {{/if}}
+                      {{#if ../show_badge_relevance}}
+                        {{#if this.relevance_pct}}
+                          <span class="badge badge-confidence me-1"
+                                title="Combined keyword/semantic match strength for this query - distinct from the analysis-confidence and quality badges, which don't depend on your query at all.">
+                            {{this.relevance_pct}}% relevance
+                          </span>
+                        {{/if}}
+                      {{/if}}
+                      {{#if ../show_badge_education_level}}
+                        {{#if this.education_level}}
+                          <span class="badge badge-confidence me-1"
+                                title="Education level the LLM judged is required to understand this document">
+                            level: {{this.education_level}}
+                          </span>
+                        {{/if}}
+                      {{/if}}
+                      {{#if ../show_badge_stance}}
+                        {{#if this.stance}}<span class="badge badge-confidence me-1">stance: {{this.stance}}</span>{{/if}}
+                      {{/if}}
+                      {{#if ../show_badge_language}}
+                        {{#if this.language}}<span class="badge badge-confidence me-1">language: {{this.language}}</span>{{/if}}
+                      {{/if}}
+                      {{#if ../show_badge_promotional}}
+                        {{#if this.promotional_pct}}
+                          <span class="badge badge-confidence me-1">promotional {{this.promotional_pct}}%</span>
+                        {{/if}}
+                      {{/if}}
                       {{#if ../has_expandable_badges}}
                         <button type="button" class="quality-toggle" data-target="quality-{{@index}}"
                                 aria-label="Show more detail badges" title="Show more">▾</button>
@@ -116,55 +151,65 @@
                     {{/if}}
                     {{#if ../has_expandable_badges}}
                       <div class="mb-2 quality-row" id="quality-{{@index}}">
-                        {{#if ../show_badge_qualities}}
-                          <span class="badge badge-confidence me-1">answer quality {{this.quality_badges.answer_quality}}</span>
-                          <span class="badge badge-confidence me-1">evidence quality {{this.quality_badges.evidence_quality}}</span>
-                          <span class="badge badge-confidence me-1">solving quality {{this.quality_badges.solving_quality}}</span>
-                        {{/if}}
-                        {{#if ../show_badge_penalties}}
-                          <span class="badge badge-confidence me-1">unanswered penalty {{this.quality_badges.unanswered_penalty}}</span>
-                          <span class="badge badge-confidence me-1">unsupported claims penalty {{this.quality_badges.unsupported_claims_penalty}}</span>
-                        {{/if}}
-                        {{#if ../show_badge_limitations}}
-                          <span class="badge badge-confidence me-1" title="Derived from list length, not LLM-judged">limitations {{this.quality_badges.limitations_penalty}}</span>
-                        {{/if}}
-                        {{#if ../show_badge_warnings}}
-                          <span class="badge badge-confidence me-1" title="Derived from list length, not LLM-judged">warnings {{this.quality_badges.warnings_penalty}}</span>
-                        {{/if}}
-                        {{#if ../show_badge_paywall}}
-                          {{#if this.quality_badges.is_paywalled}}
-                            <span class="badge badge-confidence me-1">Paywall</span>
+                        {{#if this.quality_badges}}
+                          {{#if ../show_badge_qualities}}
+                            <span class="badge badge-confidence me-1">answer quality {{this.quality_badges.answer_quality}}</span>
+                            <span class="badge badge-confidence me-1">evidence quality {{this.quality_badges.evidence_quality}}</span>
+                            <span class="badge badge-confidence me-1">solving quality {{this.quality_badges.solving_quality}}</span>
                           {{/if}}
-                        {{/if}}
-                        {{#if ../show_badge_citations}}
-                          {{#if this.quality_badges.citation_count}}
-                            <span class="badge badge-confidence me-1">citations {{this.quality_badges.citation_count}}</span>
+                          {{#if ../show_badge_penalties}}
+                            <span class="badge badge-confidence me-1">unanswered penalty {{this.quality_badges.unanswered_penalty}}</span>
+                            <span class="badge badge-confidence me-1">unsupported claims penalty {{this.quality_badges.unsupported_claims_penalty}}</span>
+                          {{/if}}
+                          {{#if ../show_badge_limitations}}
+                            <span class="badge badge-confidence me-1" title="Derived from list length, not LLM-judged">limitations {{this.quality_badges.limitations_penalty}}</span>
+                          {{/if}}
+                          {{#if ../show_badge_warnings}}
+                            <span class="badge badge-confidence me-1" title="Derived from list length, not LLM-judged">warnings {{this.quality_badges.warnings_penalty}}</span>
+                          {{/if}}
+                          {{#if ../show_badge_paywall}}
+                            {{#if this.quality_badges.is_paywalled}}
+                              <span class="badge badge-confidence me-1">Paywall</span>
+                            {{/if}}
+                          {{/if}}
+                          {{#if ../show_badge_citations}}
+                            {{#if this.quality_badges.citation_count}}
+                              <span class="badge badge-confidence me-1">citations {{this.quality_badges.citation_count}}</span>
+                            {{/if}}
                           {{/if}}
                         {{/if}}
                       </div>
                     {{/if}}
-                    <p class="card-text">{{this.summary}}</p>
+                    {{#if ../show_summary}}
+                      {{#if this.summary}}<p class="card-text">{{this.summary}}</p>{{/if}}
+                    {{/if}}
 
-                    <div class="detail-badges mb-2">
-                      {{#each this.detail_sections}}
-                        <button type="button"
-                                class="badge detail-badge {{#unless this.count}}detail-badge-empty{{/unless}}"
-                                data-target="detail-{{@../index}}-{{@index}}">{{this.label}} ({{this.count}})</button>
-                      {{/each}}
-                    </div>
-                    {{#each this.detail_sections}}
-                      <div class="detail-panel" id="detail-{{@../index}}-{{@index}}">
-                        {{#if this.count}}
-                          <ul class="detail-list mb-0">
-                            {{#each this.items}}<li>{{this}}</li>{{/each}}
-                          </ul>
-                        {{else}}
-                          <p class="detail-empty mb-0">No {{this.label}} found.</p>
-                        {{/if}}
-                      </div>
-                    {{/each}}
+                    {{#if ../show_detail_sections}}
+                      {{#if this.detail_sections}}
+                        <div class="detail-badges mb-2">
+                          {{#each this.detail_sections}}
+                            <button type="button"
+                                    class="badge detail-badge {{#unless this.count}}detail-badge-empty{{/unless}}"
+                                    data-target="detail-{{@../index}}-{{@index}}">{{this.label}} ({{this.count}})</button>
+                          {{/each}}
+                        </div>
+                        {{#each this.detail_sections}}
+                          <div class="detail-panel" id="detail-{{@../index}}-{{@index}}">
+                            {{#if this.count}}
+                              <ul class="detail-list mb-0">
+                                {{#each this.items}}<li>{{this}}</li>{{/each}}
+                              </ul>
+                            {{else}}
+                              <p class="detail-empty mb-0">No {{this.label}} found.</p>
+                            {{/if}}
+                          </div>
+                        {{/each}}
+                      {{/if}}
+                    {{/if}}
 
-                    <div class="result-url">{{this.url}}</div>
+                    {{#if ../show_result_url}}
+                      <div class="result-url">{{this.url}}</div>
+                    {{/if}}
                   </div>
                 </div>
               {{/each}}
