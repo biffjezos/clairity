@@ -871,7 +871,7 @@ async fn distribute_links(
     }
 
     let priority_seed_mode = settings.priority_seed_mode.as_str();
-    let scope = state.config.crawler.scope;
+    let scope = crate::config::effective_scope(settings, &state.config.crawler);
     let propagate_internal =
         from_priority && matches!(priority_seed_mode, "seed_and_internal" | "seed_and_all_links");
     let propagate_external = from_priority && priority_seed_mode == "seed_and_all_links";

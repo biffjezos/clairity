@@ -425,6 +425,85 @@ fn default_crawl_interval() -> u64 {
     60
 }
 
+/// The crawl scope actually in effect right now: `Settings.crawl_scope_override`
+/// when it's one of `"internal"`/`"external"`/`"both"`, otherwise
+/// `config.scope` (the `CRAWL_SCOPE` env var, fixed at deploy time and
+/// otherwise unreachable without a redeploy). Any other override value
+/// (empty - the default - or unrecognized) falls back to `config.scope` too,
+/// same "unrecognized falls back to the default" convention every other
+/// free-string setting in `Settings` already uses (see e.g.
+/// `oversized_document_action`). Used at every site that reads the
+/// crawler's scope (the crawler bot's link distribution, `rebuild_queue_from_index`,
+/// `/analyze`'s own enqueue, and `crawler_status_handler`'s report of it) so
+/// a live override actually takes effect everywhere scope is consulted,
+/// rather than only some of the places that used to read
+/// `AppConfig.crawler.scope` directly.
+pub fn effective_scope(settings: &crate::db::Settings, config: &CrawlerConfig) -> CrawlScope {
+    match settings.crawl_scope_override.as_str() {
+        "internal" => CrawlScope::Internal,
+        "external" => CrawlScope::External,
+        "both" => CrawlScope::Both,
+        _ => config.scope,
+    }
+}
+
+#[cfg(test)]
+mod effective_scope_tests {
+    use super::*;
+
+    fn config_with_scope(scope: CrawlScope) -> CrawlerConfig {
+        CrawlerConfig {
+            enabled: false,
+            max_indexed_pages: 500,
+            scope,
+            interval_secs: 60,
+            min_content_words: 100,
+        }
+    }
+
+    #[test]
+    fn empty_override_falls_back_to_config_scope() {
+        let settings = crate::db::Settings::default();
+        let config = config_with_scope(CrawlScope::External);
+        assert_eq!(effective_scope(&settings, &config), CrawlScope::External);
+    }
+
+    #[test]
+    fn unrecognized_override_falls_back_to_config_scope() {
+        let settings = crate::db::Settings {
+            crawl_scope_override: "garbage".to_string(),
+            ..Default::default()
+        };
+        let config = config_with_scope(CrawlScope::Internal);
+        assert_eq!(effective_scope(&settings, &config), CrawlScope::Internal);
+    }
+
+    #[test]
+    fn override_wins_over_config_scope() {
+        let settings = crate::db::Settings {
+            crawl_scope_override: "both".to_string(),
+            ..Default::default()
+        };
+        let config = config_with_scope(CrawlScope::Internal);
+        assert_eq!(effective_scope(&settings, &config), CrawlScope::Both);
+    }
+
+    #[test]
+    fn override_is_case_sensitive_to_the_stored_lowercase_form() {
+        // Settings::load_settings lowercases whatever's stored before this
+        // ever sees it - confirm the match itself only recognizes the
+        // lowercase forms, so a value that somehow bypassed that
+        // normalization falls back safely instead of matching nothing
+        // silently different from what an admin intended.
+        let settings = crate::db::Settings {
+            crawl_scope_override: "External".to_string(),
+            ..Default::default()
+        };
+        let config = config_with_scope(CrawlScope::Internal);
+        assert_eq!(effective_scope(&settings, &config), CrawlScope::Internal);
+    }
+}
+
 fn default_min_content_words() -> usize {
     100
 }

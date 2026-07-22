@@ -4,8 +4,10 @@
 // It initializes the Axum router, loads configuration, and starts the server.
 
 // Several admin-settings `serde_json::json!` object literals (src/api/admin.rs)
-// have grown past the default macro recursion limit as settings were added.
-#![recursion_limit = "256"]
+// and the `doc! { "$set": {...} }` literal in `Store::save_settings`
+// (src/db/mod.rs) have grown past the default macro recursion limit as
+// settings were added.
+#![recursion_limit = "512"]
 
 mod admin;
 mod api;

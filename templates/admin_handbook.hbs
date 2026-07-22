@@ -173,6 +173,62 @@
           same as they bypass <a href="#crawler-max-indexed-pages">max indexed pages</a>.
         </p>
 
+        <h6 id="crawler-scope-override" class="mt-3">Crawl scope</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: "use env default"</strong> - not overridden here, falls back to the
+          <code>CRAWL_SCOPE</code> environment variable (requires a redeploy to change). Choosing
+          <strong>Internal only</strong>, <strong>External only</strong>, or <strong>Both</strong> overrides it
+          live, no redeploy needed, effective from the next tick. This is the one live override that affects
+          every site that reads the crawler's scope: the crawler bot's own link distribution, the startup
+          queue rebuild, <code>/analyze</code>'s enqueue, and the <code>/crawler/status</code> report all
+          consult the same effective value - so switching this here actually changes what gets crawled
+          everywhere, not just in one place. The <a href="/admin">overview page</a>'s "Scope" line and this
+          page's "currently effective" note both reflect the live value, not the raw env var.
+        </p>
+
+        <h6 id="crawler-overflow-stubs" class="mt-3">Store a link_only stub for URLs dropped when the queue is full</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: on.</strong> When <a href="#crawler-queue-size">max queue size</a> is reached,
+          newly discovered links are dropped rather than queued - on, each dropped URL still gets a
+          <code>link_only</code> stub stored for it, so it's at least findable/deduplicated even though
+          there was no room to actively crawl it. Off: a dropped URL simply vanishes (still counted and
+          event-logged in aggregate either way) instead of becoming a new stub document - fewer stub pages
+          for <a href="#crawler-link-only-gc">link-only GC</a> to ever need to clean up, at the cost that a
+          dropped URL rediscovered later via some other page's link has no record of ever having been seen,
+          and gets queued and eventually crawled again from scratch rather than being permanently deduplicated.
+        </p>
+
+        <h6 id="crawler-link-only-gc" class="mt-3">Link-only garbage collection</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: both 0 (off).</strong> An operator running the crawler indefinitely under budget
+          safeguards otherwise finds the DB - and the <a href="#crawler-max-indexed-pages">max indexed pages</a>
+          cap, if it counts every stored document - silently filling with <code>link_only</code> stub pages
+          that were never going to be search results anyway, forcing periodic manual deletion on
+          <a href="/admin/corpus">Corpus</a>. This runs automatically instead, roughly every 20 crawl ticks.
+        </p>
+        <ul class="hero-tagline small mb-0">
+          <li><strong>Delete stubs older than N days</strong> (measured from when each stub was fetched) -
+            <code>0</code> disables this age-based check entirely.</li>
+          <li><strong>Max stubs to keep</strong> - if the corpus still has more <code>link_only</code> pages
+            than this after the age-based sweep runs (or if that's disabled entirely), the oldest ones beyond
+            the cap are deleted too. <code>0</code> means no count cap.</li>
+        </ul>
+        <p class="hero-tagline small mb-0">
+          <strong>Give the oldest stubs one crawl chance before deleting them</strong> (default off): instead
+          of straight deletion, the oldest stubs about to be GC'd this run have their seen-mark cleared and
+          are pushed onto the priority queue (bypassing every other cap) for one real crawl attempt. Motivation:
+          with <a href="#crawler-random-order">random order</a> dequeueing, an old link sitting deep in a
+          large queue can otherwise starve indefinitely, never actually getting crawled before GC would
+          delete its stub outright. Capped per GC run internally, so this can never turn "garbage collection"
+          into "re-crawl the entire link-only backlog every GC interval."
+        </p>
+        <p class="hero-tagline small mb-0">
+          Deleting a stub this way does <strong>not</strong> scrub it from other pages' recorded links, and
+          (unless the revisit option above is on) does not clear its in-memory seen-mark either - a stub's
+          whole point is "don't re-crawl this," so clearing the seen-mark on deletion would cause it to be
+          immediately rediscovered and re-crawled via a link on some other page, defeating the GC entirely.
+        </p>
+
         <h6 id="crawler-allowed-languages" class="mt-3">Allowed languages</h6>
         <p class="hero-tagline small mb-0">
           <strong>Default: empty</strong> — no filtering, every detected language is indexed. Otherwise,
@@ -404,6 +460,17 @@
           <a href="/admin">The overview page</a> shows which cap (if either) is currently binding.
         </p>
         <p class="hero-tagline small mb-0">
+          <strong>Daily max budget</strong> (default 0 = unlimited) is a companion cap, enforced <em>in
+          addition to</em> - not instead of - the lifetime max budget above: both are checked every tick, so a
+          corpus well under its lifetime budget can still be paced day-to-day. Unlike the lifetime cap, hitting
+          this one self-clears automatically at the next UTC day with no admin action required, which is what
+          lets an operator run the crawler unattended indefinitely under a steady daily spend rate instead of
+          either hitting the lifetime cap and staying stuck until someone notices, or having no pacing at all.
+          "Spent today (UTC)" below shows the running total since the last UTC-day roll (or since this budget
+          was last saved, whichever is more recent - saving this page resets today's counter too, same
+          "start counting from here" signal as the lifetime reset above).
+        </p>
+        <p class="hero-tagline small mb-0">
           <strong>The budget clock resets every time you save this page, and every time you resume the
           crawler</strong> - both are the admin explicitly saying "start counting from here." Without this,
           a corpus with meaningful pre-existing usage would show as already over budget the instant any
@@ -567,6 +634,20 @@
           <strong>Default: on.</strong> A titleless page is stored as <code>link_only</code> instead of
           <code>indexed</code>, since it can't be shown as a meaningful search result. Off allows
           titleless pages to be indexed, shown as "Untitled".
+        </p>
+
+        <h6 id="post-analysis-quality-floor" class="mt-3">Minimum quality floor</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: off.</strong> When enabled, a page whose <code>Quality::total()</code> (the same
+          number shown on <a href="/admin/corpus">Corpus</a>'s quality-bucket chart, roughly
+          <code>-2.0</code> to <code>3.0</code>) falls below the threshold below is downgraded to
+          <code>link_only</code> before it's ever stored as a search result - the same treatment
+          <a href="#crawler-near-duplicates">near-duplicate detection</a>'s downgrade gets. Checked at both
+          places a page is finished: the crawler and a direct <code>/analyze</code> call alike. Kept as an
+          explicit enable/disable toggle rather than a magic "disabled" number on the threshold itself, since
+          the documented range means a floor of <code>-2.0</code> (the worst possible score) is itself a
+          legitimate configuration an operator might genuinely want - no single sentinel value could mean
+          both "disabled" and "reject everything below the worst score."
         </p>
 
         <h6 id="crawler-exclusions" class="mt-3">Crawl exclusions</h6>
@@ -793,14 +874,36 @@
       <div class="card-body">
         <h6 class="card-subtitle mb-3">UI</h6>
 
-        <h6 id="ui-result-badges" class="mt-3">Result card badges</h6>
+        <h6 id="ui-result-badges" class="mt-3">Result card</h6>
         <p class="hero-tagline small mb-0">
-          Which badges a search result card shows to every visitor. Type/topic/confidence default on,
-          everything else defaults off. When any of qualities/penalties/limitations/warnings/paywall/
-          citations is enabled, it's tucked behind a small expand/collapse arrow next to the confidence
-          badge rather than always shown, so a card stays scannable with detail one click away. Paywall
-          only renders when a page is actually flagged paywalled; citations shows the raw count when
-          present.
+          Every toggle here is hardened, not just a display switch: turning one off means the underlying
+          data is never sent to the browser at all - it's absent from both the rendered HTML and the
+          <code>/api/ui/page-data</code> JSON a <code>SERVICE_MODE=ui</code> deployment fetches - not merely
+          hidden by CSS. A visitor (or anyone inspecting network traffic) genuinely cannot see data behind a
+          toggle that's off.
+        </p>
+        <p class="hero-tagline small mb-0">
+          <strong>Summary paragraph</strong>, <strong>Authors line</strong>, and <strong>Result URL
+          line</strong> default on (today's original behavior). The card title's own link always renders
+          regardless of the URL-line toggle - that one only governs the separate, redundant text-only URL
+          shown below the title.
+        </p>
+        <p class="hero-tagline small mb-0">
+          <strong>Detail sections row</strong> (the ten core sections: Questions/Answers/Unanswered/Claims/
+          Methods/Results/Assumptions/Prerequisites/Limitations/Warnings) defaults on. The three "+" toggles
+          beneath it add more sections to the same row - Problems solved/discussed/raised plus Solves/Raises;
+          People/Organizations/Locations/Dates; and Related topics - all captured on every analysis already
+          but not surfaced anywhere before these existed. All three default off, and none of them do anything
+          while the row itself is off.
+        </p>
+        <p class="hero-tagline small mb-0">
+          Type/topic/confidence badges default on; everything else in the Badges list defaults off. When any
+          of qualities/penalties/limitations/warnings/paywall/citations is enabled, it's tucked behind a
+          small expand/collapse arrow next to the confidence badge rather than always shown, so a card stays
+          scannable with detail one click away. Paywall only renders when a page is actually flagged
+          paywalled; citations shows the raw count when present; promotional only renders at 50% or higher;
+          relevance only ever appears on a ranked free-text search result, never a topic/type browse (there's
+          no query to rank against); education level/stance/language render whenever the LLM determined one.
         </p>
 
         <h6 id="ui-landing-badges" class="mt-3">Landing page badges</h6>

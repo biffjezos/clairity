@@ -91,6 +91,7 @@ pub async fn rebuild_queue_from_index(
 
     let before = state.crawl_queue.queue_len();
     if settings.crawl_link_mode != "sitemap_only" {
+        let scope = crate::config::effective_scope(&settings, &state.config.crawler);
         for page in &pages {
             let internal: Vec<String> = page
                 .internal_links
@@ -107,7 +108,7 @@ pub async fn rebuild_queue_from_index(
             state.crawl_queue.enqueue_links(
                 &internal,
                 &external,
-                state.config.crawler.scope,
+                scope,
                 settings.max_queue_size,
                 settings.max_queue_domains,
             );

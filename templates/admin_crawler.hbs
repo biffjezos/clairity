@@ -97,6 +97,20 @@
                      value="{{effective_max_indexed_pages}}">
             </div>
             <div class="col-md-6">
+              <label for="crawl-scope-override" class="form-label hero-tagline small mb-1">
+                Crawl scope <a href="/admin/handbook#crawler-scope-override" class="text-muted">(?)</a>
+                <span class="text-muted">(currently effective: {{effective_crawl_scope}})</span>
+              </label>
+              <select id="crawl-scope-override" name="crawl_scope_override" class="form-select form-select-sm">
+                <option value="" {{#if crawl_scope_override_is_default}}selected{{/if}}>
+                  use env default (CRAWL_SCOPE={{env_crawl_scope}})
+                </option>
+                <option value="internal" {{#if crawl_scope_override_is_internal}}selected{{/if}}>Internal only</option>
+                <option value="external" {{#if crawl_scope_override_is_external}}selected{{/if}}>External only</option>
+                <option value="both" {{#if crawl_scope_override_is_both}}selected{{/if}}>Both</option>
+              </select>
+            </div>
+            <div class="col-md-6">
               <label for="max-queue-size" class="form-label hero-tagline small mb-1">
                 Max queue size <a href="/admin/handbook#crawler-queue-size" class="text-muted">(?)</a>
               </label>

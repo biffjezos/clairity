@@ -286,6 +286,18 @@ pub struct Settings {
     /// `MAX_INDEXED_PAGES` env var (which needs a redeploy to change). Any
     /// value > 0 overrides it live, no redeploy needed.
     pub max_indexed_pages: u64,
+    /// Live override for which links the crawler bot is allowed to follow
+    /// (see `config::CrawlScope`), normally fixed at deploy time by the
+    /// `CRAWL_SCOPE` env var. Empty string (the default) means "not
+    /// overridden here" - same "0/empty falls back to the env var"
+    /// convention as `crawl_interval_secs` above - falls back to
+    /// `AppConfig.crawler.scope`. Any of `"internal"`/`"external"`/
+    /// `"both"` overrides it live, no redeploy needed; any other value is
+    /// treated the same as empty. See `config::effective_scope`, used at
+    /// every site that reads the crawler's scope, so this override
+    /// actually takes effect everywhere scope is consulted rather than
+    /// only some of them.
+    pub crawl_scope_override: String,
     /// Hard cap on how many URLs the regular crawl queue (and, separately,
     /// the priority queue) may hold at once. Distinct from `max_indexed_pages`:
     /// this bounds *discovered-but-not-yet-crawled* URLs sitting in memory,
@@ -780,6 +792,86 @@ pub struct Settings {
     /// Whether a result card shows a citation-count badge (see
     /// `DocumentAnalysis.citation_count`) when that field is present.
     pub show_badge_citations: bool,
+    /// Whether a result card shows a relevance-score badge to every
+    /// visitor - `ScoredPage::relevance_score`, formatted the same way as
+    /// the confidence badge (a rounded percentage-style value). `false` by
+    /// default. Distinct from the admin-only score breakdown
+    /// (`ui::pages::AdminScoreView`), which stays gated by
+    /// `is_admin_request` regardless of this setting. Only ever populated
+    /// for a genuine ranked free-text search result
+    /// (`pipeline::hybrid_search`) - a topic/type browse has no query to
+    /// rank against, so `UiResult.relevance_pct` is `None` there even when
+    /// this setting is on (see `ui::pages::UiResult::build`).
+    pub show_badge_relevance: bool,
+    /// Whether a result card shows `DocumentAnalysis.education_level`
+    /// (e.g. "undergraduate") as a badge, when the LLM was able to
+    /// determine one. `false` by default - this field was previously
+    /// captured in every analysis but never surfaced anywhere.
+    pub show_badge_education_level: bool,
+    /// Same idea as `show_badge_education_level`, for
+    /// `DocumentAnalysis.stance` (positive/negative/neutral/mixed).
+    pub show_badge_stance: bool,
+    /// Same idea as `show_badge_education_level`, for
+    /// `DocumentAnalysis.language` (the detected ISO 639-1 code) - distinct
+    /// from `allowed_languages`, which filters what gets indexed at all;
+    /// this only controls whether the already-stored value is shown.
+    pub show_badge_language: bool,
+    /// Whether a result card shows a "promotional NN%" badge derived from
+    /// `DocumentAnalysis.promotional` - only rendered when the value is at
+    /// least `0.5` (a document more promotional than not), same "only show
+    /// when it says something" spirit as the Paywall badge. `false` by
+    /// default.
+    pub show_badge_promotional: bool,
+    /// Whether a result card shows its summary paragraph at all. `true` by
+    /// default (today's behavior). Unlike the `show_badge_*` toggles above,
+    /// which only ever governed whether a *template* drew a badge from
+    /// data that was always fetched, this (and every other `show_*` field
+    /// below) is hardened one level further: turning it off means
+    /// `UiResult.summary` is never populated in the first place (see
+    /// `ui::pages::UiResult::build`) - the summary text never reaches the
+    /// rendered HTML *or* the `/api/ui/page-data` JSON wire format, not
+    /// just hidden by CSS.
+    pub show_summary: bool,
+    /// Whether a result card shows its "by ..." authors line. `true` by
+    /// default (today's behavior). Same never-populated-when-off contract
+    /// as `show_summary`.
+    pub show_authors: bool,
+    /// Whether a result card shows the plain-text URL line at the bottom
+    /// of the card - distinct from the card title's own link
+    /// (`UiResult.url`), which always renders regardless of this setting
+    /// since the title needs somewhere to link to either way. `true` by
+    /// default; this only governs the separate, redundant text-only URL
+    /// display below the title.
+    pub show_result_url: bool,
+    /// Whether a result card shows its whole row of expandable detail
+    /// badges (Questions/Answers/Unanswered/Claims/Methods/Results/
+    /// Assumptions/Prerequisites/Limitations/Warnings, plus whichever of
+    /// the optional groups below are also enabled) and their panels.
+    /// `true` by default (today's behavior, minus the optional groups,
+    /// which stay off by default regardless of this). Off means
+    /// `UiResult.detail_sections` is built as an empty list rather than
+    /// populated and then hidden - the three toggles below are only ever
+    /// consulted when this one is also on.
+    pub show_detail_sections: bool,
+    /// Whether the detail-sections row (above) additionally includes
+    /// "Problems solved"/"Problems discussed"/"Problems raised"
+    /// (`DocumentAnalysis.problems.*`) and "Solves"/"Raises"
+    /// (`DocumentAnalysis.solves`/`raises`) - five more sections, all
+    /// captured on every analysis today but never surfaced anywhere.
+    /// `false` by default; only consulted at all when `show_detail_sections`
+    /// is also on.
+    pub show_section_problems: bool,
+    /// Same idea as `show_section_problems`, for a "People"/
+    /// "Organizations"/"Locations"/"Dates" group of sections drawn from
+    /// `DocumentAnalysis.entities` (deliberately excluding `authors` and
+    /// `owner`, which are already surfaced elsewhere - the "by ..." line
+    /// and nowhere, respectively). `false` by default.
+    pub show_section_entities: bool,
+    /// Same idea as `show_section_problems`, for a single "Related topics"
+    /// section drawn from `DocumentAnalysis.related_topics` - topics the
+    /// document meaningfully touches on beyond its single primary `topic`.
+    /// `false` by default.
+    pub show_section_related_topics: bool,
     /// How many "Browse by type"/"Browse by topic" badges the landing page
     /// shows, most-common first - a display cap, not a corpus-wide limit
     /// (the full corpus is still fully searchable regardless of this
@@ -985,6 +1077,7 @@ impl Default for Settings {
             max_concurrent_domains: 1,
             crawl_interval_secs: 0,
             max_indexed_pages: 0,
+            crawl_scope_override: String::new(),
             max_queue_size: 10_000,
             max_queue_domains: 0,
             random_order: false,
@@ -1039,6 +1132,18 @@ impl Default for Settings {
             show_badge_warnings: false,
             show_badge_paywall: false,
             show_badge_citations: false,
+            show_badge_relevance: false,
+            show_badge_education_level: false,
+            show_badge_stance: false,
+            show_badge_language: false,
+            show_badge_promotional: false,
+            show_summary: true,
+            show_authors: true,
+            show_result_url: true,
+            show_detail_sections: true,
+            show_section_problems: false,
+            show_section_entities: false,
+            show_section_related_topics: false,
             max_displayed_types: 12,
             max_displayed_topics: 12,
             landing_page_types: Vec::new(),
@@ -1400,6 +1505,10 @@ impl Store {
                 .get_i64("max_indexed_pages")
                 .unwrap_or(defaults.max_indexed_pages as i64)
                 .max(0) as u64,
+            crawl_scope_override: doc
+                .get_str("crawl_scope_override")
+                .map(|s| s.to_lowercase())
+                .unwrap_or(defaults.crawl_scope_override),
             max_queue_size: doc
                 .get_i64("max_queue_size")
                 .unwrap_or(defaults.max_queue_size as i64)
@@ -1567,6 +1676,38 @@ impl Store {
             show_badge_citations: doc
                 .get_bool("show_badge_citations")
                 .unwrap_or(defaults.show_badge_citations),
+            show_badge_relevance: doc
+                .get_bool("show_badge_relevance")
+                .unwrap_or(defaults.show_badge_relevance),
+            show_badge_education_level: doc
+                .get_bool("show_badge_education_level")
+                .unwrap_or(defaults.show_badge_education_level),
+            show_badge_stance: doc
+                .get_bool("show_badge_stance")
+                .unwrap_or(defaults.show_badge_stance),
+            show_badge_language: doc
+                .get_bool("show_badge_language")
+                .unwrap_or(defaults.show_badge_language),
+            show_badge_promotional: doc
+                .get_bool("show_badge_promotional")
+                .unwrap_or(defaults.show_badge_promotional),
+            show_summary: doc.get_bool("show_summary").unwrap_or(defaults.show_summary),
+            show_authors: doc.get_bool("show_authors").unwrap_or(defaults.show_authors),
+            show_result_url: doc
+                .get_bool("show_result_url")
+                .unwrap_or(defaults.show_result_url),
+            show_detail_sections: doc
+                .get_bool("show_detail_sections")
+                .unwrap_or(defaults.show_detail_sections),
+            show_section_problems: doc
+                .get_bool("show_section_problems")
+                .unwrap_or(defaults.show_section_problems),
+            show_section_entities: doc
+                .get_bool("show_section_entities")
+                .unwrap_or(defaults.show_section_entities),
+            show_section_related_topics: doc
+                .get_bool("show_section_related_topics")
+                .unwrap_or(defaults.show_section_related_topics),
             max_displayed_types: doc
                 .get_i64("max_displayed_types")
                 .unwrap_or(defaults.max_displayed_types as i64)
@@ -1631,6 +1772,7 @@ impl Store {
                     "max_concurrent_domains": settings.max_concurrent_domains as i64,
                     "crawl_interval_secs": settings.crawl_interval_secs as i64,
                     "max_indexed_pages": settings.max_indexed_pages as i64,
+                    "crawl_scope_override": &settings.crawl_scope_override,
                     "max_queue_size": settings.max_queue_size as i64,
                     "max_queue_domains": settings.max_queue_domains as i64,
                     "random_order": settings.random_order,
@@ -1685,6 +1827,18 @@ impl Store {
                     "show_badge_warnings": settings.show_badge_warnings,
                     "show_badge_paywall": settings.show_badge_paywall,
                     "show_badge_citations": settings.show_badge_citations,
+                    "show_badge_relevance": settings.show_badge_relevance,
+                    "show_badge_education_level": settings.show_badge_education_level,
+                    "show_badge_stance": settings.show_badge_stance,
+                    "show_badge_language": settings.show_badge_language,
+                    "show_badge_promotional": settings.show_badge_promotional,
+                    "show_summary": settings.show_summary,
+                    "show_authors": settings.show_authors,
+                    "show_result_url": settings.show_result_url,
+                    "show_detail_sections": settings.show_detail_sections,
+                    "show_section_problems": settings.show_section_problems,
+                    "show_section_entities": settings.show_section_entities,
+                    "show_section_related_topics": settings.show_section_related_topics,
                     "max_displayed_types": settings.max_displayed_types as i64,
                     "max_displayed_topics": settings.max_displayed_topics as i64,
                     "landing_page_types": settings.landing_page_types.join(", "),

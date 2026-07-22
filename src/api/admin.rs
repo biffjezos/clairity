@@ -156,10 +156,12 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
         spent_so_far,
         llm_daily_budget_usd,
         daily_spent_so_far,
+        crawler_scope,
     ) = if let Some(db) = &state.db {
         let total = db.count().await.unwrap_or(0);
         let usable = db.count_usable().await.unwrap_or(0);
         let settings = db.load_settings().await.unwrap_or_default();
+        let crawler_scope = crate::config::effective_scope(&settings, &state.config.crawler);
         let max_indexed_pages = if settings.max_indexed_pages > 0 {
             settings.max_indexed_pages
         } else {
@@ -197,6 +199,7 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
             spent_so_far,
             settings.llm_daily_budget_usd,
             daily_spent_so_far,
+            crawler_scope,
         )
     } else {
         (
@@ -211,6 +214,7 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
             0.0,
             0.0,
             0.0,
+            state.config.crawler.scope,
         )
     };
 
@@ -244,7 +248,11 @@ async fn overview_stats_json(state: &SharedState) -> serde_json::Value {
         "llm_spent_so_far": format!("{:.4}", spent_so_far),
         "llm_daily_budget_usd": llm_daily_budget_usd,
         "llm_daily_spent_so_far": format!("{:.4}", daily_spent_so_far),
-        "crawler_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
+        // Live effective scope (see `Settings.crawl_scope_override`/
+        // `config::effective_scope`) - not the raw `CRAWL_SCOPE` env var,
+        // so this stays honest after a live override, unlike
+        // `admin_settings_handler`'s deliberately-raw `env_crawl_scope`.
+        "crawler_scope": format!("{:?}", crawler_scope).to_lowercase(),
         "queue_len": state.crawl_queue.queue_len(),
         "seen_len": state.crawl_queue.seen_len(),
         "verify_queue_len": state.verify_queue.len(),
@@ -1750,6 +1758,15 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
         } else {
             state.config.crawler.max_indexed_pages
         },
+        "crawl_scope_override_is_default": settings.crawl_scope_override.is_empty(),
+        "crawl_scope_override_is_internal": settings.crawl_scope_override == "internal",
+        "crawl_scope_override_is_external": settings.crawl_scope_override == "external",
+        "crawl_scope_override_is_both": settings.crawl_scope_override == "both",
+        "env_crawl_scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
+        "effective_crawl_scope": format!(
+            "{:?}",
+            crate::config::effective_scope(&settings, &state.config.crawler)
+        ).to_lowercase(),
         "max_queue_size": settings.max_queue_size,
         "max_queue_domains": settings.max_queue_domains,
         "queue_len": state.crawl_queue.queue_len(),
@@ -1948,6 +1965,8 @@ pub struct CrawlerSettingsForm {
     #[serde(default)]
     pub max_indexed_pages: u64,
     #[serde(default)]
+    pub crawl_scope_override: String,
+    #[serde(default)]
     pub max_queue_size: usize,
     #[serde(default)]
     pub max_queue_domains: usize,
@@ -2019,6 +2038,13 @@ pub async fn update_crawler_settings_handler(
         settings.max_concurrent_domains = form.max_concurrent_domains.max(1);
         settings.crawl_interval_secs = form.crawl_interval_secs;
         settings.max_indexed_pages = form.max_indexed_pages;
+        settings.crawl_scope_override = match form.crawl_scope_override.as_str() {
+            "internal" => "internal",
+            "external" => "external",
+            "both" => "both",
+            _ => "",
+        }
+        .to_string();
         settings.max_queue_size = form.max_queue_size.max(1);
         settings.max_queue_domains = form.max_queue_domains;
         settings.store_overflow_stubs = form.store_overflow_stubs;
@@ -2104,10 +2130,11 @@ pub async fn update_crawler_settings_handler(
                 "(admin)",
                 "crawler settings updated",
                 Some(format!(
-                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, max_queue_size={}, max_queue_domains={}, store_overflow_stubs={}, link_only_retention_days={}, link_only_max_count={}, revisit_link_only_before_gc={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, link_density_threshold={}, allowed_languages={:?}, max_content_words={}, min_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, min_quality_total_enabled={}, min_quality_total={}, document_types={:?}, non_html_extensions={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
+                    "max_concurrent_domains={}, crawl_interval_secs={}, max_indexed_pages={}, crawl_scope_override={:?}, max_queue_size={}, max_queue_domains={}, store_overflow_stubs={}, link_only_retention_days={}, link_only_max_count={}, revisit_link_only_before_gc={}, random_order={}, require_title={}, count_usable_only={}, respect_robots_txt={}, link_density_threshold={}, allowed_languages={:?}, max_content_words={}, min_content_words={}, oversized_document_action={}, max_content_words_mode={}, priority_seed_mode={}, crawl_link_mode={}, near_duplicate_detection={}, near_duplicate_similarity_threshold={}, min_quality_total_enabled={}, min_quality_total={}, document_types={:?}, non_html_extensions={:?}, batch_processing_enabled={}, batch_size={}, batch_timeout_hours={}, llm_prompt_caching_enabled={}",
                     settings.max_concurrent_domains,
                     settings.crawl_interval_secs,
                     settings.max_indexed_pages,
+                    settings.crawl_scope_override,
                     settings.max_queue_size,
                     settings.max_queue_domains,
                     settings.store_overflow_stubs,
@@ -2318,6 +2345,30 @@ pub struct UiSettingsForm {
     pub show_badge_paywall: bool,
     #[serde(default)]
     pub show_badge_citations: bool,
+    #[serde(default)]
+    pub show_badge_relevance: bool,
+    #[serde(default)]
+    pub show_badge_education_level: bool,
+    #[serde(default)]
+    pub show_badge_stance: bool,
+    #[serde(default)]
+    pub show_badge_language: bool,
+    #[serde(default)]
+    pub show_badge_promotional: bool,
+    #[serde(default)]
+    pub show_summary: bool,
+    #[serde(default)]
+    pub show_authors: bool,
+    #[serde(default)]
+    pub show_result_url: bool,
+    #[serde(default)]
+    pub show_detail_sections: bool,
+    #[serde(default)]
+    pub show_section_problems: bool,
+    #[serde(default)]
+    pub show_section_entities: bool,
+    #[serde(default)]
+    pub show_section_related_topics: bool,
     pub max_displayed_types: usize,
     pub max_displayed_topics: usize,
 }
@@ -2373,6 +2424,18 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
         "show_badge_warnings": settings.show_badge_warnings,
         "show_badge_paywall": settings.show_badge_paywall,
         "show_badge_citations": settings.show_badge_citations,
+        "show_badge_relevance": settings.show_badge_relevance,
+        "show_badge_education_level": settings.show_badge_education_level,
+        "show_badge_stance": settings.show_badge_stance,
+        "show_badge_language": settings.show_badge_language,
+        "show_badge_promotional": settings.show_badge_promotional,
+        "show_summary": settings.show_summary,
+        "show_authors": settings.show_authors,
+        "show_result_url": settings.show_result_url,
+        "show_detail_sections": settings.show_detail_sections,
+        "show_section_problems": settings.show_section_problems,
+        "show_section_entities": settings.show_section_entities,
+        "show_section_related_topics": settings.show_section_related_topics,
         "max_displayed_types": settings.max_displayed_types,
         "max_displayed_topics": settings.max_displayed_topics,
         "landing_type_options": landing_type_options,
@@ -2422,6 +2485,18 @@ pub async fn update_ui_settings_handler(
         settings.show_badge_warnings = form.show_badge_warnings;
         settings.show_badge_paywall = form.show_badge_paywall;
         settings.show_badge_citations = form.show_badge_citations;
+        settings.show_badge_relevance = form.show_badge_relevance;
+        settings.show_badge_education_level = form.show_badge_education_level;
+        settings.show_badge_stance = form.show_badge_stance;
+        settings.show_badge_language = form.show_badge_language;
+        settings.show_badge_promotional = form.show_badge_promotional;
+        settings.show_summary = form.show_summary;
+        settings.show_authors = form.show_authors;
+        settings.show_result_url = form.show_result_url;
+        settings.show_detail_sections = form.show_detail_sections;
+        settings.show_section_problems = form.show_section_problems;
+        settings.show_section_entities = form.show_section_entities;
+        settings.show_section_related_topics = form.show_section_related_topics;
         settings.max_displayed_types = form.max_displayed_types;
         settings.max_displayed_topics = form.max_displayed_topics;
         settings.landing_page_types = landing_types
@@ -2442,7 +2517,7 @@ pub async fn update_ui_settings_handler(
                 "(admin)",
                 "UI settings updated",
                 Some(format!(
-                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}, paywall={}, citations={}], max_displayed_types={}, max_displayed_topics={}, landing_page_types={:?}, landing_page_topics={:?}",
+                    "show_badges=[type={}, topic={}, confidence={}, qualities={}, penalties={}, limitations={}, warnings={}, paywall={}, citations={}, relevance={}, education_level={}, stance={}, language={}, promotional={}], show_card=[summary={}, authors={}, result_url={}, detail_sections={}, section_problems={}, section_entities={}, section_related_topics={}], max_displayed_types={}, max_displayed_topics={}, landing_page_types={:?}, landing_page_topics={:?}",
                     settings.show_badge_type,
                     settings.show_badge_topic,
                     settings.show_badge_confidence,
@@ -2452,6 +2527,18 @@ pub async fn update_ui_settings_handler(
                     settings.show_badge_warnings,
                     settings.show_badge_paywall,
                     settings.show_badge_citations,
+                    settings.show_badge_relevance,
+                    settings.show_badge_education_level,
+                    settings.show_badge_stance,
+                    settings.show_badge_language,
+                    settings.show_badge_promotional,
+                    settings.show_summary,
+                    settings.show_authors,
+                    settings.show_result_url,
+                    settings.show_detail_sections,
+                    settings.show_section_problems,
+                    settings.show_section_entities,
+                    settings.show_section_related_topics,
                     settings.max_displayed_types,
                     settings.max_displayed_topics,
                     settings.landing_page_types,

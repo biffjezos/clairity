@@ -30,8 +30,12 @@ pub async fn health_handler() -> impl IntoResponse {
 /// it's possible to verify the bot is actually doing something instead of
 /// guessing from the outside.
 pub async fn crawler_status_handler(State(state): State<SharedState>) -> impl IntoResponse {
+    let settings = if let Some(db) = &state.db {
+        db.load_settings().await.unwrap_or_default()
+    } else {
+        crate::db::Settings::default()
+    };
     let (indexed_count, max_indexed_pages) = if let Some(db) = &state.db {
-        let settings = db.load_settings().await.unwrap_or_default();
         let max_indexed_pages = if settings.max_indexed_pages > 0 {
             settings.max_indexed_pages
         } else {
@@ -51,7 +55,7 @@ pub async fn crawler_status_handler(State(state): State<SharedState>) -> impl In
             "seen_len": state.crawl_queue.seen_len(),
             "indexed_count": indexed_count,
             "max_indexed_pages": max_indexed_pages,
-            "scope": format!("{:?}", state.config.crawler.scope).to_lowercase(),
+            "scope": format!("{:?}", crate::config::effective_scope(&settings, &state.config.crawler)).to_lowercase(),
             "interval_secs": state.config.crawler.interval_secs,
         })),
     )
@@ -732,7 +736,7 @@ pub async fn analyze_handler(
             let report = state.crawl_queue.enqueue_links(
                 &internal_links,
                 &external_links,
-                state.config.crawler.scope,
+                crate::config::effective_scope(&settings, &state.config.crawler),
                 settings.max_queue_size,
                 settings.max_queue_domains,
             );

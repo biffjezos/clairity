@@ -45,7 +45,58 @@
         <form method="post" action="/api/admin/ui-settings">
 
           <label class="form-label hero-tagline small mb-1 d-block">
-            Result card badges <a href="/admin/handbook#ui-result-badges" class="text-muted">(?)</a>
+            Result card <a href="/admin/handbook#ui-result-badges" class="text-muted">(?)</a>
+            <span class="text-muted">(off means the element is never sent to the browser at all, not just hidden)</span>
+          </label>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="show-summary"
+                   name="show_summary" value="true" {{#if show_summary}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="show-summary">Summary paragraph</label>
+          </div>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="show-authors"
+                   name="show_authors" value="true" {{#if show_authors}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="show-authors">Authors line ("by ...")</label>
+          </div>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="show-result-url"
+                   name="show_result_url" value="true" {{#if show_result_url}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="show-result-url">
+              Result URL line <span class="text-muted">(the title itself always links out regardless)</span>
+            </label>
+          </div>
+          <div class="form-check mb-2">
+            <input type="checkbox" class="form-check-input" id="show-detail-sections"
+                   name="show_detail_sections" value="true" {{#if show_detail_sections}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="show-detail-sections">
+              Detail sections row (Questions/Answers/Unanswered/Claims/Methods/Results/Assumptions/
+              Prerequisites/Limitations/Warnings)
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="show-section-problems"
+                   name="show_section_problems" value="true" {{#if show_section_problems}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="show-section-problems">
+              + Problems solved/discussed/raised, Solves, Raises <span class="text-muted">(only matters when the row above is on)</span>
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="show-section-entities"
+                   name="show_section_entities" value="true" {{#if show_section_entities}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="show-section-entities">
+              + People/Organizations/Locations/Dates <span class="text-muted">(only matters when the row above is on)</span>
+            </label>
+          </div>
+          <div class="form-check mb-3">
+            <input type="checkbox" class="form-check-input" id="show-section-related-topics"
+                   name="show_section_related_topics" value="true" {{#if show_section_related_topics}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="show-section-related-topics">
+              + Related topics <span class="text-muted">(only matters when the row above is on)</span>
+            </label>
+          </div>
+
+          <label class="form-label hero-tagline small mb-1 d-block">
+            Badges <a href="/admin/handbook#ui-result-badges" class="text-muted">(?)</a>
           </label>
           <div class="form-check">
             <input type="checkbox" class="form-check-input" id="show-badge-type"
@@ -61,6 +112,35 @@
             <input type="checkbox" class="form-check-input" id="show-badge-confidence"
                    name="show_badge_confidence" value="true" {{#if show_badge_confidence}}checked{{/if}}>
             <label class="form-check-label hero-tagline small" for="show-badge-confidence">Analysis confidence</label>
+          </div>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="show-badge-relevance"
+                   name="show_badge_relevance" value="true" {{#if show_badge_relevance}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="show-badge-relevance">
+              Relevance score <span class="text-muted">(ranked search results only, never on a topic/type browse)</span>
+            </label>
+          </div>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="show-badge-education-level"
+                   name="show_badge_education_level" value="true" {{#if show_badge_education_level}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="show-badge-education-level">Education level</label>
+          </div>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="show-badge-stance"
+                   name="show_badge_stance" value="true" {{#if show_badge_stance}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="show-badge-stance">Stance</label>
+          </div>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="show-badge-language"
+                   name="show_badge_language" value="true" {{#if show_badge_language}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="show-badge-language">Language</label>
+          </div>
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="show-badge-promotional"
+                   name="show_badge_promotional" value="true" {{#if show_badge_promotional}}checked{{/if}}>
+            <label class="form-check-label hero-tagline small" for="show-badge-promotional">
+              Promotional <span class="text-muted">(only shown when at least 50% promotional)</span>
+            </label>
           </div>
           <div class="form-check">
             <input type="checkbox" class="form-check-input" id="show-badge-qualities"
