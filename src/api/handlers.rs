@@ -2,7 +2,7 @@
 
 use axum::{
     extract::{Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -97,22 +97,15 @@ pub async fn token_handler(State(state): State<SharedState>, headers: HeaderMap)
             .into_response();
     }
 
-    if let Some(allowed_origin) = &state.config.auth.allowed_origin {
-        if let Some(origin) = headers.get(header::ORIGIN) {
-            match origin.to_str() {
-                Ok(origin_str) if origin_str == allowed_origin => {}
-                _ => {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(AnalysisResponse::Error(AnalysisError::new(
-                            "Origin not allowed",
-                            None,
-                        ))),
-                    )
-                        .into_response()
-                }
-            }
-        }
+    if !crate::api::middleware::origin_allowed(&headers, &state.config.auth.allowed_origin) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(AnalysisResponse::Error(AnalysisError::new(
+                "Origin not allowed",
+                None,
+            ))),
+        )
+            .into_response();
     }
 
     let client_id = client_id(&headers);
@@ -311,7 +304,7 @@ pub async fn delete_page_handler(
         Ok(true) => {
             if let Some(semantic) = &state.semantic {
                 if let Err(e) = semantic.qdrant.delete_point(&params.url).await {
-                    eprintln!("Failed to delete Qdrant point for {}: {}", params.url, e);
+                    tracing::warn!("Failed to delete Qdrant point for {}: {}", params.url, e);
                 }
             }
             (
@@ -556,7 +549,7 @@ pub async fn analyze_handler(
                     &settings,
                 );
                 if let Err(e) = db.upsert(&page).await {
-                    eprintln!("Failed to store oversized page {}: {}", url, e);
+                    tracing::warn!("Failed to store oversized page {}: {}", url, e);
                 }
             }
 
@@ -578,7 +571,7 @@ pub async fn analyze_handler(
             settings.adaptive_word_pool =
                 pipeline::update_adaptive_pool(settings.adaptive_word_pool, settings.max_content_words, word_count);
             if let Err(e) = db.save_settings(&settings).await {
-                eprintln!("Failed to persist adaptive word pool: {}", e);
+                tracing::warn!("Failed to persist adaptive word pool: {}", e);
             }
         }
     }
@@ -670,7 +663,7 @@ pub async fn analyze_handler(
                                     None,
                                 ),
                                 Err(e) => {
-                                    eprintln!("Failed to embed {}: {}", url, e);
+                                    tracing::warn!("Failed to embed {}: {}", url, e);
                                     state.events.push(event_subject.as_str(), "embedding failed", Some(e));
                                 }
                             }
@@ -678,7 +671,7 @@ pub async fn analyze_handler(
                     }
                 }
                 Err(e) => {
-                    eprintln!("Failed to store analysis for {}: {}", url, e);
+                    tracing::warn!("Failed to store analysis for {}: {}", url, e);
                     state
                         .events
                         .push(event_subject.as_str(), "store failed", Some(e));
@@ -705,7 +698,7 @@ pub async fn analyze_handler(
             if let Some(db) = &state.db {
                 for dropped_url in &report.dropped_queue_full_urls {
                     if let Err(e) = db.store_link_stub_if_new(dropped_url).await {
-                        eprintln!("Failed to store link stub for {}: {}", dropped_url, e);
+                        tracing::warn!("Failed to store link stub for {}: {}", dropped_url, e);
                     }
                 }
             }

@@ -7,7 +7,7 @@
 
 use axum::{
     extract::{Request, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
     Json,
@@ -21,21 +21,39 @@ fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(AnalysisError::new(message, None))).into_response()
 }
 
+/// Check whether a request's `Origin` header (if any) is compatible with
+/// `allowed_origin`.
+///
+/// Requests without an `Origin` header (non-browser clients) always pass -
+/// this check only guards against other websites' browser JS calling the
+/// API on a visitor's behalf. When `allowed_origin` is `None` (unset), every
+/// request passes regardless of its `Origin` header, since there's nothing
+/// to compare against.
+///
+/// Shared by `require_api_auth` (via `check_origin` below) and
+/// `token_handler` (`/api/token`, which is public and so isn't behind
+/// `require_api_auth`, but still wants the same Origin check) so the
+/// comparison logic lives in exactly one place.
+pub(crate) fn origin_allowed(headers: &HeaderMap, allowed_origin: &Option<String>) -> bool {
+    let Some(allowed_origin) = allowed_origin else {
+        return true;
+    };
+
+    match headers.get(header::ORIGIN) {
+        None => true,
+        Some(origin) => matches!(origin.to_str(), Ok(origin_str) if origin_str == allowed_origin),
+    }
+}
+
 /// Reject the request if it carries an `Origin` header that doesn't match
 /// `allowed_origin`. Requests without an `Origin` header (non-browser
 /// clients) are unaffected - this check only guards against other
 /// websites' browser JS calling the API on a visitor's behalf.
 fn check_origin(request: &Request, allowed_origin: &Option<String>) -> Option<Response> {
-    let Some(allowed_origin) = allowed_origin else {
-        return None;
-    };
-
-    match request.headers().get(header::ORIGIN) {
-        None => None,
-        Some(origin) => match origin.to_str() {
-            Ok(origin_str) if origin_str == allowed_origin => None,
-            _ => Some(error_response(StatusCode::FORBIDDEN, "Origin not allowed")),
-        },
+    if origin_allowed(request.headers(), allowed_origin) {
+        None
+    } else {
+        Some(error_response(StatusCode::FORBIDDEN, "Origin not allowed"))
     }
 }
 

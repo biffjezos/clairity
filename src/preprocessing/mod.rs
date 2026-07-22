@@ -6,6 +6,29 @@ pub mod links;
 
 use crate::models::{Document, StripMarkupMode};
 
+/// Find the first occurrence of `needle` in `haystack[from..]`, comparing
+/// ASCII letters case-insensitively (non-letter and non-ASCII bytes must
+/// match exactly), and returning the byte offset relative to the start of
+/// `haystack` (not `from`).
+///
+/// This is used instead of `str::to_lowercase().find(...)` for matching
+/// HTML tag names, which are always ASCII: `to_lowercase()` is Unicode-aware
+/// and can change a character's UTF-8 byte length (e.g. 'İ' U+0130 is 2
+/// bytes but lowercases to the 3-byte "i̇"), which shifts byte offsets found
+/// in the lowercased copy out of sync with the original string. Because
+/// `needle` here is always ASCII, any byte in `haystack` that matches it
+/// (case-insensitively or not) is itself a single-byte ASCII byte, so the
+/// returned offset always falls on a UTF-8 char boundary in `haystack`.
+fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from > haystack.len() {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+        .map(|pos| from + pos)
+}
+
 /// Preprocessor for document text.
 #[derive(Debug, Clone)]
 pub struct Preprocessor {
@@ -114,19 +137,63 @@ impl Preprocessor {
     }
 
     /// Remove tags with their content (e.g., script, style).
+    ///
+    /// Matches tag names ASCII-case-insensitively directly against `text`'s
+    /// own bytes (see `find_ascii_case_insensitive`) rather than the
+    /// previous approach of searching `result.to_lowercase()` for byte
+    /// offsets and then `drain`-ing those same offsets out of the original
+    /// (not lowercased) `result`. `str::to_lowercase()` is Unicode-aware and
+    /// can change a character's UTF-8 byte length - e.g. 'İ' (U+0130, 2
+    /// bytes) lowercases to "i̇" (3 bytes) - so any such character earlier
+    /// in the string shifts every subsequent lowercased offset out of sync
+    /// with the original string, and slicing/`drain`-ing at one of those
+    /// offsets can land mid-character and panic. HTML tag names are always
+    /// ASCII, so ASCII-only case folding is both correct and immune to this:
+    /// matching bytes are guaranteed ASCII (see `find_ascii_case_insensitive`
+    /// doc comment), which are always single-byte and therefore always
+    /// land on a char boundary. This also collects all matching ranges in
+    /// one forward pass (rather than re-searching from the start of
+    /// `result` after every removal), avoiding the previous O(n^2) behavior
+    /// on documents containing many tags.
     fn remove_tags_with_content(&self, text: &str, tags: &[&str]) -> String {
-        let mut result = text.to_string();
+        let bytes = text.as_bytes();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+
         for tag in tags {
             let open_tag = format!("<{}", tag);
             let close_tag = format!("</{}>", tag);
-            while let Some(start) = result.to_lowercase().find(&open_tag.to_lowercase()) {
-                if let Some(end) = result[start..].to_lowercase().find(&close_tag.to_lowercase()) {
-                    result.drain(start..start + end + close_tag.len());
-                } else {
-                    break;
+            let mut pos = 0;
+            while let Some(start) = find_ascii_case_insensitive(bytes, open_tag.as_bytes(), pos) {
+                match find_ascii_case_insensitive(bytes, close_tag.as_bytes(), start) {
+                    Some(close_start) => {
+                        let end = close_start + close_tag.len();
+                        ranges.push((start, end));
+                        pos = end;
+                    }
+                    // Unclosed tag - nothing more to remove for this tag name.
+                    None => break,
                 }
             }
         }
+
+        if ranges.is_empty() {
+            return text.to_string();
+        }
+
+        // Apply in ascending order, skipping any range already covered by a
+        // preceding one (can happen if two searched tag names overlap in a
+        // malformed document) so we never double-count or slice backwards.
+        ranges.sort_unstable();
+        let mut result = String::with_capacity(text.len());
+        let mut last = 0;
+        for (start, end) in ranges {
+            if start < last {
+                continue;
+            }
+            result.push_str(&text[last..start]);
+            last = end;
+        }
+        result.push_str(&text[last..]);
         result
     }
 
@@ -204,5 +271,49 @@ mod tests {
         };
         let cleaned = preprocessor.clean_document(&document, Some(StripMarkupMode::Auto));
         assert!(cleaned.contains("Test"));
+    }
+
+    /// Regression test for a real crawler-facing bug: 'İ' (U+0130) is 2
+    /// bytes in UTF-8 but lowercases (via `str::to_lowercase()`) to the
+    /// 3-byte "i̇". The old implementation found `<script>`'s byte offset
+    /// in a *lowercased* copy of the string and then `drain`-ed that offset
+    /// out of the *original* string - any 'İ' before the tag shifted the
+    /// two out of sync, and draining at a desynced offset could land
+    /// mid-character and panic. This must strip cleanly instead.
+    #[test]
+    fn test_remove_tags_with_content_handles_capital_dotted_i() {
+        let preprocessor = Preprocessor::default();
+        let html = "İstanbul <script>alert('x')</script> rest of text";
+        let cleaned = preprocessor.strip_markup(html);
+        assert!(!cleaned.contains("alert"));
+        assert!(cleaned.contains("İstanbul"));
+        assert!(cleaned.contains("rest of text"));
+    }
+
+    #[test]
+    fn test_remove_tags_with_content_is_case_insensitive() {
+        let preprocessor = Preprocessor::default();
+        let html = "<p>before</p><SCRIPT>var x = 1;</SCRIPT><Style>body{color:red}</Style><p>after</p>";
+        let cleaned = preprocessor.strip_markup(html);
+        assert!(!cleaned.contains("var x"));
+        assert!(!cleaned.contains("color:red"));
+        assert!(cleaned.contains("before"));
+        assert!(cleaned.contains("after"));
+    }
+
+    #[test]
+    fn test_remove_tags_with_content_many_tags_does_not_panic_or_leave_content() {
+        let preprocessor = Preprocessor::default();
+        // Many repeated script blocks - guards against the previous O(n^2)
+        // re-scan-from-start behavior regressing, and against any
+        // off-by-one in the range-based rewrite dropping/duplicating text.
+        let mut html = String::new();
+        for i in 0..200 {
+            html.push_str(&format!("<script>doStuff({});</script>keep{} ", i, i));
+        }
+        let cleaned = preprocessor.strip_markup(&html);
+        assert!(!cleaned.contains("doStuff"));
+        assert!(cleaned.contains("keep0"));
+        assert!(cleaned.contains("keep199"));
     }
 }

@@ -142,7 +142,7 @@ fn render_login_page_with_status(state: &SharedState, error: bool, status: Statu
     match state.templates.render("admin_login", &data) {
         Ok(html) => (status, Html(html)).into_response(),
         Err(e) => {
-            eprintln!("Admin login template render failed: {}", e);
+            tracing::error!("Admin login template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -298,7 +298,7 @@ pub async fn admin_overview_handler(State(state): State<SharedState>) -> impl In
     match state.templates.render("admin", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin template render failed: {}", e);
+            tracing::error!("Admin template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -495,7 +495,7 @@ pub async fn add_exclusion_handler(
     if !pattern.is_empty() {
         if let Some(db) = &state.db {
             if let Err(e) = db.add_exclusion(pattern).await {
-                eprintln!("Failed to add exclusion pattern: {}", e);
+                tracing::warn!("Failed to add exclusion pattern: {}", e);
             }
         }
         let removed_queue = state.crawl_queue.remove_matching(pattern);
@@ -524,7 +524,7 @@ pub async fn remove_exclusion_handler(
 ) -> impl IntoResponse {
     if let Some(db) = &state.db {
         if let Err(e) = db.remove_exclusion(&form.pattern).await {
-            eprintln!("Failed to remove exclusion pattern: {}", e);
+            tracing::warn!("Failed to remove exclusion pattern: {}", e);
         }
     }
     Redirect::to("/admin/crawler")
@@ -546,14 +546,14 @@ pub async fn delete_all_pages_handler(State(state): State<SharedState>) -> impl 
                 );
             }
             Err(e) => {
-                eprintln!("Failed to delete all pages: {}", e);
+                tracing::warn!("Failed to delete all pages: {}", e);
                 state.events.push("(admin)", "index wipe failed", Some(e));
             }
         }
     }
     if let Some(semantic) = &state.semantic {
         if let Err(e) = semantic.qdrant.delete_all().await {
-            eprintln!("Failed to wipe Qdrant collection: {}", e);
+            tracing::warn!("Failed to wipe Qdrant collection: {}", e);
             state.events.push("(admin)", "Qdrant wipe failed", Some(e));
         }
     }
@@ -573,7 +573,7 @@ pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl Into
         return match state.templates.render("admin_corpus", &data) {
             Ok(html) => Html(html).into_response(),
             Err(e) => {
-                eprintln!("Admin corpus template render failed: {}", e);
+                tracing::error!("Admin corpus template render failed: {}", e);
                 (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
             }
         };
@@ -640,7 +640,7 @@ pub async fn admin_corpus_handler(State(state): State<SharedState>) -> impl Into
     match state.templates.render("admin_corpus", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin corpus template render failed: {}", e);
+            tracing::error!("Admin corpus template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -660,7 +660,7 @@ pub async fn admin_corpus_duplicates_handler(State(state): State<SharedState>) -
         return match state.templates.render("admin_corpus_duplicates", &data) {
             Ok(html) => Html(html).into_response(),
             Err(e) => {
-                eprintln!("Admin corpus duplicates template render failed: {}", e);
+                tracing::error!("Admin corpus duplicates template render failed: {}", e);
                 (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
             }
         };
@@ -692,7 +692,7 @@ pub async fn admin_corpus_duplicates_handler(State(state): State<SharedState>) -
     match state.templates.render("admin_corpus_duplicates", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin corpus duplicates template render failed: {}", e);
+            tracing::error!("Admin corpus duplicates template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -891,7 +891,7 @@ pub async fn admin_corpus_query_handler(
         return match state.templates.render("admin_corpus_query", &data) {
             Ok(html) => Html(html).into_response(),
             Err(e) => {
-                eprintln!("Admin corpus query template render failed: {}", e);
+                tracing::error!("Admin corpus query template render failed: {}", e);
                 (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
             }
         };
@@ -938,7 +938,7 @@ pub async fn admin_corpus_query_handler(
     match state.templates.render("admin_corpus_query", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin corpus query template render failed: {}", e);
+            tracing::error!("Admin corpus query template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -956,7 +956,7 @@ pub async fn admin_corpus_query_handler(
 async fn scrub_qdrant(state: &SharedState, urls: &[String]) {
     let Some(semantic) = &state.semantic else { return };
     if let Err(e) = semantic.qdrant.delete_points(urls).await {
-        eprintln!("Failed to remove {} Qdrant point(s): {}", urls.len(), e);
+        tracing::warn!("Failed to remove {} Qdrant point(s): {}", urls.len(), e);
         state.events.push(
             "(admin)",
             "corpus: Qdrant cleanup failed",
@@ -998,7 +998,7 @@ pub async fn delete_domain_handler(
                 scrub_qdrant(&state, &urls).await;
             }
             Err(e) => {
-                eprintln!("Failed to delete domain {}: {}", domain, e);
+                tracing::warn!("Failed to delete domain {}: {}", domain, e);
                 state.events.push("(admin)", "corpus: domain delete failed", Some(e));
             }
         }
@@ -1030,7 +1030,7 @@ pub async fn delete_url_pattern_handler(
             Ok(urls) => {
                 let purged = state.crawl_queue.remove_matching(pattern);
                 if let Err(e) = db.add_exclusion(pattern).await {
-                    eprintln!("Failed to add exclusion pattern {}: {}", pattern, e);
+                    tracing::warn!("Failed to add exclusion pattern {}: {}", pattern, e);
                 }
                 state.events.push(
                     "(admin)",
@@ -1046,7 +1046,7 @@ pub async fn delete_url_pattern_handler(
                 scrub_qdrant(&state, &urls).await;
             }
             Err(e) => {
-                eprintln!("Failed to delete URL pattern {}: {}", pattern, e);
+                tracing::warn!("Failed to delete URL pattern {}: {}", pattern, e);
                 state.events.push("(admin)", "corpus: URL pattern delete failed", Some(e));
             }
         }
@@ -1084,7 +1084,7 @@ pub async fn delete_low_quality_handler(
                 scrub_qdrant(&state, &urls).await;
             }
             Err(e) => {
-                eprintln!("Failed to delete low-quality pages: {}", e);
+                tracing::warn!("Failed to delete low-quality pages: {}", e);
                 state
                     .events
                     .push("(admin)", "corpus: low-quality delete failed", Some(e));
@@ -1124,7 +1124,7 @@ pub async fn delete_stale_handler(
                 scrub_qdrant(&state, &urls).await;
             }
             Err(e) => {
-                eprintln!("Failed to delete stale pages: {}", e);
+                tracing::warn!("Failed to delete stale pages: {}", e);
                 state.events.push("(admin)", "corpus: stale delete failed", Some(e));
             }
         }
@@ -1165,7 +1165,7 @@ pub async fn delete_link_only_handler(State(state): State<SharedState>) -> impl 
                 );
             }
             Err(e) => {
-                eprintln!("Failed to delete link-only pages: {}", e);
+                tracing::warn!("Failed to delete link-only pages: {}", e);
                 state.events.push("(admin)", "corpus: link-only delete failed", Some(e));
             }
         }
@@ -1198,7 +1198,7 @@ pub async fn backfill_embeddings_handler(State(state): State<SharedState>) -> im
         let pages = match db.list_pages(BATCH_SIZE, offset).await {
             Ok(pages) => pages,
             Err(e) => {
-                eprintln!("Backfill: failed to list pages at offset {}: {}", offset, e);
+                tracing::warn!("Backfill: failed to list pages at offset {}: {}", offset, e);
                 break;
             }
         };
@@ -1210,7 +1210,7 @@ pub async fn backfill_embeddings_handler(State(state): State<SharedState>) -> im
             match crate::pipeline::embed_and_index(semantic, &page).await {
                 Ok(()) => embedded += 1,
                 Err(e) => {
-                    eprintln!("Backfill: failed to embed {}: {}", page.url, e);
+                    tracing::warn!("Backfill: failed to embed {}: {}", page.url, e);
                     failed += 1;
                 }
             }
@@ -1239,7 +1239,7 @@ pub async fn rebuild_queue_handler(State(state): State<SharedState>) -> impl Int
             );
         }
         Err(e) => {
-            eprintln!("Failed to rebuild queue: {}", e);
+            tracing::warn!("Failed to rebuild queue: {}", e);
             state.events.push("(admin)", "queue rebuild failed", Some(e));
         }
     }
@@ -1254,7 +1254,7 @@ pub async fn reset_stats_handler(State(state): State<SharedState>) -> impl IntoR
     state.stats.reset();
     if let Some(db) = &state.db {
         if let Err(e) = db.save_stats(&state.stats.snapshot()).await {
-            eprintln!("Failed to persist reset stats: {}", e);
+            tracing::warn!("Failed to persist reset stats: {}", e);
         }
     }
     state.events.push("(admin)", "request counters reset", None);
@@ -1290,7 +1290,7 @@ pub async fn resume_crawler_handler(State(state): State<SharedState>) -> impl In
         let mut settings = db.load_settings().await.unwrap_or_default();
         reset_llm_budget_baseline(&mut settings, &state.stats.snapshot());
         if let Err(e) = db.save_settings(&settings).await {
-            eprintln!("Failed to reset LLM budget baseline on resume: {}", e);
+            tracing::warn!("Failed to reset LLM budget baseline on resume: {}", e);
         }
     }
 
@@ -1319,7 +1319,7 @@ async fn persist_crawler_paused(state: &SharedState, paused: bool) {
     let mut settings = db.load_settings().await.unwrap_or_default();
     settings.crawler_paused = paused;
     if let Err(e) = db.save_settings(&settings).await {
-        eprintln!("Failed to persist crawler pause state: {}", e);
+        tracing::warn!("Failed to persist crawler pause state: {}", e);
     }
 }
 
@@ -1336,7 +1336,7 @@ pub async fn admin_handbook_handler(State(state): State<SharedState>) -> impl In
     match state.templates.render("admin_handbook", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin handbook template render failed: {}", e);
+            tracing::error!("Admin handbook template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -1368,7 +1368,7 @@ pub async fn admin_settings_handler(State(state): State<SharedState>) -> impl In
     match state.templates.render("admin_settings", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin settings template render failed: {}", e);
+            tracing::error!("Admin settings template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -1589,7 +1589,7 @@ pub async fn admin_llm_handler(State(state): State<SharedState>) -> impl IntoRes
     match state.templates.render("admin_llm", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin LLM template render failed: {}", e);
+            tracing::error!("Admin LLM template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -1636,7 +1636,7 @@ pub async fn update_llm_settings_handler(
         reset_llm_budget_baseline(&mut settings, &state.stats.snapshot());
 
         if let Err(e) = db.save_settings(&settings).await {
-            eprintln!("Failed to save LLM settings: {}", e);
+            tracing::warn!("Failed to save LLM settings: {}", e);
         } else {
             state.events.push(
                 "(admin)",
@@ -1769,7 +1769,7 @@ pub async fn admin_crawler_handler(State(state): State<SharedState>) -> impl Int
     match state.templates.render("admin_crawler", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin crawler template render failed: {}", e);
+            tracing::error!("Admin crawler template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -1850,7 +1850,7 @@ pub async fn admin_search_handler(State(state): State<SharedState>) -> impl Into
     match state.templates.render("admin_search", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin search template render failed: {}", e);
+            tracing::error!("Admin search template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -2019,7 +2019,7 @@ pub async fn update_crawler_settings_handler(
         settings.llm_prompt_caching_enabled = form.llm_prompt_caching_enabled;
 
         if let Err(e) = db.save_settings(&settings).await {
-            eprintln!("Failed to save crawler settings: {}", e);
+            tracing::warn!("Failed to save crawler settings: {}", e);
         } else {
             state.events.push(
                 "(admin)",
@@ -2123,7 +2123,7 @@ pub async fn update_search_settings_handler(
     let form: SearchSettingsForm = match serde_urlencoded::from_bytes(&body) {
         Ok(form) => form,
         Err(e) => {
-            eprintln!("Failed to parse search settings form: {}", e);
+            tracing::warn!("Failed to parse search settings form: {}", e);
             return (StatusCode::BAD_REQUEST, "Invalid form data").into_response();
         }
     };
@@ -2176,7 +2176,7 @@ pub async fn update_search_settings_handler(
             .collect();
 
         if let Err(e) = db.save_settings(&settings).await {
-            eprintln!("Failed to save search settings: {}", e);
+            tracing::warn!("Failed to save search settings: {}", e);
         } else {
             state.events.push(
                 "(admin)",
@@ -2298,7 +2298,7 @@ pub async fn admin_settings_ui_handler(State(state): State<SharedState>) -> impl
     match state.templates.render("admin_settings_ui", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Admin settings/ui template render failed: {}", e);
+            tracing::error!("Admin settings/ui template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }
@@ -2318,7 +2318,7 @@ pub async fn update_ui_settings_handler(
     let form: UiSettingsForm = match serde_urlencoded::from_bytes(&body) {
         Ok(form) => form,
         Err(e) => {
-            eprintln!("Failed to parse UI settings form: {}", e);
+            tracing::warn!("Failed to parse UI settings form: {}", e);
             return (StatusCode::BAD_REQUEST, "Invalid form data").into_response();
         }
     };
@@ -2351,7 +2351,7 @@ pub async fn update_ui_settings_handler(
             .collect();
 
         if let Err(e) = db.save_settings(&settings).await {
-            eprintln!("Failed to save UI settings: {}", e);
+            tracing::warn!("Failed to save UI settings: {}", e);
         } else {
             state.events.push(
                 "(admin)",

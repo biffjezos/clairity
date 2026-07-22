@@ -432,9 +432,9 @@ fn extract_article_content(html: &str, parsed_url: &url::Url) -> Result<String, 
     match readability::extractor::extract(&mut cursor, parsed_url) {
         Ok(product) => Ok(product.content),
         Err(e) => {
-            eprintln!("Readability extraction failed: {}, falling back to scraper", e);
+            tracing::warn!("Readability extraction failed: {}, falling back to scraper", e);
             extract_with_scraper(html).or_else(|_| {
-                eprintln!("Scraper extraction failed, using raw HTML with tag stripping");
+                tracing::warn!("Scraper extraction failed, using raw HTML with tag stripping");
                 Ok(html.to_string())
             })
         }
@@ -607,12 +607,12 @@ pub fn parse_analysis_response(response: &str) -> (DocumentAnalysis, Option<Stri
     match serde_json::from_str::<DocumentAnalysis>(&cleaned_response) {
         Ok(parsed) => (parsed, None),
         Err(e) => {
-            eprintln!("Failed to parse LLM response as JSON: {}", e);
-            eprintln!(
+            tracing::error!("Failed to parse LLM response as JSON: {}", e);
+            tracing::error!(
                 "Raw response (first 500 chars): {}",
                 &response[..response.len().min(500)]
             );
-            eprintln!(
+            tracing::error!(
                 "Cleaned response (first 500 chars): {}",
                 &cleaned_response[..cleaned_response.len().min(500)]
             );

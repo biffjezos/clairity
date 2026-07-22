@@ -8,7 +8,7 @@
    - Go to [Railway.app](https://railway.app)
    - Click "New Project" → "Deploy from GitHub repo"
    - Select `biffjezos/clairity`
-   - Choose the `vibe/implementation-91be30` branch
+   - Choose the `dev` branch (the default branch)
 
 2. **Configure Environment Variables**
    Add these in Railway's project settings → Variables:
@@ -34,7 +34,7 @@
    curl https://your-app.railway.app/health
    
    # Analyze a document
-   curl -X POST https://your-app.railway.app/analyze \
+   curl -X POST https://your-app.railway.app/api/analyze \
      -H "Content-Type: application/json" \
      -d '{
        "document": {
@@ -79,7 +79,7 @@ docker run -d \
 curl http://localhost:3000/health
 
 # Analyze a document
-curl -X POST http://localhost:3000/analyze \
+curl -X POST http://localhost:3000/api/analyze \
   -H "Content-Type: application/json" \
   -d '{"document": {"text": "Test"}, "analysis": {}, "processing": {}}'
 ```
@@ -98,6 +98,18 @@ curl -X POST http://localhost:3000/analyze \
 | `LLM_TIMEOUT` | Request timeout in seconds | `30` | No |
 | `PORT` | Server port | `3000` | No |
 | `RUST_LOG` | Logging level: `debug`, `info`, `warn`, `error` | `info` | No |
+
+The table above covers only the core LLM/server variables. Several optional
+feature groups are configured entirely through env vars and stay disabled
+until their variables are set:
+
+- **MongoDB storage/search/crawler** - `MONGODB_URI`, `MONGODB_DATABASE`
+- **Semantic search** (Voyage + Qdrant) - `VOYAGE_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY`, and friends
+- **API auth** (bearer tokens, origin allow-list, quotas) - `API_AUTH_ENABLED`, `ALLOWED_ORIGIN`, and friends
+- **Admin area** (`/admin/*`) - `ADMIN_EMAIL`, `ADMIN_TOKEN`
+- **Crawler bot** - `CRAWLER_ENABLED` and friends (requires MongoDB storage above)
+
+See [`.env.example`](.env.example) for the full list of variables, defaults, and how these groups interact.
 
 ### Example Configurations
 
@@ -127,7 +139,7 @@ RUST_LOG=info
 
 ### Endpoints
 
-#### POST /analyze
+#### POST /api/analyze
 Analyze a document and return structured results.
 
 **Request:**

@@ -322,12 +322,12 @@ pub async fn ui_handler(
         if let Some(topic) = &active_topic {
             match db.find_by_topic(topic, MAX_DISPLAYED_RESULTS as i64, &settings).await {
                 Ok(pages) => results = pages.into_iter().map(UiResult::from).collect(),
-                Err(e) => eprintln!("UI topic browse failed: {}", e),
+                Err(e) => tracing::warn!("UI topic browse failed: {}", e),
             }
         } else if let Some(r#type) = &active_type {
             match db.find_by_type(r#type, MAX_DISPLAYED_RESULTS as i64, &settings).await {
                 Ok(pages) => results = pages.into_iter().map(UiResult::from).collect(),
-                Err(e) => eprintln!("UI type browse failed: {}", e),
+                Err(e) => tracing::warn!("UI type browse failed: {}", e),
             }
         } else if !trimmed.is_empty() {
             match crate::pipeline::hybrid_search(
@@ -350,7 +350,7 @@ pub async fn ui_handler(
                         })
                         .collect();
                 }
-                Err(e) => eprintln!("UI search failed: {}", e),
+                Err(e) => tracing::warn!("UI search failed: {}", e),
             }
         } else {
             // `landing_page_types`/`landing_page_topics` narrow "browse by..."
@@ -374,7 +374,7 @@ pub async fn ui_handler(
                         .map(|(name, count)| Badge::new(name, count))
                         .collect()
                 }
-                Err(e) => eprintln!("UI type_counts failed: {}", e),
+                Err(e) => tracing::warn!("UI type_counts failed: {}", e),
             }
             match db.topic_counts(MAX_BADGE_CANDIDATES, &settings).await {
                 Ok(counts) => {
@@ -388,7 +388,7 @@ pub async fn ui_handler(
                         .map(|(name, count)| Badge::new(name, count))
                         .collect()
                 }
-                Err(e) => eprintln!("UI topic_counts failed: {}", e),
+                Err(e) => tracing::warn!("UI topic_counts failed: {}", e),
             }
         }
     }
@@ -434,7 +434,7 @@ pub async fn ui_handler(
     match state.templates.render("index", &data) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
-            eprintln!("Template render failed: {}", e);
+            tracing::error!("Template render failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
         }
     }

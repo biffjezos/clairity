@@ -478,7 +478,7 @@ impl LlmBackend for OpenAiBackend {
             let parsed_line: serde_json::Value = match serde_json::from_str(line) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("Failed to parse {:?} batch result line: {}", self.backend_type, e);
+                    tracing::warn!("Failed to parse {:?} batch result line: {}", self.backend_type, e);
                     continue;
                 }
             };
