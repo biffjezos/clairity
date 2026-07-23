@@ -26,6 +26,7 @@ use pages::{bootstrap_css_handler, bootstrap_js_handler, style_handler, ui_handl
 pub fn ui_router() -> Router<SharedState> {
     Router::new()
         .route("/", axum::routing::get(ui_handler))
+        .route("/bot", axum::routing::get(ui_handler))
         .route("/static/style.css", axum::routing::get(style_handler))
         .route("/static/bootstrap.min.css", axum::routing::get(bootstrap_css_handler))
         .route(

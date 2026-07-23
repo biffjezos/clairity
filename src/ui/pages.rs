@@ -18,7 +18,7 @@
 //!   renders the `index` template either way.
 
 use axum::{
-    extract::{Query, State},
+    extract::{Query, State, OriginalUri},
     http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse},
 };
@@ -711,6 +711,83 @@ pub async fn bootstrap_js_handler() -> impl IntoResponse {
 ///   timeout, non-2xx, bad JSON) renders the page anyway, with empty
 ///   results and a generic `api_error` - the underlying cause is logged via
 ///   `tracing::error!`, never shown to the visitor.
+use axum::{
+    extract::{OriginalUri, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{Html, IntoResponse},
+};
+
+pub async fn ui_handler(
+    State(state): State<SharedState>,
+    OriginalUri(uri): OriginalUri,
+    Query(params): Query<UiQuery>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if uri.path() == "/bot" {
+        let context = serde_json::json!({
+            "git_commit": state.config.git_commit,
+        });
+
+        return match state.templates.render("bot", &context) {
+            Ok(html) => Html(html).into_response(),
+            Err(e) => {
+                tracing::error!("Template render failed: {}", e);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Template render error",
+                )
+                    .into_response()
+            }
+        };
+    }
+
+    let is_admin = is_admin_request(&state, &headers);
+
+    let page = if let Some(client) = &state.api_client {
+        match client.fetch_page_data(&params).await {
+            Ok(data) => data,
+            Err(e) => {
+                tracing::error!("Failed to fetch page data from API backend: {}", e);
+
+                let query_state = resolve_query_state(&params);
+
+                UiPageData {
+                    query: query_state.query,
+                    has_query: query_state.has_query,
+                    active_topic: query_state.active_topic,
+                    active_type: query_state.active_type,
+                    result_label: "0 results".to_string(),
+                    api_error: Some(
+                        "Search is temporarily unavailable - the API backend could not be reached."
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                }
+            }
+        }
+    } else {
+        build_page_data(&state, &params, is_admin).await
+    };
+
+    let context = RenderContext {
+        page: &page,
+        git_commit: state.config.git_commit.clone(),
+    };
+
+    match state.templates.render("index", &context) {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            tracing::error!("Template render failed: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Template render error",
+            )
+                .into_response()
+        }
+    }
+}
+
+/**
 pub async fn ui_handler(
     State(state): State<SharedState>,
     Query(params): Query<UiQuery>,
@@ -754,7 +831,7 @@ pub async fn ui_handler(
         }
     }
 }
-
+*/
 /// `SERVICE_MODE=ui` forwarder for `POST /api/link-check`: the searcher's
 /// browser only ever knows about this (the UI) service, so its
 /// `navigator.sendBeacon` call (see `templates/index.hbs`) lands here

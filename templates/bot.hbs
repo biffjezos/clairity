@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clairity — Semantic Search</title>
+  <link href="/static/bootstrap.min.css?v={{git_commit}}" rel="stylesheet">
+  <link href="/static/style.css?v={{git_commit}}" rel="stylesheet">
+</head>
+<body class="d-flex flex-column min-vh-100">
+
+  <header>
+    <nav class="navbar navbar-expand">
+      <div class="container">
+        <a class="navbar-brand" href="/">CLAIRITY</a>
+        <span class="navbar-text hero-tagline d-none d-md-inline">
+          search by what a page answers, not just what it mentions
+        </span>
+      </div>
+    </nav>
+  </header>
+
+<main class="container py-5 flex-grow-1">
+
+  <div class="row justify-content-center mb-5">
+    <div class="col-lg-8 text-center">
+      <h1 class="display-6 mb-2">Clairity Crawler</h1>
+      <p class="hero-tagline">
+        Information for website owners and administrators.
+      </p>
+    </div>
+  </div>
+
+  <div class="row justify-content-center">
+    <div class="col-lg-8">
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h3>About Clairity</h3>
+
+          <p>
+            Clairity is a personal, non-commercial research and development
+            project operated by the owner of
+            <a href="https://www.hammeley.info">www.hammeley.info</a>.
+          </p>
+
+          <p>
+            The project explores semantic search by combining traditional
+            information retrieval with AI-assisted document analysis. Its goals
+            are to research relevance and quality-based ranking methods and to
+            study potential bias in search engine results.
+          </p>
+
+          <p>
+            Public search results are available at
+            <a href="https://clairity.hammeley.info">clairity.hammeley.info</a>.
+          </p>
+
+          <p class="mb-0">
+            Clairity is an experimental research project and should not be
+            considered a production search engine.
+          </p>
+        </div>
+      </div>
+
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h3>User-Agent</h3>
+
+<pre class="mb-0"><code>Clairity/1.0</code></pre>
+
+        </div>
+      </div>
+
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h3>What Clairity Does</h3>
+
+          <ul class="mb-0">
+            <li>Fetches <code>robots.txt</code>.</li>
+            <li>Fetches <code>sitemap.xml</code> when available.</li>
+            <li>Crawls publicly accessible HTML pages.</li>
+            <li>Follows hyperlinks discovered on crawled pages in random order without favouring particular websites or domains.</li>
+            <li>Downloads only HTML documents. Images, video, audio and other files are not intentionally fetched.</li>
+            <li>Extracts the primary textual content of each page.</li>
+            <li>Generates AI-assisted metadata including page type, topic, language, quality-related metrics and other characteristics useful for semantic search research.</li>
+            <li>Generates a summary of the page.</li>
+            <li>Extracts hyperlinks for possible future crawling.</li>
+            <li>Does not execute JavaScript or other client-side code.</li>
+          </ul>
+
+        </div>
+      </div>
+
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h3>Crawl Policy</h3>
+
+          <ul>
+            <li>Respects <code>robots.txt</code>.</li>
+            <li>Crawls only publicly accessible pages.</li>
+            <li>Does not intentionally access restricted or password-protected content.</li>
+            <li>Maximum crawl rate: approximately <strong>1–4 requests per second</strong>.</li>
+            <li>Currently no adaptive crawl speed.</li>
+            <li>Pages are generally revisited no more than once every 30 days and are often never revisited.</li>
+          </ul>
+
+        </div>
+      </div>
+
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h3>Data Stored</h3>
+
+          <p>For each indexed page Clairity may store:</p>
+
+          <ul>
+            <li>Page URL</li>
+            <li>Page title</li>
+            <li>Extracted article text</li>
+            <li>AI-generated summary</li>
+            <li>AI-generated metadata</li>
+            <li>Extracted hyperlinks</li>
+          </ul>
+
+          <p class="mb-0">
+            Clairity does not keep persistent crawl logs. Only metadata and
+            summaries generated from crawled pages may be retained.
+          </p>
+
+        </div>
+      </div>
+
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h3>Public Search Index</h3>
+
+          <p>
+            Pages that satisfy Clairity's current quality requirements may be
+            included in the public search index at
+            <a href="https://clairity.hammeley.info">clairity.hammeley.info</a>.
+          </p>
+
+          <p>
+            Inclusion is not guaranteed. Not every crawled page becomes
+            searchable.
+          </p>
+
+          <p class="mb-0">
+            Which pages are indexed depends on experimental quality metrics,
+            topic, document type and other research criteria. These may change
+            as the project evolves.
+          </p>
+
+        </div>
+      </div>
+
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h3>Blocking Clairity</h3>
+
+          <p>Clairity respects <code>robots.txt</code>.</p>
+
+<pre><code>User-agent: Clairity
+Disallow: /</code></pre>
+
+          <p class="mb-0">
+            Clairity currently does not support
+            <code>X-Robots-Tag</code> directives.
+          </p>
+
+        </div>
+      </div>
+
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h3>Frequently Asked Questions</h3>
+
+          <h5>Why did Clairity visit my website?</h5>
+          <p>
+            The page was discovered through a hyperlink on another previously
+            crawled page or through a sitemap.
+          </p>
+
+          <h5>How do I block Clairity?</h5>
+
+<pre><code>User-agent: Clairity
+Disallow: /</code></pre>
+
+          <h5>How often are pages crawled?</h5>
+          <p>
+            Normally no more than once every 30 days. Many pages are crawled
+            only once.
+          </p>
+
+          <h5>Why did I receive multiple requests?</h5>
+          <p>
+            Multiple requests are not the intended behaviour. They may occur
+            after a redeployment, configuration changes or due to an unexpected
+            software error.
+          </p>
+
+          <h5>Does Clairity respect robots.txt?</h5>
+          <p>Yes.</p>
+
+          <h5>Why isn't my page searchable?</h5>
+          <p class="mb-0">
+            Crawling does not guarantee inclusion in the public index. Pages are
+            indexed only if they satisfy Clairity's current experimental
+            research criteria.
+          </p>
+
+        </div>
+      </div>
+
+
+      <div class="card mb-4">
+        <div class="card-body">
+          <h3>Contact</h3>
+
+          <p>
+            If you have questions, believe the crawler is behaving
+            unexpectedly, or would like to report a problem, please visit:
+          </p>
+
+          <p>
+            <a href="https://www.hammeley.info">www.hammeley.info</a>
+          </p>
+
+          <p class="mb-0">
+            The chatbot on the website can answer common questions or help you
+            request direct contact via the site's contact form.
+          </p>
+
+        </div>
+      </div>
+
+
+      <div class="card">
+        <div class="card-body">
+          <h3>Project Status</h3>
+
+          <p class="mb-0">
+            Clairity is an ongoing research project. Crawling behaviour,
+            indexing policies, ranking methods and evaluation metrics may change
+            without notice as the project develops.
+          </p>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+</main>
+
+  <footer class="container py-4 text-center small">
+    <p class="mb-0">Clairity — semantic document analysis <span class="text-muted">· {{git_commit}}</span></p>
+  </footer>
+
+  <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
+  <script>
+    (function () {
+      // The small arrow next to the analysis-confidence badge expands/
+      // collapses that card's row of quality/penalty/limitations/warnings
+      // badges (only rendered at all when at least one is enabled - see
+      // Settings.show_badge_*).
+      document.addEventListener('click', function (e) {
+        var toggle = e.target.closest('.quality-toggle');
+        if (!toggle) return;
+        var target = document.getElementById(toggle.getAttribute('data-target'));
+        if (!target) return;
+        var open = target.classList.toggle('quality-row-open');
+        toggle.textContent = open ? '▴' : '▾';
+      });
+
+      // Each result card's detail badges toggle their matching panel;
+      // clicking a different badge within the same card closes whichever
+      // panel was open and opens the new one instead - only one view per
+      // card at a time. Clicking the open badge again closes it.
+      document.addEventListener('click', function (e) {
+        var badge = e.target.closest('.detail-badge');
+        if (!badge) return;
+        var card = badge.closest('.card');
+        if (!card) return;
+
+        var target = document.getElementById(badge.getAttribute('data-target'));
+        var wasOpen = target && target.classList.contains('detail-panel-open');
+
+        card.querySelectorAll('.detail-panel').forEach(function (panel) {
+          panel.classList.remove('detail-panel-open');
+        });
+        card.querySelectorAll('.detail-badge').forEach(function (b) {
+          b.classList.remove('detail-badge-active');
+        });
+
+        if (target && !wasOpen) {
+          target.classList.add('detail-panel-open');
+          badge.classList.add('detail-badge-active');
+        }
+      });
+
+      // When a searcher clicks through to a result, report the click so
+      // the server can queue a liveness check for it - pruned from the
+      // index later if it's confirmed gone, not checked right now.
+      // sendBeacon fires without delaying or blocking the navigation the
+      // click already triggered.
+      document.addEventListener('click', function (e) {
+        var link = e.target.closest('.card-title a[href]');
+        if (!link) return;
+        var checkUrl = '/api/link-check?url=' + encodeURIComponent(link.href);
+        if (navigator.sendBeacon) {
+          navigator.sendBeacon(checkUrl);
+        } else {
+          fetch(checkUrl, { method: 'POST', keepalive: true });
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
