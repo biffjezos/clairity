@@ -11,7 +11,7 @@ use crate::semantic::{InputType, SemanticServices};
 
 /// The User-Agent sent on every outbound fetch, including robots.txt
 /// lookups - a single source of truth so the two stay consistent.
-pub const USER_AGENT: &str = "Mozilla/5.0 (compatible; Clairity/1.0; +https://clairity.hammeley.info/)";
+pub const USER_AGENT: &str = "Mozilla/5.0 (compatible; Clairity/1.0; +https://clairity.hammeley.info/bot)";
 
 /// Cap on how much of a response body `fetch_html` will buffer, in bytes.
 /// Without this, a URL serving an enormous or endless response body (a
