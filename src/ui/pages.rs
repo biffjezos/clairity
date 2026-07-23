@@ -854,6 +854,7 @@ mod tests {
         let mut templates = handlebars::Handlebars::new();
         templates
             .register_template_string("index", include_str!("../../templates/index.hbs"))
+            .register_template_string("bot", include_str!("../../templates/bot.hbs"))
             .expect("template should register");
         templates
     }

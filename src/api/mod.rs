@@ -103,6 +103,9 @@ pub fn build_state(
     templates
         .register_template_string("index", include_str!("../../templates/index.hbs"))
         .expect("Failed to register index.hbs template");
+        templates
+        .register_template_string("index", include_str!("../../templates/bot.hbs"))
+        .expect("Failed to register index.hbs template");
     templates
         .register_template_string("admin", include_str!("../../templates/admin.hbs"))
         .expect("Failed to register admin.hbs template");
