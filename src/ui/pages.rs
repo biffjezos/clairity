@@ -711,12 +711,6 @@ pub async fn bootstrap_js_handler() -> impl IntoResponse {
 ///   timeout, non-2xx, bad JSON) renders the page anyway, with empty
 ///   results and a generic `api_error` - the underlying cause is logged via
 ///   `tracing::error!`, never shown to the visitor.
-use axum::{
-    extract::{OriginalUri, Query, State},
-    http::{HeaderMap, StatusCode},
-    response::{Html, IntoResponse},
-};
-
 pub async fn ui_handler(
     State(state): State<SharedState>,
     OriginalUri(uri): OriginalUri,
