@@ -86,6 +86,20 @@ pub async fn run(state: SharedState) {
         Err(e) => tracing::error!("Failed to restore persisted LLM batch jobs: {}", e),
     }
 
+    match db.load_pending_batch_pages().await {
+        Ok(pages) => {
+            let restored = pages.len();
+            for page in pages {
+                state.batch_queue.push(page);
+            }
+            if restored > 0 {
+                tracing::info!("Restored {} pending LLM batch page(s) from MongoDB", restored);
+                state.events.push("(batch)", "restored pending pages", Some(format!("{} page(s)", restored)));
+            }
+        }
+        Err(e) => tracing::error!("Failed to restore pending LLM batch pages: {}", e),
+    }
+
     tracing::info!(
         "Crawler bot starting: interval={}s, scope={:?}, max_indexed_pages={}",
         state.config.crawler.interval_secs,
@@ -746,6 +760,14 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
             "queued for batch",
             Some(format!("{} words", word_count)),
         );
+        if let Err(e) = db.save_pending_batch_page(&pending).await {
+            tracing::error!("Could not persist pending batch page {}: {}", canonical_url, e);
+            // Do not consider the page safely queued for LLM work when Mongo
+            // could not save it. Re-fetch it on a later crawl tick instead.
+            state.crawl_queue.force_seed(&[canonical_url.clone()], settings.max_queue_size, &settings.non_html_extensions);
+            state.crawl_queue.clear_seen(&canonical_url);
+            return Ok(());
+        }
         state.batch_queue.push(pending);
         return Ok(());
     }
@@ -1356,6 +1378,13 @@ async fn finish_completed_batch(
         }
     }
     if finish_failed {
+        return Some(batch);
+    }
+    // Remove the durable pending copies before deleting the active batch
+    // record. If cleanup fails, retain the batch record so startup will not
+    // restore these pages as fresh pending work.
+    if let Err(e) = db.delete_pending_batch_pages(&batch.pages).await {
+        tracing::error!("Failed to clear pending copies for completed batch {}: {}", batch.job_key, e);
         return Some(batch);
     }
     if let Err(e) = db.delete_batch_job(&batch.job_key).await {
