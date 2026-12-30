@@ -634,6 +634,19 @@ pub async fn run_analysis(
     analysis_config: &AnalysisConfig,
     enable_prompt_caching: bool,
 ) -> Result<AnalysisOutcome, String> {
+    run_analysis_with_store(None, llm_config, cleaned_document, analysis_config, enable_prompt_caching).await
+}
+
+/// Run a synchronous LLM request with a durable ledger entry when MongoDB is
+/// configured. The full request is committed before the provider is called;
+/// the raw response and parsed result are committed before success is returned.
+pub async fn run_analysis_with_store(
+    db: Option<&crate::db::Store>,
+    llm_config: &LlmConfig,
+    cleaned_document: &Document,
+    analysis_config: &AnalysisConfig,
+    enable_prompt_caching: bool,
+) -> Result<AnalysisOutcome, String> {
     let backend = create_backend(llm_config)
         .await
         .map_err(|e| format!("Failed to create LLM backend: {}", e))?;
@@ -642,19 +655,62 @@ pub async fn run_analysis(
     let prompt = prompt_builder.build_prompt(cleaned_document, analysis_config);
     let cache_boundary = enable_prompt_caching.then(|| prompt_builder.cache_boundary(analysis_config));
 
-    let result = backend
+    // Generate a collision-resistant ID without adding another dependency.
+    let mut random_id = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut random_id);
+    let job_id = format!("llm-{}", random_id.iter().map(|b| format!("{:02x}", b)).collect::<String>());
+
+    if let Some(db) = db {
+        let request_doc = mongodb::bson::doc! {
+            "prompt": prompt.clone(),
+            "document": mongodb::bson::to_bson(cleaned_document)
+                .map_err(|e| format!("Could not serialize durable LLM request document: {}", e))?,
+            "analysis_config": mongodb::bson::to_bson(analysis_config)
+                .map_err(|e| format!("Could not serialize durable LLM analysis config: {}", e))?,
+            "cache_boundary": cache_boundary.map(|v| v as i64).unwrap_or(-1_i64),
+            "prompt_caching_enabled": enable_prompt_caching,
+        };
+        db.save_llm_job(&job_id, &format!("{:?}", llm_config.backend_type).to_lowercase(),
+            Some(&llm_config.model), &request_doc).await?;
+        db.mark_llm_job_running(&job_id).await?;
+    }
+
+    let result = match backend
         .analyze(&prompt, cleaned_document, analysis_config, cache_boundary)
-        .await
-        .map_err(|e| format!("LLM error: {}", e))?;
+        .await {
+        Ok(result) => result,
+        Err(error) => {
+            let message = format!("LLM error: {}", error);
+            if let Some(db) = db {
+                if let Err(persist_error) = db.fail_llm_job(&job_id, &message).await {
+                    return Err(format!("{}; additionally failed to persist job failure: {}", message, persist_error));
+                }
+            }
+            return Err(message);
+        }
+    };
 
     let (parsed, parse_error) = parse_analysis_response(&result.text);
-
-    Ok(AnalysisOutcome {
+    let outcome = AnalysisOutcome {
         parsed,
         raw_response: result.text,
         usage: result.usage,
         parse_error,
-    })
+    };
+
+    if let Some(db) = db {
+        let result_doc = mongodb::bson::doc! {
+            "raw_response": outcome.raw_response.clone(),
+            "parsed": mongodb::bson::to_bson(&outcome.parsed)
+                .map_err(|e| format!("Could not serialize durable LLM result: {}", e))?,
+            "usage": outcome.usage.map(|usage| mongodb::bson::to_bson(&usage)
+                .unwrap_or(mongodb::bson::Bson::Null)).unwrap_or(mongodb::bson::Bson::Null),
+            "parse_error": outcome.parse_error.clone(),
+        };
+        db.complete_llm_job(&job_id, &result_doc).await?;
+    }
+
+    Ok(outcome)
 }
 
 /// Build the text embedded for semantic search from a page's LLM analysis -
