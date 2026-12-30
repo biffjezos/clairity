@@ -825,8 +825,13 @@ pub async fn run_analysis_with_store(
         Err(error) => {
             let message = format!("LLM error: {}", error);
             if let Some(db) = db {
-                if let Err(persist_error) = db.fail_llm_job(&job_id, &message).await {
-                    return Err(format!("{}; additionally failed to persist job failure: {}", message, persist_error));
+                let persist = if matches!(llm_config.backend_type, crate::llm::BackendType::Anthropic | crate::llm::BackendType::Mistral) {
+                    db.mark_llm_job_ambiguous(&job_id, &message).await
+                } else {
+                    db.fail_llm_job(&job_id, &message).await
+                };
+                if let Err(persist_error) = persist {
+                    return Err(format!("{}; additionally failed to persist job outcome: {}", message, persist_error));
                 }
             }
             return Err(message);
@@ -933,8 +938,13 @@ pub async fn resume_queued_single_llm_jobs(
                 resumed += 1;
             }
             Err(error) => {
-                db.fail_llm_job(&job.job_id, &format!("Recovery retry failed: {}", error)).await?;
-                tracing::warn!("Queued LLM job {} failed during recovery retry: {}", job.job_id, error);
+                let message = format!("Recovery batch/request interrupted: {}", error);
+                if matches!(llm_config.backend_type, crate::llm::BackendType::Anthropic | crate::llm::BackendType::Mistral) {
+                    db.mark_llm_job_ambiguous(&job.job_id, &message).await?;
+                } else {
+                    db.fail_llm_job(&job.job_id, &format!("Recovery retry failed: {}", error)).await?;
+                }
+                tracing::warn!("Queued LLM job {} did not reach a durable terminal result: {}", job.job_id, error);
             }
         }
     }
