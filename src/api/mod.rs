@@ -32,7 +32,7 @@ use admin::{
     backfill_embeddings_handler, delete_all_pages_handler, delete_domain_handler,
     delete_link_only_handler, delete_low_quality_handler, delete_stale_handler, delete_url_pattern_handler,
     pause_crawler_handler, rebuild_queue_handler, remove_exclusion_handler,
-    reset_stats_handler, resume_crawler_handler, seed_handler, update_crawler_settings_handler,
+    reset_stats_handler, resolve_ambiguous_llm_job_handler, resume_crawler_handler, seed_handler, update_crawler_settings_handler,
     update_llm_settings_handler, update_search_settings_handler, update_ui_settings_handler,
 };
 use handlers::{
@@ -360,6 +360,10 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
             axum::routing::post(resume_crawler_handler),
         )
         .route("/api/admin/seed", axum::routing::post(seed_handler))
+        .route(
+            "/api/admin/llm-jobs/resolve-ambiguous",
+            axum::routing::post(resolve_ambiguous_llm_job_handler),
+        )
         .route(
             "/api/admin/index/delete-all",
             axum::routing::post(delete_all_pages_handler),
