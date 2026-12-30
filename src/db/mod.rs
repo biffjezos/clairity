@@ -259,6 +259,11 @@ pub struct DurableBatchJob {
     pub submitted_at_ms: i64,
     #[serde(default)]
     pub completed_page_indices: Vec<i64>,
+    /// Provider result payload downloaded from the backend and persisted before page processing.
+    #[serde(default)]
+    pub result_payload: Option<Vec<crate::llm::BatchResult>>,
+    #[serde(default)]
+    pub result_fetched_at_ms: Option<i64>,
     #[serde(default)]
     pub schema_version: i32,
     #[serde(default)]
@@ -1800,6 +1805,46 @@ impl Store {
             }
         }
         Ok(jobs)
+    }
+
+    /// Persist the complete provider response before processing any page.
+    /// Existing payloads are immutable: a retry must consume the same snapshot.
+    pub async fn save_batch_result_payload(
+        &self,
+        job_key: &str,
+        results: &[crate::llm::BatchResult],
+    ) -> Result<(), String> {
+        let payload = mongodb::bson::to_bson(results)
+            .map_err(|e| format!("Failed to serialize results for batch {}: {}", job_key, e))?;
+        let now_ms = Utc::now().timestamp_millis();
+        self.batch_jobs.update_one(
+            doc! { "_id": job_key, "status": "submitted", "result_payload": { "$exists": false } },
+            doc! { "$set": { "result_payload": payload.clone(), "result_fetched_at_ms": now_ms, "updated_at_ms": now_ms } },
+        ).await.map_err(|e| format!("Failed to persist results for batch {}: {}", job_key, e))?;
+
+        let stored = self.batch_jobs.find_one(doc! { "_id": job_key }).await
+            .map_err(|e| format!("Failed to verify persisted results for batch {}: {}", job_key, e))?
+            .ok_or_else(|| format!("Batch {} disappeared after result persistence", job_key))?;
+        let stored_payload = stored.get("result_payload")
+            .ok_or_else(|| format!("Batch {} has no persisted result payload", job_key))?;
+        if *stored_payload != payload {
+            return Err(format!("Batch {} already has a different persisted result payload", job_key));
+        }
+        Ok(())
+    }
+
+    /// Load the immutable result snapshot, if the provider results were fetched before.
+    pub async fn load_batch_result_payload(
+        &self,
+        job_key: &str,
+    ) -> Result<Option<Vec<crate::llm::BatchResult>>, String> {
+        let stored = self.batch_jobs.find_one(doc! { "_id": job_key, "status": "submitted" }).await
+            .map_err(|e| format!("Failed to load results for batch {}: {}", job_key, e))?;
+        let Some(stored) = stored else { return Ok(None); };
+        let Some(payload) = stored.get("result_payload").cloned() else { return Ok(None); };
+        mongodb::bson::from_bson(payload)
+            .map(Some)
+            .map_err(|e| format!("Persisted result payload for batch {} is invalid: {}", job_key, e))
     }
 
     /// Durably checkpoint one page after its result is stored (or a terminal
@@ -3589,6 +3634,8 @@ mod tests {
             batch_id: Some("provider-batch-123".to_string()),
             submitted_at_ms: 1_735_689_600_000,
             completed_page_indices: vec![0, 2],
+            result_payload: None,
+            result_fetched_at_ms: None,
             schema_version: 1,
             created_at_ms: 1_735_689_599_000,
             updated_at_ms: 1_735_689_601_000,
