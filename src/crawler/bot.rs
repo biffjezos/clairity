@@ -38,6 +38,24 @@ const LINK_ONLY_GC_TICK_INTERVAL: u64 = 20;
 /// link-only backlog," defeating the point of having a cap at all.
 const LINK_ONLY_REVISIT_CAP: usize = 20;
 
+/// Return only provider batches carrying an exact Clairity job-key match.
+/// Similar timestamps, models, and request counts are not sufficient evidence:
+/// guessing here could attach the wrong paid provider job to a durable payload.
+fn provider_batches_matching_job<'a>(
+    provider_batches: &'a [crate::llm::ProviderBatch],
+    job_key: &str,
+) -> Vec<&'a crate::llm::ProviderBatch> {
+    provider_batches
+        .iter()
+        .filter(|batch| {
+            batch.metadata.as_ref()
+                .and_then(|metadata| metadata.get("clairity_job_key"))
+                .and_then(serde_json::Value::as_str)
+                == Some(job_key)
+        })
+        .collect()
+}
+
 /// Recover provider-accepted submissions whose IDs were lost before MongoDB
 /// could be updated. OpenAI and Mistral expose batch metadata in list APIs;
 /// Anthropic currently does not, so its ambiguous submissions remain safely
@@ -74,12 +92,7 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
     };
 
     for job_key in unresolved {
-        let matches: Vec<_> = provider_batches.iter().filter(|batch| {
-            batch.metadata.as_ref()
-                .and_then(|metadata| metadata.get("clairity_job_key"))
-                .and_then(serde_json::Value::as_str)
-                == Some(job_key.as_str())
-        }).collect();
+        let matches = provider_batches_matching_job(&provider_batches, &job_key);
 
         match matches.as_slice() {
             [batch] => {
@@ -1537,5 +1550,55 @@ fn requeue_batch(state: &SharedState, pages: Vec<crate::crawler::batch::PendingP
         state.events.push(page.url.as_str(), "deferred: batch retry", Some(reason.to_string()));
         page.queued_at = chrono::Utc::now();
         state.batch_queue.push(page);
+    }
+}
+
+#[cfg(test)]
+mod batch_reconciliation_tests {
+    use super::*;
+    use crate::llm::ProviderBatch;
+
+    fn provider_batch(id: &str, metadata: Option<serde_json::Value>) -> ProviderBatch {
+        ProviderBatch {
+            id: id.to_string(),
+            status: "in_progress".to_string(),
+            created_at: None,
+            model: None,
+            metadata,
+            request_counts: None,
+            total_requests: None,
+        }
+    }
+
+    #[test]
+    fn reconciliation_requires_an_exact_job_key_match() {
+        let batches = vec![
+            provider_batch("match", Some(serde_json::json!({"clairity_job_key": "job-1"}))),
+            provider_batch("other", Some(serde_json::json!({"clairity_job_key": "job-2"}))),
+        ];
+
+        let matches = provider_batches_matching_job(&batches, "job-1");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, "match");
+    }
+
+    #[test]
+    fn provider_batches_without_metadata_are_not_guessed() {
+        // Anthropic's batch listing currently returns no correlation metadata.
+        // Even a single listed batch is not proof that it belongs to this job.
+        let batches = vec![provider_batch("anthropic-batch", None)];
+
+        assert!(provider_batches_matching_job(&batches, "job-1").is_empty());
+    }
+
+    #[test]
+    fn duplicate_exact_matches_remain_ambiguous() {
+        let metadata = Some(serde_json::json!({"clairity_job_key": "job-1"}));
+        let batches = vec![
+            provider_batch("first", metadata.clone()),
+            provider_batch("second", metadata),
+        ];
+
+        assert_eq!(provider_batches_matching_job(&batches, "job-1").len(), 2);
     }
 }
