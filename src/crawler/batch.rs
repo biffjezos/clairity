@@ -44,6 +44,8 @@ pub struct InFlightBatch {
     pub job_key: String,
     pub batch_id: String,
     pub pages: Vec<PendingPage>,
+    /// Zero-based result indices durably processed and checkpointed in MongoDB.
+    pub completed_page_indices: Vec<usize>,
     pub submitted_at: DateTime<Utc>,
 }
 
