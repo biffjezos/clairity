@@ -411,19 +411,25 @@ impl LlmBackend for OpenAiBackend {
                     total_requests,
                 });
             }
-            if count == 0 {
-                break;
-            }
             if self.backend_type == BackendType::Mistral {
                 if count < 100 { break; }
                 mistral_page += 1;
                 continue;
             }
-            if !parsed.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let has_more = parsed.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !has_more {
                 break;
             }
-            after = parsed.get("last_id").and_then(|v| v.as_str()).map(str::to_string);
-            if after.is_none() { break; }
+            if count == 0 {
+                return Err(LlmError::parse("OpenAI batch listing reported has_more with an empty page"));
+            }
+            let next_cursor = parsed.get("last_id").and_then(|v| v.as_str())
+                .filter(|cursor| !cursor.is_empty())
+                .ok_or_else(|| LlmError::parse("OpenAI batch listing reported has_more without last_id"))?;
+            if after.as_deref() == Some(next_cursor) {
+                return Err(LlmError::parse("OpenAI batch listing cursor did not advance"));
+            }
+            after = Some(next_cursor.to_string());
         }
         Ok(batches)
     }
