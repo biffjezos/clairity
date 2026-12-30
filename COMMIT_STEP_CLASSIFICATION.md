@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `861deae3dd3d2f8f69f1c85ec07adf18a6c06138`
+**Latest classified commit:** `54c6e20be58477b6e7febf5ae42ee49d433315e1`
 
 ## How to read this classification
 
@@ -124,7 +124,9 @@ Remaining Step 3 work, in implementation order:
 - `c29132572f16e9bb0888b763e68396ae3f322e7b` — Surface unresolved batch reconciliation in admin events
 - `33bbafb41c186883cf428bdfe61a477c92c0bb21` — Clarify provider batch correlation capabilities
 - `861deae3dd3d2f8f69f1c85ec07adf18a6c06138` — Detect repeated Mistral batch-list pages and stop stalled pagination.
-- TODO — Reconcile in-progress Anthropic batches only if the provider exposes a reliable correlation mechanism; current list/retrieve responses expose batch IDs, status, timestamps, and request counts, but not request custom IDs or caller metadata before the batch ends. Do not infer ownership from timestamps or counts.
+- `54c6e20be58477b6e7febf5ae42ee49d433315e1` — Keep in-progress Anthropic batches quarantined until reliable correlation data is available.
+
+**Resolved limitation (not an outstanding implementation TODO):** Anthropic's batch list/retrieve responses expose batch IDs, status, timestamps, and request counts, but do not expose request custom IDs or caller metadata while a batch is in progress. Those fields cannot establish ownership, so Clairity deliberately does not reconcile or attach in-progress Anthropic batches to unresolved durable jobs. Reconciliation inspects only ended batches and requires an exact match against the request custom IDs in the results JSONL. If the provider later exposes a reliable pre-completion correlation mechanism, this capability can be revisited. Timestamps, models, and request counts must never be used to infer ownership.
 
 ## Step 5 — Persistent queue
 
