@@ -105,7 +105,8 @@ pub enum BatchStatus {
 
 /// A provider-side batch visible through its account-level listing API.
 /// Metadata is optional because Anthropic's listing endpoint does not expose
-/// custom metadata or request identifiers.
+/// caller metadata or request custom IDs (those are available only in the
+/// results for completed batches).
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProviderBatch {
     pub id: String,
