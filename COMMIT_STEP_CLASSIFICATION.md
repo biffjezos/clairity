@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `a8a9bfa39578ff993c0f49caacfc2dc6842053ea`
+**Latest classified commit:** `34c6ccf3928b770c1baa7956957e323eda9da4be`
 
 ## How to read this classification
 
@@ -60,8 +60,12 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `219a69a40986b9adca91762eeafdcd2b7336d065` — Scope single-job recovery to other process owners
 - `e75b6583360a8d9edb532a2ba64d7637974243f4` — Tag single LLM requests with their process owner
 - `a8a9bfa39578ff993c0f49caacfc2dc6842053ea` — Avoid classifying another live instance's jobs as abandoned
-- TODO — Resume queued single-request jobs after restart through a controlled retry worker.
-- TODO — Reconcile ambiguous single-request jobs using provider request lookup or idempotency keys; do not retry blindly because that can duplicate billable calls.
+- `aa55f4a23b6213095a326735d18db85762c9b55f` — Resume queued single LLM requests after restart
+- `66c35dc434b63dad2490ac5d4a799143474426f7` — Run queued single LLM recovery at startup
+- `347f45f954e39e35c33aa4d01f2dfbf43285d20c` — Add atomic claim for queued single LLM recovery
+- `34c6ccf3928b770c1baa7956957e323eda9da4be` — Use exclusive claims for queued LLM recovery
+- TODO — Add a provider-supported idempotency or result-lookup mechanism for synchronous requests so ambiguous jobs can be reconciled without duplicate billing.
+- TODO — Add an explicit operator resolution path for ambiguous jobs when the provider cannot establish whether a request completed.
 
 ## Step 4 — Provider reconciliation
 
