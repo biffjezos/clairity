@@ -240,6 +240,33 @@ pub struct ExcludedPattern {
     pub created_at: DateTime<Utc>,
 }
 
+/// Durable MongoDB representation of one provider batch job.
+///
+/// The collection remains document-backed so older records can be read
+/// compatibly, but this struct defines the persisted schema for new records.
+/// Timestamps are Unix milliseconds to keep the record independent of local
+/// timezone configuration. Missing fields default when reading older records.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DurableBatchJob {
+    #[serde(rename = "_id")]
+    pub job_key: String,
+    pub status: String,
+    #[serde(default)]
+    pub pages: Vec<PendingPage>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub submitted_at_ms: i64,
+    #[serde(default)]
+    pub completed_page_indices: Vec<i64>,
+    #[serde(default)]
+    pub schema_version: i32,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
 /// MongoDB-backed store for indexed pages.
 #[derive(Clone)]
 pub struct Store {
@@ -1450,21 +1477,80 @@ impl Store {
         submitted_at: DateTime<Utc>,
         status: &str,
     ) -> Result<(), String> {
-        let pages = mongodb::bson::to_bson(pages)
+        if job_key.trim().is_empty() {
+            return Err("Cannot persist an LLM batch without a job key".to_string());
+        }
+        if pages.is_empty() {
+            return Err(format!("Cannot persist empty LLM batch {}", job_key));
+        }
+        if status != "submitting" {
+            return Err(format!(
+                "A new durable LLM batch must start in 'submitting' state, got '{}'",
+                status
+            ));
+        }
+
+        let mut page_urls = HashSet::with_capacity(pages.len());
+        for page in pages {
+            if page.canonical_url.trim().is_empty() {
+                return Err(format!("LLM batch {} contains a page without a canonical URL", job_key));
+            }
+            if !page_urls.insert(page.canonical_url.as_str()) {
+                return Err(format!(
+                    "LLM batch {} contains duplicate canonical URL {}",
+                    job_key, page.canonical_url
+                ));
+            }
+        }
+
+        let now_ms = Utc::now().timestamp_millis();
+        let pages_bson = mongodb::bson::to_bson(pages)
             .map_err(|e| format!("Failed to serialize LLM batch pages: {}", e))?;
+
+        // This is an insert-if-absent operation, not an overwrite. In
+        // particular, retrying this method must never reset a provider ID or
+        // erase page checkpoints written after the original submission.
         self.batch_jobs
             .update_one(
                 doc! { "_id": job_key },
-                doc! { "$set": {
-                    "status": status,
-                    "pages": pages,
+                doc! { "$setOnInsert": {
+                    "status": "submitting",
+                    "pages": pages_bson,
                     "submitted_at_ms": submitted_at.timestamp_millis(),
                     "completed_page_indices": Vec::<i64>::new(),
+                    "schema_version": 1_i32,
+                    "created_at_ms": now_ms,
+                    "updated_at_ms": now_ms,
                 }},
             )
             .upsert(true)
             .await
             .map_err(|e| format!("Failed to persist LLM batch job: {}", e))?;
+
+        // A deterministic key must always refer to the same payload. Reject
+        // accidental key collisions rather than silently changing the work
+        // represented by an already-submitted provider job.
+        let existing = self.batch_jobs
+            .find_one(doc! { "_id": job_key })
+            .await
+            .map_err(|e| format!("Failed to verify persisted LLM batch {}: {}", job_key, e))?
+            .ok_or_else(|| format!("Persisted LLM batch {} disappeared after upsert", job_key))?;
+        let existing_record: DurableBatchJob = mongodb::bson::from_document(existing)
+            .map_err(|e| format!("Persisted LLM batch {} has an invalid record: {}", job_key, e))?;
+        let existing_pages = mongodb::bson::to_bson(&existing_record.pages)
+            .map_err(|e| format!("Failed to verify persisted LLM batch {}: {}", job_key, e))?;
+        if existing_pages != pages_bson {
+            return Err(format!(
+                "Durable LLM batch key collision: {} already identifies a different page payload",
+                job_key
+            ));
+        }
+        if !matches!(existing_record.status.as_str(), "submitting" | "submitted") {
+            return Err(format!(
+                "Durable LLM batch {} has unexpected state '{}'",
+                job_key, existing_record.status
+            ));
+        }
         Ok(())
     }
 
@@ -1505,13 +1591,47 @@ impl Store {
 
     /// Attach the provider's batch ID only after it has accepted the job.
     pub async fn mark_batch_job_submitted(&self, job_key: &str, batch_id: &str) -> Result<(), String> {
-        self.batch_jobs
+        if job_key.trim().is_empty() || batch_id.trim().is_empty() {
+            return Err("Cannot mark an LLM batch submitted without both job key and provider batch ID".to_string());
+        }
+
+        let now_ms = Utc::now().timestamp_millis();
+        let result = self.batch_jobs
             .update_one(
-                doc! { "_id": job_key },
-                doc! { "$set": { "status": "submitted", "batch_id": batch_id } },
+                doc! { "_id": job_key, "status": "submitting" },
+                doc! { "$set": {
+                    "status": "submitted",
+                    "batch_id": batch_id,
+                    "updated_at_ms": now_ms,
+                    "schema_version": 1_i32,
+                }},
             )
             .await
             .map_err(|e| format!("Failed to record provider batch ID: {}", e))?;
+
+        if result.matched_count == 0 {
+            // Make the operation safely repeatable after an uncertain MongoDB
+            // acknowledgement, but reject missing records and conflicting IDs.
+            let existing = self.batch_jobs
+                .find_one(doc! { "_id": job_key })
+                .await
+                .map_err(|e| format!("Failed to verify provider batch ID for {}: {}", job_key, e))?;
+            match existing {
+                Some(doc)
+                    if doc.get_str("status").ok() == Some("submitted")
+                        && doc.get_str("batch_id").ok() == Some(batch_id) => Ok(()),
+                Some(doc) => Err(format!(
+                    "Cannot attach provider batch ID to {}: existing state is '{}' with batch ID '{}'",
+                    job_key,
+                    doc.get_str("status").unwrap_or("unknown"),
+                    doc.get_str("batch_id").unwrap_or("missing")
+                )),
+                None => Err(format!(
+                    "Cannot attach provider batch ID to {}: durable job record does not exist",
+                    job_key
+                )),
+            }?;
+        }
         Ok(())
     }
 
@@ -1551,13 +1671,20 @@ impl Store {
     /// per-page analysis error is recorded). The set update makes duplicate
     /// acknowledgements harmless.
     pub async fn mark_batch_page_completed(&self, job_key: &str, page_index: usize) -> Result<(), String> {
-        self.batch_jobs
+        let result = self.batch_jobs
             .update_one(
                 doc! { "_id": job_key, "status": "submitted" },
-                doc! { "$addToSet": { "completed_page_indices": page_index as i64 } },
+                doc! { "$addToSet": { "completed_page_indices": page_index as i64 },
+                       "$set": { "updated_at_ms": Utc::now().timestamp_millis() } },
             )
             .await
             .map_err(|e| format!("Failed to checkpoint batch page {} in {}: {}", page_index, job_key, e))?;
+        if result.matched_count == 0 {
+            return Err(format!(
+                "Cannot checkpoint page {}: submitted LLM batch {} was not found",
+                page_index, job_key
+            ));
+        }
         Ok(())
     }
 
@@ -2143,6 +2270,27 @@ impl Store {
             .create_index(unique_pattern_index)
             .await
             .map_err(|e| format!("Failed to create pattern index: {}", e))?;
+
+        // Recovery frequently filters by lifecycle status and looks up a
+        // provider batch ID. These indexes keep that reconciliation bounded
+        // as the durable-job collection grows. MongoDB already provides the
+        // unique _id index for the stable Clairity job key.
+        let batch_status_index = IndexModel::builder()
+            .keys(doc! { "status": 1, "submitted_at_ms": 1 })
+            .build();
+        self.batch_jobs
+            .create_index(batch_status_index)
+            .await
+            .map_err(|e| format!("Failed to create LLM batch status index: {}", e))?;
+
+        let provider_batch_index = IndexModel::builder()
+            .keys(doc! { "batch_id": 1 })
+            .options(IndexOptions::builder().sparse(true).build())
+            .build();
+        self.batch_jobs
+            .create_index(provider_batch_index)
+            .await
+            .map_err(|e| format!("Failed to create LLM provider batch ID index: {}", e))?;
 
         Ok(())
     }
@@ -3248,6 +3396,53 @@ impl Store {
 mod tests {
     use super::*;
     use crate::models::DocumentAnalysis;
+
+    #[test]
+    fn durable_batch_job_schema_round_trips_persisted_lifecycle_fields() {
+        let job = DurableBatchJob {
+            job_key: "clairity-batch-test".to_string(),
+            status: "submitted".to_string(),
+            pages: Vec::new(),
+            batch_id: Some("provider-batch-123".to_string()),
+            submitted_at_ms: 1_735_689_600_000,
+            completed_page_indices: vec![0, 2],
+            schema_version: 1,
+            created_at_ms: 1_735_689_599_000,
+            updated_at_ms: 1_735_689_601_000,
+        };
+
+        let document = mongodb::bson::to_document(&job).expect("serialize durable batch job");
+        let restored: DurableBatchJob =
+            mongodb::bson::from_document(document).expect("deserialize durable batch job");
+
+        assert_eq!(restored.job_key, job.job_key);
+        assert_eq!(restored.status, job.status);
+        assert_eq!(restored.batch_id, job.batch_id);
+        assert_eq!(restored.submitted_at_ms, job.submitted_at_ms);
+        assert_eq!(restored.completed_page_indices, vec![0, 2]);
+        assert_eq!(restored.schema_version, 1);
+        assert_eq!(restored.created_at_ms, job.created_at_ms);
+        assert_eq!(restored.updated_at_ms, job.updated_at_ms);
+    }
+
+    #[test]
+    fn durable_batch_job_schema_reads_older_records_without_new_metadata() {
+        let document = mongodb::bson::doc! {
+            "_id": "legacy-job",
+            "status": "submitting",
+            "pages": [],
+            "submitted_at_ms": 1_735_689_600_000_i64,
+        };
+
+        let restored: DurableBatchJob =
+            mongodb::bson::from_document(document).expect("deserialize legacy durable batch job");
+
+        assert_eq!(restored.job_key, "legacy-job");
+        assert_eq!(restored.status, "submitting");
+        assert_eq!(restored.batch_id, None);
+        assert!(restored.completed_page_indices.is_empty());
+        assert_eq!(restored.schema_version, 0);
+    }
 
     #[test]
     fn topic_part_matches_focus_passes_everything_when_focus_list_is_empty() {
