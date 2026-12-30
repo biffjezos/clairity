@@ -418,9 +418,20 @@ impl LlmBackend for AnthropicBackend {
                     total_requests,
                 });
             }
-            if !parsed.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false) || count == 0 { break; }
-            after = parsed.get("last_id").and_then(|v| v.as_str()).map(str::to_string);
-            if after.is_none() { break; }
+            let has_more = parsed.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !has_more {
+                break;
+            }
+            if count == 0 {
+                return Err(LlmError::parse("Anthropic batch listing reported has_more with an empty page"));
+            }
+            let next_cursor = parsed.get("last_id").and_then(|v| v.as_str())
+                .filter(|cursor| !cursor.is_empty())
+                .ok_or_else(|| LlmError::parse("Anthropic batch listing reported has_more without last_id"))?;
+            if after.as_deref() == Some(next_cursor) {
+                return Err(LlmError::parse("Anthropic batch listing cursor did not advance"));
+            }
+            after = Some(next_cursor.to_string());
         }
         Ok(batches)
     }
