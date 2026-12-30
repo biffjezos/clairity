@@ -282,6 +282,8 @@ pub struct DurableLlmJob {
     pub status: String,
     pub provider: String,
     #[serde(default)]
+    pub execution_owner: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     pub request: mongodb::bson::Document,
     #[serde(default)]
@@ -1482,10 +1484,10 @@ impl Store {
 
     /// Mark a single request as actively executing. Idempotent for a job
     /// already in this state; terminal states cannot be reopened accidentally.
-    pub async fn mark_llm_job_running(&self, job_id: &str) -> Result<(), String> {
+    pub async fn mark_llm_job_running(&self, job_id: &str, execution_owner: &str) -> Result<(), String> {
         let result = self.llm_jobs.update_one(
             doc! { "_id": job_id, "status": "queued" },
-            doc! { "$set": { "status": "running", "updated_at_ms": Utc::now().timestamp_millis() } },
+            doc! { "$set": { "status": "running", "execution_owner": execution_owner, "updated_at_ms": Utc::now().timestamp_millis() } },
         ).await.map_err(|e| format!("Failed to start LLM job {}: {}", job_id, e))?;
         if result.matched_count == 0 {
             let existing = self.llm_jobs.find_one(doc! { "_id": job_id }).await
@@ -1536,10 +1538,10 @@ impl Store {
     /// safe for a future retry. A running job is ambiguous: the provider may
     /// have accepted/completed it before the process died, so never resubmit it
     /// automatically (that could duplicate a billable request).
-    pub async fn recover_interrupted_llm_jobs(&self) -> Result<Vec<DurableLlmJob>, String> {
+    pub async fn recover_interrupted_llm_jobs(&self, current_owner: &str) -> Result<Vec<DurableLlmJob>, String> {
         let now_ms = Utc::now().timestamp_millis();
         self.llm_jobs.update_many(
-            doc! { "status": "running" },
+            doc! { "status": "running", "execution_owner": { "$ne": current_owner } },
             doc! { "$set": {
                 "status": "ambiguous",
                 "error": "Process restarted while provider execution was in progress; provider outcome is unknown and automatic retry is unsafe",
@@ -3616,6 +3618,7 @@ mod tests {
             job_id: "single-test".to_string(),
             status: "completed".to_string(),
             provider: "openai".to_string(),
+            execution_owner: None,
             model: Some("gpt-test".to_string()),
             request: mongodb::bson::doc! { "input": "hello" },
             result: Some(mongodb::bson::doc! { "output": "world" }),
