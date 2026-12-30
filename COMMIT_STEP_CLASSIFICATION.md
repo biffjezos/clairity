@@ -20,6 +20,8 @@ Some commits add unit tests for the feature they exercise. They are classified w
 
 ## Step 1 — MongoDB persistence
 
+**Open items:** No remaining implementation items; live-Mongo persistence/idempotency and crash-recovery verification is tracked under Step 6.
+
 - `6afbf73bda413f07f4cb758836e416d8ffbf367d` — Add durable LLM batch-job storage
 - `9d0effaf3c16b1312698e2d90b1f534152d1ec8e` — Fix mutable batch checkpoint update
 - `73aeee0dfb43462bb6245a166e67205e16f6f5a1` — Simplify initial checkpoint field serialization
@@ -32,6 +34,8 @@ Some commits add unit tests for the feature they exercise. They are classified w
 
 ## Step 2 — Batch lifecycle
 
+**Open items:** Persist fetched provider result payloads durably before per-page processing, so recovery can resume from MongoDB instead of depending on another provider result download.
+
 - `8aa78708fc906f2a06fa85cd9727d795864d1e80` — Preserve ambiguous batch submissions for reconciliation
 - `befdde6c73444b8cd5038ebd36e89b3edd2847e7` — Do not resubmit provider batches on local timeout
 - `9d5cdc4a727736fb76cc900d77ebb6c1876f0d76` — Add durable per-page batch completion checkpoints
@@ -41,10 +45,14 @@ Some commits add unit tests for the feature they exercise. They are classified w
 
 ## Step 3 — Startup recovery
 
+**Open items:** Recover unresolved single-request `llm_jobs` at startup; classify interrupted `running` requests as ambiguous and provide a safe retry/reconciliation path without losing results or duplicating billable provider calls.
+
 - `d68b722ff7a92f9bf00bfbca7b32fd516cf359be` — Restore and checkpoint LLM batch jobs
 - `b371da708e951a8d6eff3662d10fdade7746991a` — Load unresolved durable batch submissions
 
 ## Step 4 — Provider reconciliation
+
+**Open items:** Add a non-advancing/repeated-page guard to Mistral batch inventory, and provide reliable reconciliation for Anthropic batches still in progress (its listing omits correlation metadata, so these currently remain unresolved until results are available).
 
 - `739ae0881ffa7ed800f3dff74bba9d5c7a61c02c` — Add provider batch listing APIs for recovery
 - `f50c0e17374f7cbee1e5020c261f6a6c36ee03be` — Add provider batch listing APIs for recovery
@@ -72,12 +80,16 @@ Some commits add unit tests for the feature they exercise. They are classified w
 
 ## Step 5 — Persistent queue
 
+**Open items:** Persist the crawler frontier itself (queued URLs, priority/seed work and dequeue/lease state) with durable acknowledgement; the current crawl queue is in memory and is only reconstructed approximately from links in stored pages after restart.
+
 - `0d05ce02f13c0ad5c970d20d6724ca29c43b9dbe` — Persist batch payload types
 - `8d1f07a11ffe2129bfb47d0782fd8c1da083c1d1` — Persist and restore pending LLM batch pages
 - `1713ca04a5b7e5cda937014f3ca24f4c8827f424` — Restore durable pending batch buffer
 - `847297e8de2265975fa208749e6733efb6ef35ea` — Prevent recrawling restored pending batch pages
 
 ## Step 6 — Integration tests
+
+**Open items:** Add end-to-end MongoDB/provider-backed crash-and-restart tests covering pre-submit persistence, provider acceptance before ID persistence, interrupted result retrieval, page-write-before-checkpoint, checkpoint-before-cleanup, restart restoration, and duplicate-submission prevention.
 
 **No commit in this branch implements the planned end-to-end crash/restart/retry integration tests.** Unit tests for narrower lifecycle and provider-reconciliation behavior are listed under Steps 2 and 4 above; they do not satisfy Step 6.
 
