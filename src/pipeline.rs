@@ -758,9 +758,11 @@ pub async fn resume_queued_single_llm_jobs(
         let cache_boundary = job.request.get_i64("cache_boundary").ok()
             .filter(|value| *value >= 0).map(|value| value as usize);
 
-        // The atomic queued -> running transition ensures that only one
-        // overlapping process can claim this request for execution.
-        db.mark_llm_job_running(&job.job_id, owner).await?;
+        // Only one overlapping process can claim a queued record. If a
+        // different process won the race, leave the job to that worker.
+        if !db.claim_queued_llm_job(&job.job_id, owner).await? {
+            continue;
+        }
         match backend.analyze(prompt, &document, &analysis_config, cache_boundary).await {
             Ok(result) => {
                 let (parsed, parse_error) = parse_analysis_response(&result.text);
