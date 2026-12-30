@@ -541,6 +541,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn anthropic_does_not_advertise_sync_lookup_or_idempotency() {
+        let backend = AnthropicBackend::new("test".into(), "model".into(), 5);
+        assert_eq!(
+            backend.sync_request_capabilities(),
+            super::super::SyncRequestCapabilities::default()
+        );
+    }
+
+    #[test]
     fn anthropic_usage_sums_fresh_and_cached_tokens_into_prompt_tokens() {
         // Anthropic reports input_tokens as only the *fresh* portion -
         // cache_read/cache_creation are separate, additive counters, not a
