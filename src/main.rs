@@ -176,7 +176,7 @@ async fn restore_persisted_state(state: &SharedState) {
 /// ambiguous because the provider may already have accepted the request.
 async fn recover_single_llm_jobs(state: &SharedState) {
     let Some(db) = &state.db else { return; };
-    match db.recover_interrupted_llm_jobs().await {
+    match db.recover_interrupted_llm_jobs(crate::pipeline::llm_execution_owner_id()).await {
         Ok(jobs) => {
             let queued = jobs.iter().filter(|job| job.status == "queued").count();
             let ambiguous = jobs.iter().filter(|job| job.status == "ambiguous").count();
