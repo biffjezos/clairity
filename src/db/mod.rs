@@ -1515,7 +1515,7 @@ impl Store {
                 doc! { "_id": job_key },
                 doc! { "$setOnInsert": {
                     "status": "submitting",
-                    "pages": pages_bson,
+                    "pages": pages_bson.clone(),
                     "submitted_at_ms": submitted_at.timestamp_millis(),
                     "completed_page_indices": Vec::<i64>::new(),
                     "schema_version": 1_i32,
