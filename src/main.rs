@@ -178,8 +178,28 @@ async fn recover_single_llm_jobs(state: &SharedState) {
     let Some(db) = &state.db else { return; };
     match db.recover_interrupted_llm_jobs(crate::pipeline::llm_execution_owner_id()).await {
         Ok(jobs) => {
-            let queued = jobs.iter().filter(|job| job.status == "queued").count();
             let ambiguous = jobs.iter().filter(|job| job.status == "ambiguous").count();
+            if ambiguous > 0 {
+                if let Some(llm_config) = state.config.llm.as_ref() {
+                    match crate::pipeline::reconcile_ambiguous_single_llm_jobs(db, llm_config).await {
+                        Ok((completed, not_accepted, still_unknown)) => tracing::info!(
+                            "Reconciled ambiguous single-request LLM jobs: {} completed, {} authoritatively not accepted, {} pending/unknown",
+                            completed, not_accepted, still_unknown
+                        ),
+                        Err(e) => tracing::error!("Failed to reconcile ambiguous single-request LLM jobs: {}", e),
+                    }
+                } else {
+                    tracing::warn!("{} ambiguous single-request LLM job(s) remain unknown: no LLM configuration is available", ambiguous);
+                }
+            }
+            let refreshed = match db.load_unresolved_llm_jobs().await {
+                Ok(jobs) => jobs,
+                Err(e) => {
+                    tracing::error!("Failed to reload LLM jobs after reconciliation: {}", e);
+                    jobs
+                }
+            };
+            let queued = refreshed.iter().filter(|job| job.status == "queued").count();
             if !jobs.is_empty() {
                 tracing::warn!(
                     "Recovered {} unresolved single-request LLM job(s): {} queued (not yet submitted), {} ambiguous (provider outcome unknown; not automatically retried)",
