@@ -1,16 +1,12 @@
-//! In-memory buffer for LLM batch-processing mode (see
-//! `Settings.batch_processing_enabled`).
-//!
-//! Mirrors `CrawlQueue`'s own not-persisted-across-restarts tradeoff: pages
-//! waiting to be batched live only in memory - if the process restarts
-//! before a batch fills up and gets submitted, those pages are simply
-//! re-crawled next time (they were never marked stored/indexed), same as
-//! any other in-flight crawl work that gets interrupted.
+//! Runtime buffer for LLM batch-processing mode (see
+//! `Settings.batch_processing_enabled`). Pending pages are checkpointed in
+//! MongoDB by `Store` before they enter this in-memory queue, and restored by
+//! the crawler on startup. Submitted jobs are separately persisted with their
+//! provider IDs and full page payloads.
 //!
 //! `Mutex`-protected throughout, same as `CrawlQueue`: multiple concurrent
 //! crawl workers (however many `Settings.max_concurrent_domains` allows to
-//! run at once) push into the same buffer concurrently, whether they're
-//! going straight to the LLM or into this buffer instead.
+//! run at once) push into the same buffer concurrently.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
