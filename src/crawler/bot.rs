@@ -62,6 +62,16 @@ fn provider_batches_matching_job<'a>(
         .collect()
 }
 
+/// Anthropic's list/retrieve representations do not expose request custom
+/// IDs or caller metadata until a batch ends. Only ended batches have a
+/// results JSONL that can establish ownership; never use timestamps, request
+/// counts, or status alone to associate an in-progress batch with a job.
+fn anthropic_batches_with_results<'a>(
+    provider_batches: &'a [crate::llm::ProviderBatch],
+) -> impl Iterator<Item = &'a crate::llm::ProviderBatch> {
+    provider_batches.iter().filter(|batch| batch.status == "ended")
+}
+
 /// Match a completed Anthropic batch to a durable job using the request
 /// custom IDs embedded at submission. Require the exact job-key prefix and a
 /// numeric page suffix; approximate/prefix-only matches are not safe.
@@ -170,7 +180,7 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
         if matching_batch_ids.is_empty()
             && matches!(backend.backend_type(), crate::llm::BackendType::Anthropic)
         {
-            for batch in provider_batches.iter().filter(|batch| batch.status == "ended") {
+            for batch in anthropic_batches_with_results(&provider_batches) {
                 if !anthropic_result_ids.contains_key(&batch.id) {
                     let ids = match backend.fetch_batch_results(&batch.id).await {
                         Ok(results) => Some(results.into_iter().map(|result| result.custom_id).collect()),
@@ -1707,6 +1717,30 @@ mod batch_reconciliation_tests {
         assert_eq!(id, "batch-1760000000000-18446744073709551615-p00007");
         assert!(id.len() <= 64);
         assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    }
+
+    #[test]
+    fn anthropic_in_progress_batches_are_not_candidates_without_correlation_data() {
+        let mut in_progress = provider_batch("still-running", None);
+        in_progress.created_at = Some(1_760_000_000);
+        in_progress.request_counts = Some(serde_json::json!({
+            "processing": 3,
+            "succeeded": 0,
+            "errored": 0,
+            "canceled": 0,
+            "expired": 0
+        }));
+        in_progress.total_requests = Some(3);
+
+        let mut ended = provider_batch("finished", None);
+        ended.status = "ended".to_string();
+        let batches = vec![in_progress, ended];
+
+        let candidates: Vec<_> = anthropic_batches_with_results(&batches).collect();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, "finished");
+        // The in-progress batch's timestamp and counts are deliberately
+        // irrelevant: neither is a reliable ownership/correlation signal.
     }
 
     #[test]
