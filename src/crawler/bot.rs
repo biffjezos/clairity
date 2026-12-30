@@ -90,6 +90,12 @@ pub async fn run(state: SharedState) {
         Ok(pages) => {
             let restored = pages.len();
             for page in pages {
+                // Startup queue rebuilding can rediscover a page whose LLM
+                // analysis is already durably buffered. Keep it out of the
+                // crawl frontier and let the restored batch entry own it.
+                state.crawl_queue.remove_urls(&[page.url.clone(), page.canonical_url.clone()]);
+                state.crawl_queue.mark_seen(&page.url);
+                state.crawl_queue.mark_seen(&page.canonical_url);
                 state.batch_queue.push(page);
             }
             if restored > 0 {
