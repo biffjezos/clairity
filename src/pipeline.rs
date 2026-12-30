@@ -668,10 +668,15 @@ pub async fn run_analysis_with_store(
     let prompt = prompt_builder.build_prompt(cleaned_document, analysis_config);
     let cache_boundary = enable_prompt_caching.then(|| prompt_builder.cache_boundary(analysis_config));
 
-    // Generate a collision-resistant ID without adding another dependency.
+    // Generate independent, collision-resistant durable job and correlation IDs.
+    // The correlation key is persisted before dispatch; providers are only sent
+    // an idempotency header if a backend later advertises that exact guarantee.
     let mut random_id = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut random_id);
     let job_id = format!("llm-{}", random_id.iter().map(|b| format!("{:02x}", b)).collect::<String>());
+    let mut idempotency_bytes = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut idempotency_bytes);
+    let idempotency_key = format!("clairity-{}", idempotency_bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>());
 
     if let Some(db) = db {
         let request_doc = mongodb::bson::doc! {
@@ -684,7 +689,7 @@ pub async fn run_analysis_with_store(
             "prompt_caching_enabled": enable_prompt_caching,
         };
         db.save_llm_job(&job_id, &format!("{:?}", llm_config.backend_type).to_lowercase(),
-            Some(&llm_config.model), &request_doc).await?;
+            Some(&llm_config.model), &idempotency_key, &request_doc).await?;
         db.mark_llm_job_running(&job_id, llm_execution_owner_id()).await?;
     }
 
@@ -703,6 +708,10 @@ pub async fn run_analysis_with_store(
         }
     };
 
+    if let (Some(db), Some(provider_request_id)) = (db, result.provider_request_id.as_deref()) {
+        db.record_llm_provider_request_id(&job_id, provider_request_id).await?;
+    }
+
     let (parsed, parse_error) = parse_analysis_response(&result.text);
     let outcome = AnalysisOutcome {
         parsed,
@@ -714,6 +723,8 @@ pub async fn run_analysis_with_store(
     if let Some(db) = db {
         let result_doc = mongodb::bson::doc! {
             "raw_response": outcome.raw_response.clone(),
+            "provider_request_id": result.provider_request_id,
+            "idempotency_key": idempotency_key,
             "parsed": mongodb::bson::to_bson(&outcome.parsed)
                 .map_err(|e| format!("Could not serialize durable LLM result: {}", e))?,
             "usage": outcome.usage.map(|usage| mongodb::bson::to_bson(&usage)
@@ -765,9 +776,14 @@ pub async fn resume_queued_single_llm_jobs(
         }
         match backend.analyze(prompt, &document, &analysis_config, cache_boundary).await {
             Ok(result) => {
+                if let Some(provider_request_id) = result.provider_request_id.as_deref() {
+                    db.record_llm_provider_request_id(&job.job_id, provider_request_id).await?;
+                }
                 let (parsed, parse_error) = parse_analysis_response(&result.text);
                 let result_doc = mongodb::bson::doc! {
                     "raw_response": result.text,
+                    "provider_request_id": result.provider_request_id,
+                    "idempotency_key": job.idempotency_key,
                     "parsed": mongodb::bson::to_bson(&parsed)
                         .map_err(|e| format!("Could not serialize recovered LLM result: {}", e))?,
                     "usage": result.usage.map(|usage| mongodb::bson::to_bson(&usage)
