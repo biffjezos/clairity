@@ -849,15 +849,27 @@ pub async fn link_check_forward_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn registry() -> handlebars::Handlebars<'static> {
         let mut templates = handlebars::Handlebars::new();
+    
         templates
             .register_template_string("index", include_str!("../../templates/index.hbs"))
+            .expect("index template should register");
+    
+        templates
             .register_template_string("bot", include_str!("../../templates/bot.hbs"))
-            .expect("template should register");
+            .expect("bot template should register");
+    
         templates
     }
+    // fn registry() -> handlebars::Handlebars<'static> {
+    //     let mut templates = handlebars::Handlebars::new();
+    //     templates
+    //         .register_template_string("index", include_str!("../../templates/index.hbs"))
+    //         .register_template_string("bot", include_str!("../../templates/bot.hbs"))
+    //         .expect("template should register");
+    //     templates
+    // }
 
     fn render(page: &UiPageData) -> String {
         let context = RenderContext {
