@@ -30,7 +30,10 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `56fd919f888626494bd93826e08d45834ac1aa03` — Add durable lifecycle handling to the shared synchronous analysis pipeline
 - `f806ac4f0c13ba9351d9e7cf6bb9b203fe809207` — Persist API single-request LLM analyses
 - `cbe07bf1e9edda9a7b1b34ea513453d38d3d6626` — Persist crawler synchronous LLM analyses
-- TODO — Verify MongoDB persistence, idempotency, indexes, and compatibility against a live MongoDB instance, including crash/restart behavior (end-to-end coverage is tracked under Step 6).
+- TODO — Verify durable job and batch records against a live MongoDB instance.
+- TODO — Verify idempotent inserts, updates, and page checkpoints against MongoDB.
+- TODO — Verify required indexes are created and usable against MongoDB.
+- TODO — Verify compatibility with existing and legacy MongoDB records.
 
 ## Step 2 — Batch lifecycle
 
@@ -41,14 +44,18 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `6d8ee846e4ff81325d0ae883a4c0fa148665f05a` — Track completed page indices in in-flight batches
 - `ffd332bd2c86c4dee124520d71d66582e0b199ab` — Checkpoint each completed batch page
 - `1825a8af99f91cf762713d6c6dc81e068f6f579c` — Update in-flight batch tests for page checkpoints
-- TODO — Persist fetched provider result payloads durably before per-page processing, so recovery can resume from MongoDB instead of depending on another provider result download.
+- TODO — Persist fetched provider result payloads in MongoDB before per-page processing.
+- TODO — Resume page processing from persisted provider result payloads without downloading the results again.
 
 ## Step 3 — Startup recovery
 
 
 - `d68b722ff7a92f9bf00bfbca7b32fd516cf359be` — Restore and checkpoint LLM batch jobs
 - `b371da708e951a8d6eff3662d10fdade7746991a` — Load unresolved durable batch submissions
-- TODO — Recover unresolved single-request `llm_jobs` at startup; classify interrupted `running` requests as ambiguous and provide a safe retry/reconciliation path without losing results or duplicating billable provider calls.
+- TODO — Load unresolved single-request `llm_jobs` during startup recovery.
+- TODO — Classify single-request jobs left in `running` state after a restart as ambiguous.
+- TODO — Reconcile or safely retry ambiguous single-request jobs without losing completed results.
+- TODO — Prevent duplicate billable provider submissions when retrying ambiguous single-request jobs.
 
 ## Step 4 — Provider reconciliation
 
@@ -76,7 +83,8 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `95cca506f16627533d37ee94dc2c0d777b1ce2c1` — Test exact-match provider batch reconciliation
 - `c29132572f16e9bb0888b763e68396ae3f322e7b` — Surface unresolved batch reconciliation in admin events
 - `33bbafb41c186883cf428bdfe61a477c92c0bb21` — Clarify provider batch correlation capabilities
-- TODO — Add a non-advancing/repeated-page guard to Mistral batch inventory, and provide reliable reconciliation for Anthropic batches still in progress (its listing omits correlation metadata, so these currently remain unresolved until results are available).
+- TODO — Detect repeated or non-advancing cursors while paginating Mistral batch inventory.
+- TODO — Reconcile in-progress Anthropic batches even when provider listings omit correlation metadata.
 
 ## Step 5 — Persistent queue
 
@@ -85,11 +93,21 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `8d1f07a11ffe2129bfb47d0782fd8c1da083c1d1` — Persist and restore pending LLM batch pages
 - `1713ca04a5b7e5cda937014f3ca24f4c8827f424` — Restore durable pending batch buffer
 - `847297e8de2265975fa208749e6733efb6ef35ea` — Prevent recrawling restored pending batch pages
-- TODO — Persist the crawler frontier itself (queued URLs, priority/seed work and dequeue/lease state) with durable acknowledgement; the current crawl queue is in memory and is only reconstructed approximately from links in stored pages after restart.
+- TODO — Persist queued crawler URLs as durable frontier records.
+- TODO — Persist priority and seed work in the crawler frontier.
+- TODO — Persist dequeue and lease state so work is not lost or processed concurrently after restart.
+- TODO — Acknowledge crawler queue changes durably before treating work as completed.
 
 ## Step 6 — Integration tests
 
-- TODO — Add end-to-end MongoDB/provider-backed crash-and-restart tests covering pre-submit persistence, provider acceptance before ID persistence, interrupted result retrieval, page-write-before-checkpoint, checkpoint-before-cleanup, restart restoration, and duplicate-submission prevention.
+- TODO — Test a crash after job persistence but before provider submission.
+- TODO — Test provider acceptance followed by a crash before the provider job ID is persisted.
+- TODO — Test interrupted provider result retrieval and recovery after restart.
+- TODO — Test a crash after a page result is written but before its completion checkpoint is saved.
+- TODO — Test a crash after a completion checkpoint is saved but before batch cleanup finishes.
+- TODO — Test restoration of pending and in-flight work after process restart.
+- TODO — Test that retries and reconciliation do not create duplicate provider submissions.
+- TODO — Test that completed provider results are eventually persisted and are not lost across restart.
 
 
 **No commit in this branch implements the planned end-to-end crash/restart/retry integration tests.** Unit tests for narrower lifecycle and provider-reconciliation behavior are listed under Steps 2 and 4 above; they do not satisfy Step 6.
