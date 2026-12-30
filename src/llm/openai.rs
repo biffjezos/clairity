@@ -883,6 +883,100 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn openai_metadata_lookup_recovers_unique_stored_completion() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = socket.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..n]);
+            assert!(request.starts_with("GET /v1/chat/completions?"));
+            assert!(request.contains("metadata%5Bclairity_job_id%5D=llm-job-123"));
+            assert!(request.contains("model=model"));
+            let body = serde_json::json!({
+                "data": [{
+                    "id": "chatcmpl_recovered",
+                    "metadata": {"clairity_job_id": "llm-job-123"},
+                    "choices": [{"message": {"content": "metadata recovered answer"}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 9}
+                }],
+                "has_more": false
+            }).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\\r\\ncontent-type: application/json\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}",
+                body.len(), body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let backend = OpenAiBackend::with_base_url(
+            BackendType::OpenAI,
+            "test".into(),
+            "model".into(),
+            5,
+            format!("http://{}/v1/chat/completions", address),
+        );
+        let result = backend.lookup_sync_request(super::super::SyncRequestLookupQuery {
+            provider_request_id: None,
+            clairity_job_id: Some("llm-job-123"),
+            idempotency_key: None,
+        }).await.unwrap();
+        match result {
+            super::super::SyncRequestLookup::Completed(result) => {
+                assert_eq!(result.text, "metadata recovered answer");
+                assert_eq!(result.provider_request_id.as_deref(), Some("chatcmpl_recovered"));
+                assert_eq!(result.usage.unwrap().prompt_tokens, 20);
+            }
+            _ => panic!("expected unique metadata-matched completion"),
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn openai_metadata_lookup_keeps_multiple_matches_unknown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let completion = |id: &str| serde_json::json!({
+                "id": id,
+                "metadata": {"clairity_job_id": "llm-job-duplicate"},
+                "choices": [{"message": {"content": "not safe to select"}}]
+            });
+            let body = serde_json::json!({
+                "data": [
+                    completion("chatcmpl_first"),
+                    completion("chatcmpl_second")
+                ],
+                "has_more": false
+            }).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\\r\\ncontent-type: application/json\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}",
+                body.len(), body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let backend = OpenAiBackend::with_base_url(
+            BackendType::OpenAI,
+            "test".into(),
+            "model".into(),
+            5,
+            format!("http://{}/v1/chat/completions", address),
+        );
+        let result = backend.lookup_sync_request(super::super::SyncRequestLookupQuery {
+            provider_request_id: None,
+            clairity_job_id: Some("llm-job-duplicate"),
+            idempotency_key: None,
+        }).await.unwrap();
+        assert!(matches!(result, super::super::SyncRequestLookup::Unknown));
+        server.await.unwrap();
+    }
+
     #[test]
     fn openai_usage_converts_into_token_usage_with_cached_tokens() {
         let usage = OpenAiUsage {
