@@ -157,6 +157,9 @@ pub struct TokenUsage {
 pub struct AnalyzeResult {
     pub text: String,
     pub usage: Option<TokenUsage>,
+    /// Provider completion/message identifier, when the provider returns one.
+    /// This is not assumed to be retrievable unless the backend advertises it.
+    pub provider_request_id: Option<String>,
 }
 
 /// Provider guarantees available for recovering an interrupted synchronous request.
