@@ -234,6 +234,20 @@ pub trait LlmBackend: Send + Sync {
         cache_boundary: Option<usize>,
     ) -> Result<AnalyzeResult, LlmError>;
 
+    /// Analyze while attaching provider-visible correlation metadata when supported.
+    /// The default preserves existing backend behavior.
+    async fn analyze_with_metadata(
+        &self,
+        prompt: &str,
+        document: &Document,
+        config: &AnalysisConfig,
+        cache_boundary: Option<usize>,
+        metadata: Option<&serde_json::Value>,
+    ) -> Result<AnalyzeResult, LlmError> {
+        let _ = metadata;
+        self.analyze(prompt, document, config, cache_boundary).await
+    }
+
     /// Report only synchronous-request recovery guarantees verified for this
     /// provider integration. The conservative default advertises no support.
     fn sync_request_capabilities(&self) -> SyncRequestCapabilities {
