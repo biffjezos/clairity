@@ -666,6 +666,10 @@ mod tests {
             prompt_cache_key: None,
             store: Some(true),
         };
+        assert_eq!(
+            serde_json::to_value(&openai).unwrap().get("store"),
+            Some(&serde_json::Value::Bool(true))
+        );
         let mistral = OpenAiRequest {
             store: None,
             ..openai
