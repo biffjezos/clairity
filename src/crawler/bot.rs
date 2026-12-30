@@ -1308,26 +1308,11 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
         }
     }
 
-    // A batch that's been outstanding too long gets its pages requeued for
-    // a normal crawl retry rather than waiting on it indefinitely.
-    for batch in state
-        .batch_queue
-        .take_matching(|b| chrono::Utc::now() - b.submitted_at > timeout)
-    {
-        if let Err(e) = db.delete_batch_job(&batch.job_key).await {
-            tracing::error!("Failed to delete timed-out batch record {}: {}", batch.job_key, e);
-            state.batch_queue.record_in_flight(batch);
-            continue;
-        }
-        requeue_batch(
-            state,
-            batch.pages,
-            &format!(
-                "in-flight batch job timed out after {}h (no result from LLM backend)",
-                settings.batch_timeout_hours
-            ),
-        );
-    }
+    // Do not expire/requeue provider-accepted jobs based on a local clock.
+    // A slow provider or a temporary polling outage is not proof that the
+    // remote job stopped. Deleting its durable record and resubmitting pages
+    // could create a second billable batch while the original is still running.
+    // Only a provider-reported terminal failure above is safe to requeue.
 }
 
 /// Submit one full/timed-out batch to the active LLM backend. `reason` is
