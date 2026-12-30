@@ -369,11 +369,12 @@ impl LlmBackend for OpenAiBackend {
     async fn list_batches(&self) -> Result<Vec<super::ProviderBatch>, LlmError> {
         let mut batches = Vec::new();
         let mut after: Option<String> = None;
+        let mut mistral_page = 0usize;
         loop {
             let mut url = reqwest::Url::parse(&self.batch_jobs_url())
                 .map_err(|e| LlmError::api(e.to_string()))?;
             if self.backend_type == BackendType::Mistral {
-                url.query_pairs_mut().append_pair("page", "0").append_pair("page_size", "100").append_pair("order_by", "-created");
+                url.query_pairs_mut().append_pair("page", &mistral_page.to_string()).append_pair("page_size", "100").append_pair("order_by", "-created");
             } else {
                 url.query_pairs_mut().append_pair("limit", "100");
                 if let Some(cursor) = &after {
@@ -410,7 +411,15 @@ impl LlmBackend for OpenAiBackend {
                     total_requests,
                 });
             }
-            if self.backend_type == BackendType::Mistral || !parsed.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false) || count == 0 {
+            if count == 0 {
+                break;
+            }
+            if self.backend_type == BackendType::Mistral {
+                if count < 100 { break; }
+                mistral_page += 1;
+                continue;
+            }
+            if !parsed.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false) {
                 break;
             }
             after = parsed.get("last_id").and_then(|v| v.as_str()).map(str::to_string);
