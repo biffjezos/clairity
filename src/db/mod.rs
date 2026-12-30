@@ -1575,6 +1575,25 @@ impl Store {
         Ok(())
     }
 
+    /// Preserve a submitted batch as ambiguous when polling/result retrieval
+    /// is interrupted. A provider may still be processing or may have completed;
+    /// never turn that state into a failed job that can be blindly resubmitted.
+    pub async fn mark_llm_job_ambiguous(&self, job_id: &str, reason: &str) -> Result<(), String> {
+        let update = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": "running" },
+            doc! { "$set": {
+                "status": "ambiguous",
+                "error": reason,
+                "reconciliation_outcome": "still_unknown",
+                "updated_at_ms": Utc::now().timestamp_millis(),
+            }},
+        ).await.map_err(|e| format!("Failed to preserve ambiguous LLM job {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!("Cannot mark LLM job {} ambiguous: it is not running", job_id));
+        }
+        Ok(())
+    }
+
     /// Persist the provider batch ID before polling. The ID is immutable so a
     /// retry/reconciliation cannot silently switch a durable job to another batch.
     pub async fn record_llm_provider_batch_id(
