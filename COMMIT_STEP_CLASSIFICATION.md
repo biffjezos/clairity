@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `5236d7a77263337aa040bba45e84c523327440de`
+**Latest classified commit:** `7b7ad68f8e0081deaa0d69e20390c9ebff6f4aa3`
 
 ## How to read this classification
 
@@ -73,7 +73,9 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `da1ef5919542cfcfcd3fa80b3945dd9f04f7e360` — Test unsupported Mistral and idempotency lookup paths
 - `a622a2720beb685dc0ce076f656bcb2b92c18cda` — Test Anthropic message lookup is unsupported
 - `5236d7a77263337aa040bba45e84c523327440de` — Assert stored completion is enabled only for OpenAI
-- TODO — Persist the stable idempotency key and any provider request identifier before or as part of dispatch, so recovery has the identifiers needed for reconciliation.
+- `3f33b266d497b06751e721c60a0b8d1a0736902c` — Persist stable synchronous request correlation and provider-ID fields
+- `1cad18a42c7548bb432698e2c03036efe86a1207` — Persist provider request IDs before completing durable analyses
+- `7b7ad68f8e0081deaa0d69e20390c9ebff6f4aa3` — Test durable synchronous recovery identifier serialization
 - TODO — Reconcile ambiguous jobs against provider state at startup and during recovery, recording verified completed, not-accepted, and still-unknown outcomes without blindly resubmitting.
 - TODO — Add a provider-supported idempotency or result-lookup mechanism for synchronous requests so ambiguous jobs can be reconciled without duplicate billing.
 - TODO — Add an explicit operator resolution path for ambiguous jobs when the provider cannot establish whether a request completed.
