@@ -10,38 +10,18 @@ use crate::models::{AnalysisConfig, Document};
 
 use super::{AnalyzeResult, BackendType, BatchRequest, BatchResult, BatchStatus, LlmBackend, LlmError};
 
-/// OpenAI API request body.
 #[derive(Debug, Serialize)]
 struct OpenAiRequest {
-    /// The model to use (e.g., "gpt-4").
     model: String,
-    /// The messages in the conversation.
     messages: Vec<OpenAiMessage>,
-    /// Maximum tokens to generate.
     #[serde(default = "default_max_tokens")]
-    max_tokens: u32,
-    /// Mistral-only: a stable key that groups requests sharing a prompt
-    /// prefix into the same cache scope (cache hits billed at 10% of input
-    /// price - see Mistral's prompt-caching docs). OpenAI has no equivalent
-    /// field - its own caching is fully automatic, keyed off the prompt
-    /// content itself. `None` (omitted from the request) unless
-    /// `Settings.llm_prompt_caching_enabled` is on and this is a Mistral
-    /// request - see `OpenAiBackend::analyze`.
+    "max_completion_tokens": 4096,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
 }
 
-/// Fixed cache-scope key sent as Mistral's `prompt_cache_key` - every
-/// analysis call shares the same schema+instructions prefix under a given
-/// `document_types`/near-duplicate-detection config, so grouping them all
-/// under one constant key (rather than a per-page or per-session one)
-/// maximizes cache hits instead of fragmenting them.
 pub(crate) const MISTRAL_PROMPT_CACHE_KEY: &str = "clairity-analysis";
 
-/// What to send as `OpenAiRequest.prompt_cache_key` (or a batch request's
-/// equivalent `body.prompt_cache_key`) for a given backend/caching state -
-/// only Mistral has this field, and only when caching was actually
-/// requested for this prompt.
 fn mistral_prompt_cache_key(backend_type: BackendType, cache_boundary: Option<usize>) -> Option<String> {
     (backend_type == BackendType::Mistral && cache_boundary.is_some())
         .then(|| MISTRAL_PROMPT_CACHE_KEY.to_string())
@@ -51,29 +31,19 @@ fn default_max_tokens() -> u32 {
     4096
 }
 
-/// A message in the OpenAI API.
 #[derive(Debug, Serialize)]
 struct OpenAiMessage {
-    /// The role of the message ("user", "assistant", or "system").
     role: String,
-    /// The content of the message.
     content: String,
 }
 
-/// OpenAI API response.
 #[derive(Debug, Deserialize)]
 struct OpenAiResponse {
-    /// List of choices.
     choices: Vec<OpenAiChoice>,
     #[serde(default)]
     usage: Option<OpenAiUsage>,
 }
 
-/// Shared by OpenAI's and Mistral's chat completions response shape.
-/// `prompt_tokens_details.cached_tokens` is only ever nonzero when
-/// `Settings.llm_prompt_caching_enabled` was on for this call and it hit
-/// the cache (Mistral: an explicit `prompt_cache_key` match; OpenAI: its
-/// own automatic prefix match).
 #[derive(Debug, Deserialize)]
 struct OpenAiUsage {
     prompt_tokens: u64,
@@ -98,24 +68,17 @@ impl From<OpenAiUsage> for super::TokenUsage {
     }
 }
 
-/// A single choice in the OpenAI API response.
 #[derive(Debug, Deserialize)]
 struct OpenAiChoice {
-    /// The message content.
     message: OpenAiMessageResponse,
 }
 
 /// The message in the response.
 #[derive(Debug, Deserialize)]
 struct OpenAiMessageResponse {
-    /// The content of the message.
     content: String,
 }
 
-/// Backend for any OpenAI-compatible chat completions API - OpenAI itself,
-/// and Mistral, whose API mirrors the same request/response shape closely
-/// enough to share this implementation rather than duplicate it (see
-/// `with_base_url` and `create_backend`).
 pub struct OpenAiBackend {
     client: Client,
     backend_type: BackendType,
@@ -126,7 +89,6 @@ pub struct OpenAiBackend {
 }
 
 impl OpenAiBackend {
-    /// Create a new OpenAI backend.
     pub fn new(api_key: String, model: String, timeout_secs: u64) -> Self {
         Self::with_base_url(
             BackendType::OpenAI,
@@ -137,10 +99,6 @@ impl OpenAiBackend {
         )
     }
 
-    /// Create a backend for an OpenAI-compatible API at a different URL
-    /// (e.g. Mistral). `backend_type` is what `backend_type()` reports back
-    /// - it doesn't change request/response handling, which is identical
-    /// across OpenAI-compatible providers.
     pub fn with_base_url(
         backend_type: BackendType,
         api_key: String,
@@ -158,8 +116,6 @@ impl OpenAiBackend {
         }
     }
 
-    /// Where to upload a batch's input file - OpenAI and Mistral both use a
-    /// generic Files API at their respective API roots.
     fn files_url(&self) -> String {
         match self.backend_type {
             BackendType::Mistral => "https://api.mistral.ai/v1/files".to_string(),
@@ -167,8 +123,6 @@ impl OpenAiBackend {
         }
     }
 
-    /// Where to create/list batch jobs - the one part of this that isn't
-    /// shared: OpenAI calls this `/v1/batches`, Mistral `/v1/batch/jobs`.
     fn batch_jobs_url(&self) -> String {
         match self.backend_type {
             BackendType::Mistral => "https://api.mistral.ai/v1/batch/jobs".to_string(),
@@ -184,8 +138,6 @@ impl OpenAiBackend {
         format!("{}/{}/content", self.files_url(), file_id)
     }
 
-    /// Upload a batch's request file (one JSON object per line) and return
-    /// its file ID, for use as `submit_batch`'s first step.
     async fn upload_batch_file(&self, jsonl: String) -> Result<String, LlmError> {
         let part = reqwest::multipart::Part::bytes(jsonl.into_bytes())
             .file_name("batch.jsonl")
@@ -232,11 +184,6 @@ impl LlmBackend for OpenAiBackend {
         prompt: &str,
         _document: &Document,
         _config: &AnalysisConfig,
-        // OpenAI caches matching prompt prefixes fully automatically (no
-        // request-level opt-in) once a prompt is long enough - this backend
-        // ignores the boundary itself for OpenAI, unlike Anthropic's
-        // explicit `cache_control`. Mistral, however, has its own explicit
-        // `prompt_cache_key` field - see `MISTRAL_PROMPT_CACHE_KEY`.
         cache_boundary: Option<usize>,
     ) -> Result<AnalyzeResult, LlmError> {
         let request = OpenAiRequest {
@@ -266,7 +213,6 @@ impl LlmBackend for OpenAiBackend {
         let body = response.text().await
             .map_err(|e| LlmError::api(format!("Failed to read response body: {}", e)))?;
 
-        // If the response is not successful, return the error message
         if !status.is_success() {
             return Err(LlmError::api(format!(
                 "{:?} API returned error (HTTP {}): {}",
@@ -308,9 +254,6 @@ impl LlmBackend for OpenAiBackend {
             )));
         }
 
-        // One JSON object per line, each a full chat-completions request
-        // body addressed back to its page via `custom_id` - the shape both
-        // OpenAI's and Mistral's batch file formats expect.
         let mut jsonl = String::new();
         for r in requests {
             let mut body = serde_json::json!({
@@ -405,9 +348,6 @@ impl LlmBackend for OpenAiBackend {
             "failed" | "expired" | "cancelled" | "FAILED" | "TIMEOUT_EXCEEDED" | "CANCELLED" => {
                 BatchStatus::Failed(format!("Batch job status: {}", job_status))
             }
-            // An unrecognized status is more likely a provider-side value
-            // we haven't seen than a hard failure - keep waiting rather
-            // than giving up on the batch.
             _ => BatchStatus::Pending,
         })
     }
@@ -467,8 +407,6 @@ impl LlmBackend for OpenAiBackend {
             )));
         }
 
-        // One JSON object per line - one bad line is skipped rather than
-        // failing the whole batch, same reasoning as the Anthropic backend.
         let mut results = Vec::new();
         for line in text.lines() {
             let line = line.trim();
@@ -551,7 +489,6 @@ mod tests {
 
     #[test]
     fn mistral_prompt_cache_key_is_none_for_openai_even_with_caching_requested() {
-        // OpenAI has no such field - its caching is fully automatic.
         assert_eq!(mistral_prompt_cache_key(BackendType::OpenAI, Some(42)), None);
     }
 }
