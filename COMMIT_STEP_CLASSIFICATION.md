@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `4cbbb02b38199fbda2a933ab08d580714f5adcc7`
+**Latest classified commit:** `5236d7a77263337aa040bba45e84c523327440de`
 
 ## How to read this classification
 
@@ -65,7 +65,14 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `347f45f954e39e35c33aa4d01f2dfbf43285d20c` — Add atomic claim for queued single LLM recovery
 - `34c6ccf3928b770c1baa7956957e323eda9da4be` — Use exclusive claims for queued LLM recovery
 - `4cbbb02b38199fbda2a933ab08d580714f5adcc7` — Define synchronous request recovery capability contract
-- TODO — Implement and verify the supported idempotency or lookup behavior separately for each configured provider; do not assume cross-provider semantics.
+- `db13a770fa387caf69673ef760a04bcb8c7754d6` — Expose provider request identifiers from synchronous responses
+- `1c12f660cd807ef6e635ca58abd68084a3ccb6dc` — Implement OpenAI stored completion lookup
+- `306d8208ec1f568e9d86a4ebfc3cce73269edf41` — Declare Anthropic synchronous recovery unsupported
+- `2a6f72808c7cc0749fbe5cc74d9ea47a10d2f5ae` — Test provider-specific synchronous recovery behavior
+- `c217b36d952e52aa15434ca0278069c1a38285ea` — Remove redundant test backend construction
+- `da1ef5919542cfcfcd3fa80b3945dd9f04f7e360` — Test unsupported Mistral and idempotency lookup paths
+- `a622a2720beb685dc0ce076f656bcb2b92c18cda` — Test Anthropic message lookup is unsupported
+- `5236d7a77263337aa040bba45e84c523327440de` — Assert stored completion is enabled only for OpenAI
 - TODO — Persist the stable idempotency key and any provider request identifier before or as part of dispatch, so recovery has the identifiers needed for reconciliation.
 - TODO — Reconcile ambiguous jobs against provider state at startup and during recovery, recording verified completed, not-accepted, and still-unknown outcomes without blindly resubmitting.
 - TODO — Add a provider-supported idempotency or result-lookup mechanism for synchronous requests so ambiguous jobs can be reconciled without duplicate billing.
