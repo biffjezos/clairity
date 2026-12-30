@@ -853,20 +853,15 @@ pub async fn reconcile_ambiguous_single_llm_jobs(
             continue;
         }
 
-        let lookup = if capabilities.lookup_by_request_id {
-            match job.provider_request_id.as_deref() {
-                Some(provider_request_id) if !provider_request_id.trim().is_empty() => {
-                    backend.lookup_sync_request(crate::llm::SyncRequestLookupQuery {
-                        provider_request_id: Some(provider_request_id),
-                        idempotency_key: None,
-                    }).await
-                }
-                _ => {
-                    db.record_llm_reconciliation_outcome(&job.job_id, "still_unknown").await?;
-                    still_unknown += 1;
-                    continue;
-                }
-            }
+        let provider_request_id = job.provider_request_id.as_deref()
+            .filter(|id| !id.trim().is_empty());
+        let lookup = if (provider_request_id.is_some() && capabilities.lookup_by_request_id)
+            || capabilities.lookup_by_metadata {
+            backend.lookup_sync_request(crate::llm::SyncRequestLookupQuery {
+                provider_request_id,
+                clairity_job_id: capabilities.lookup_by_metadata.then_some(job.job_id.as_str()),
+                idempotency_key: None,
+            }).await
         } else {
             db.record_llm_reconciliation_outcome(&job.job_id, "still_unknown").await?;
             still_unknown += 1;
