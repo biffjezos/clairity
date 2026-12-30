@@ -46,6 +46,76 @@ const LINK_ONLY_REVISIT_CAP: usize = 20;
 ///
 /// No-op if `CRAWLER_ENABLED` is not set, or if no database is configured
 /// (there would be nowhere to store results).
+/// Recover provider-accepted submissions whose IDs were lost before MongoDB
+/// could be updated. OpenAI and Mistral expose batch metadata in list APIs;
+/// Anthropic currently does not, so its ambiguous submissions remain safely
+/// quarantined rather than being guessed or resubmitted.
+async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
+    let unresolved = match db.load_unresolved_batch_job_keys().await {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::error!("Failed to load unresolved LLM batch jobs: {}", e);
+            return;
+        }
+    };
+    if unresolved.is_empty() {
+        return;
+    }
+
+    let Some(llm_config) = state.config.llm_index.as_ref().or(state.config.llm.as_ref()) else {
+        tracing::warn!("{} unresolved LLM batch job(s) cannot be reconciled: no LLM backend configured", unresolved.len());
+        return;
+    };
+    let backend = match crate::llm::create_backend(llm_config).await {
+        Ok(backend) => backend,
+        Err(e) => {
+            tracing::warn!("Could not create LLM backend for batch reconciliation: {}", e);
+            return;
+        }
+    };
+    let provider_batches = match backend.list_batches().await {
+        Ok(batches) => batches,
+        Err(e) => {
+            tracing::warn!("Could not list provider batches for reconciliation: {}", e);
+            return;
+        }
+    };
+
+    for job_key in unresolved {
+        let matches: Vec<_> = provider_batches.iter().filter(|batch| {
+            batch.metadata.as_ref()
+                .and_then(|metadata| metadata.get("clairity_job_key"))
+                .and_then(serde_json::Value::as_str)
+                == Some(job_key.as_str())
+        }).collect();
+
+        match matches.as_slice() {
+            [batch] => {
+                match db.mark_batch_job_submitted(&job_key, &batch.id).await {
+                    Ok(()) => {
+                        tracing::warn!("Reconciled durable batch job {} to provider batch {}", job_key, batch.id);
+                        state.events.push(
+                            "(batch)",
+                            "reconciled provider batch",
+                            Some(format!("{} -> {}", job_key, batch.id)),
+                        );
+                    }
+                    Err(e) => tracing::error!("Provider batch {} matched {}, but MongoDB update failed: {}", batch.id, job_key, e),
+                }
+            }
+            [] => tracing::warn!(
+                "Durable batch job {} remains unresolved: provider listing contained no matching correlation metadata",
+                job_key
+            ),
+            _ => tracing::error!(
+                "Durable batch job {} has {} provider matches; refusing ambiguous reconciliation",
+                job_key,
+                matches.len()
+            ),
+        }
+    }
+}
+
 pub async fn run(state: SharedState) {
     if !state.config.crawler.enabled {
         tracing::info!("Crawler bot disabled (CRAWLER_ENABLED not set)");
@@ -69,6 +139,10 @@ pub async fn run(state: SharedState) {
         ),
         Err(e) => tracing::warn!("Startup queue rebuild failed: {}", e),
     }
+
+    // First attach provider IDs to any accepted submissions whose create
+    // response was lost, then restore all known submitted jobs into memory.
+    reconcile_unresolved_batch_jobs(&state, &db).await;
 
     match db.load_submitted_batch_jobs().await {
         Ok(jobs) => {
@@ -1317,7 +1391,8 @@ async fn submit_pending_batch(
         Some(format!("{} pages, {}", pages.len(), reason)),
     );
 
-    match backend.submit_batch(&requests).await {
+    let correlation_metadata = serde_json::json!({ "clairity_job_key": job_key });
+    match backend.submit_batch_with_metadata(&requests, &correlation_metadata).await {
         Ok(batch_id) => {
             state.events.push(
                 "(batch)",
