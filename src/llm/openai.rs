@@ -352,6 +352,59 @@ impl LlmBackend for OpenAiBackend {
         })
     }
 
+    async fn list_batches(&self) -> Result<Vec<super::ProviderBatch>, LlmError> {
+        let mut batches = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let mut url = reqwest::Url::parse(&self.batch_jobs_url())
+                .map_err(|e| LlmError::api(e.to_string()))?;
+            if self.backend_type == BackendType::Mistral {
+                url.query_pairs_mut().append_pair("page", "0").append_pair("page_size", "100").append_pair("order_by", "-created");
+            } else {
+                url.query_pairs_mut().append_pair("limit", "100");
+                if let Some(cursor) = &after {
+                    url.query_pairs_mut().append_pair("after", cursor);
+                }
+            }
+            let response = tokio::time::timeout(
+                self.timeout,
+                self.client.get(url).header("Authorization", format!("Bearer {}", self.api_key)).send(),
+            ).await.map_err(|_| LlmError::timeout(self.timeout.as_secs()))?
+              .map_err(|e| LlmError::api(e.to_string()))?;
+            let status = response.status();
+            let body = response.text().await.map_err(|e| LlmError::api(e.to_string()))?;
+            if !status.is_success() {
+                return Err(LlmError::api(format!("{:?} batch listing returned HTTP {}: {}", self.backend_type, status, body)));
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| LlmError::parse(e.to_string()))?;
+            let data = parsed.get("data").and_then(|v| v.as_array())
+                .ok_or_else(|| LlmError::parse("Batch listing response has no data array"))?;
+            let count = data.len();
+            for item in data {
+                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                if id.is_empty() { continue; }
+                let created_at = item.get("created_at").and_then(|v| v.as_i64());
+                let total_requests = item.get("request_counts").and_then(|v| v.get("total")).and_then(|v| v.as_u64()).map(|n| n as usize)
+                    .or_else(|| item.get("total_requests").and_then(|v| v.as_u64()).map(|n| n as usize));
+                batches.push(super::ProviderBatch {
+                    id: id.to_string(),
+                    status: item.get("status").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    created_at,
+                    model: item.get("model").and_then(|v| v.as_str()).map(str::to_string),
+                    metadata: item.get("metadata").cloned(),
+                    request_counts: item.get("request_counts").cloned(),
+                    total_requests,
+                });
+            }
+            if self.backend_type == BackendType::Mistral || !parsed.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false) || count == 0 {
+                break;
+            }
+            after = parsed.get("last_id").and_then(|v| v.as_str()).map(str::to_string);
+            if after.is_none() { break; }
+        }
+        Ok(batches)
+    }
+
     async fn fetch_batch_results(&self, batch_id: &str) -> Result<Vec<BatchResult>, LlmError> {
         let response = tokio::time::timeout(
             self.timeout,
