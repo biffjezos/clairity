@@ -289,6 +289,9 @@ pub struct DurableLlmJob {
     /// Provider completion/message ID, persisted as soon as the response arrives.
     #[serde(default)]
     pub provider_request_id: Option<String>,
+    /// Provider batch ID for durable Anthropic/Mistral single-request dispatch.
+    #[serde(default)]
+    pub provider_batch_id: Option<String>,
     /// Last authoritative/inconclusive provider reconciliation classification.
     #[serde(default)]
     pub reconciliation_outcome: Option<String>,
@@ -1566,6 +1569,40 @@ impl Store {
         if update.matched_count == 0 {
             return Err(format!(
                 "Cannot persist provider request ID for {}: job is missing, not running, or already has a different provider ID",
+                job_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// Persist the provider batch ID before polling. The ID is immutable so a
+    /// retry/reconciliation cannot silently switch a durable job to another batch.
+    pub async fn record_llm_provider_batch_id(
+        &self,
+        job_id: &str,
+        batch_id: &str,
+    ) -> Result<(), String> {
+        if batch_id.trim().is_empty() {
+            return Err("Cannot persist an empty provider batch ID".to_string());
+        }
+        let update = self.llm_jobs.update_one(
+            doc! {
+                "_id": job_id,
+                "status": { "$in": ["running", "ambiguous"] },
+                "$or": [
+                    { "provider_batch_id": { "$exists": false } },
+                    { "provider_batch_id": mongodb::bson::Bson::Null },
+                    { "provider_batch_id": batch_id },
+                ],
+            },
+            doc! { "$set": {
+                "provider_batch_id": batch_id,
+                "updated_at_ms": Utc::now().timestamp_millis(),
+            }},
+        ).await.map_err(|e| format!("Failed to persist provider batch ID for {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!(
+                "Cannot persist provider batch ID for {}: job is missing, not active, or already has a different batch ID",
                 job_id
             ));
         }
