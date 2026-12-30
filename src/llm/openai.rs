@@ -22,6 +22,9 @@ struct OpenAiRequest {
     /// OpenAI-compatible endpoint does not advertise this storage contract.
     #[serde(skip_serializing_if = "Option::is_none")]
     store: Option<bool>,
+    /// Provider-visible correlation metadata, supported for OpenAI stored completions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<serde_json::Value>,
 }
 
 pub(crate) const MISTRAL_PROMPT_CACHE_KEY: &str = "clairity-analysis";
@@ -144,6 +147,63 @@ impl OpenAiBackend {
         format!("{}/{}/content", self.files_url(), file_id)
     }
 
+    async fn analyze_request(
+        &self,
+        prompt: &str,
+        cache_boundary: Option<usize>,
+        metadata: Option<&serde_json::Value>,
+    ) -> Result<AnalyzeResult, LlmError> {
+        let request = OpenAiRequest {
+            model: self.model.clone(),
+            messages: vec![OpenAiMessage {
+                role: "user".to_string(),
+                content: prompt.to_string(),
+            }],
+            max_completion_tokens: 4096,
+            prompt_cache_key: mistral_prompt_cache_key(self.backend_type, cache_boundary),
+            store: (self.backend_type == BackendType::OpenAI).then_some(true),
+            metadata: (self.backend_type == BackendType::OpenAI)
+                .then(|| metadata.cloned())
+                .flatten(),
+        };
+
+        let response = tokio::time::timeout(
+            self.timeout,
+            self.client
+                .post(&self.base_url)
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .header("Content-Type", "application/json")
+                .json(&request)
+                .send(),
+        )
+        .await
+        .map_err(|_| LlmError::timeout(self.timeout.as_secs()))?
+        .map_err(|e| LlmError::api(e.to_string()))?;
+
+        let status = response.status();
+        let body = response.text().await
+            .map_err(|e| LlmError::api(format!("Failed to read response body: {}", e)))?;
+        if !status.is_success() {
+            return Err(LlmError::api(format!(
+                "{:?} API returned error (HTTP {}): {}",
+                self.backend_type, status, body
+            )));
+        }
+        let response_body: OpenAiResponse = serde_json::from_str(&body)
+            .map_err(|e| LlmError::parse(format!(
+                "Failed to parse {:?} response: {}. Response body: {}",
+                self.backend_type, e, body
+            )))?;
+        let content = response_body.choices.first()
+            .map(|choice| choice.message.content.clone())
+            .ok_or_else(|| LlmError::backend(format!("No content in {:?} response", self.backend_type)))?;
+        Ok(AnalyzeResult {
+            text: content,
+            usage: response_body.usage.map(Into::into),
+            provider_request_id: response_body.id,
+        })
+    }
+
     async fn upload_batch_file(&self, jsonl: String) -> Result<String, LlmError> {
         let part = reqwest::multipart::Part::bytes(jsonl.into_bytes())
             .file_name("batch.jsonl")
@@ -192,58 +252,18 @@ impl LlmBackend for OpenAiBackend {
         _config: &AnalysisConfig,
         cache_boundary: Option<usize>,
     ) -> Result<AnalyzeResult, LlmError> {
-        let request = OpenAiRequest {
-            model: self.model.clone(),
-            messages: vec![OpenAiMessage {
-                role: "user".to_string(),
-                content: prompt.to_string(),
-            }],
-            max_completion_tokens: 4096,
-            prompt_cache_key: mistral_prompt_cache_key(self.backend_type, cache_boundary),
-            store: (self.backend_type == BackendType::OpenAI).then_some(true),
-        };
+        self.analyze_request(prompt, cache_boundary, None).await
+    }
 
-        let response = tokio::time::timeout(
-            self.timeout,
-            self.client
-                .post(&self.base_url)
-                .header("Authorization", format!("Bearer {}", self.api_key))
-                .header("Content-Type", "application/json")
-                .json(&request)
-                .send(),
-        )
-        .await
-        .map_err(|_| LlmError::timeout(self.timeout.as_secs()))?
-        .map_err(|e| LlmError::api(e.to_string()))?;
-
-        let status = response.status();
-        let body = response.text().await
-            .map_err(|e| LlmError::api(format!("Failed to read response body: {}", e)))?;
-
-        if !status.is_success() {
-            return Err(LlmError::api(format!(
-                "{:?} API returned error (HTTP {}): {}",
-                self.backend_type, status, body
-            )));
-        }
-
-        let response_body: OpenAiResponse = serde_json::from_str(&body)
-            .map_err(|e| LlmError::parse(format!(
-                "Failed to parse {:?} response: {}. Response body: {}",
-                self.backend_type, e, body
-            )))?;
-
-        let content = response_body
-            .choices
-            .first()
-            .map(|choice| choice.message.content.clone())
-            .ok_or_else(|| LlmError::backend(format!("No content in {:?} response", self.backend_type)))?;
-
-        Ok(AnalyzeResult {
-            text: content,
-            usage: response_body.usage.map(Into::into),
-            provider_request_id: response_body.id,
-        })
+    async fn analyze_with_metadata(
+        &self,
+        prompt: &str,
+        _document: &Document,
+        _config: &AnalysisConfig,
+        cache_boundary: Option<usize>,
+        metadata: Option<&serde_json::Value>,
+    ) -> Result<AnalyzeResult, LlmError> {
+        self.analyze_request(prompt, cache_boundary, metadata).await
     }
 
     fn sync_request_capabilities(&self) -> super::SyncRequestCapabilities {
@@ -689,16 +709,22 @@ mod tests {
             max_completion_tokens: 4096,
             prompt_cache_key: None,
             store: Some(true),
+            metadata: Some(serde_json::json!({"clairity_job_id": "llm-test"})),
         };
+        let openai_json = serde_json::to_value(&openai).unwrap();
+        assert_eq!(openai_json.get("store"), Some(&serde_json::Value::Bool(true)));
         assert_eq!(
-            serde_json::to_value(&openai).unwrap().get("store"),
-            Some(&serde_json::Value::Bool(true))
+            openai_json.get("metadata"),
+            Some(&serde_json::json!({"clairity_job_id": "llm-test"}))
         );
         let mistral = OpenAiRequest {
             store: None,
+            metadata: None,
             ..openai
         };
-        assert_eq!(serde_json::to_value(mistral).unwrap().get("store"), None);
+        let mistral_json = serde_json::to_value(mistral).unwrap();
+        assert_eq!(mistral_json.get("store"), None);
+        assert_eq!(mistral_json.get("metadata"), None);
     }
 
     #[tokio::test]
