@@ -726,6 +726,65 @@ pub async fn run_analysis_with_store(
     Ok(outcome)
 }
 
+/// Resume requests which were durably queued but had not yet entered the
+/// provider call when the previous process stopped. Only queued records are
+/// eligible: running records are marked ambiguous during startup and are
+/// deliberately excluded to avoid duplicate billable submissions.
+pub async fn resume_queued_single_llm_jobs(
+    db: &crate::db::Store,
+    llm_config: &LlmConfig,
+) -> Result<usize, String> {
+    let jobs = db.load_unresolved_llm_jobs().await?;
+    let backend = create_backend(llm_config).await
+        .map_err(|e| format!("Failed to create recovery LLM backend: {}", e))?;
+    let owner = llm_execution_owner_id();
+    let mut resumed = 0usize;
+
+    for job in jobs.into_iter().filter(|job| job.status == "queued") {
+        let expected_provider = format!("{:?}", llm_config.backend_type).to_lowercase();
+        if job.provider != expected_provider || job.model.as_deref() != Some(llm_config.model.as_str()) {
+            tracing::warn!("Leaving queued LLM job {} untouched: persisted provider/model ({}/{:?}) does not match configured backend/model ({}/{})",
+                job.job_id, job.provider, job.model, expected_provider, llm_config.model);
+            continue;
+        }
+        let prompt = job.request.get_str("prompt")
+            .map_err(|e| format!("Queued LLM job {} has no valid prompt: {}", job.job_id, e))?;
+        let document: Document = mongodb::bson::from_bson(job.request.get("document").cloned()
+            .ok_or_else(|| format!("Queued LLM job {} has no document", job.job_id))?)
+            .map_err(|e| format!("Queued LLM job {} has invalid document: {}", job.job_id, e))?;
+        let analysis_config: AnalysisConfig = mongodb::bson::from_bson(job.request.get("analysis_config").cloned()
+            .ok_or_else(|| format!("Queued LLM job {} has no analysis config", job.job_id))?)
+            .map_err(|e| format!("Queued LLM job {} has invalid analysis config: {}", job.job_id, e))?;
+        let cache_boundary = job.request.get_i64("cache_boundary").ok()
+            .filter(|value| *value >= 0).map(|value| value as usize);
+
+        // The atomic queued -> running transition ensures that only one
+        // overlapping process can claim this request for execution.
+        db.mark_llm_job_running(&job.job_id, owner).await?;
+        match backend.analyze(prompt, &document, &analysis_config, cache_boundary).await {
+            Ok(result) => {
+                let (parsed, parse_error) = parse_analysis_response(&result.text);
+                let result_doc = mongodb::bson::doc! {
+                    "raw_response": result.text,
+                    "parsed": mongodb::bson::to_bson(&parsed)
+                        .map_err(|e| format!("Could not serialize recovered LLM result: {}", e))?,
+                    "usage": result.usage.map(|usage| mongodb::bson::to_bson(&usage)
+                        .unwrap_or(mongodb::bson::Bson::Null)).unwrap_or(mongodb::bson::Bson::Null),
+                    "parse_error": parse_error,
+                    "recovered_after_restart": true,
+                };
+                db.complete_llm_job(&job.job_id, &result_doc).await?;
+                resumed += 1;
+            }
+            Err(error) => {
+                db.fail_llm_job(&job.job_id, &format!("Recovery retry failed: {}", error)).await?;
+                tracing::warn!("Queued LLM job {} failed during recovery retry: {}", job.job_id, error);
+            }
+        }
+    }
+    Ok(resumed)
+}
+
 /// Build the text embedded for semantic search from a page's LLM analysis -
 /// title/summary/topic/type/claims/questions/answers, not the raw article
 /// text. Keeps embedding calls short and cheap regardless of source
