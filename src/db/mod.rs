@@ -3636,6 +3636,21 @@ mod tests {
     }
 
     #[test]
+    fn durable_single_llm_job_schema_round_trips_ambiguous_restart_state() {
+        let document = mongodb::bson::doc! {
+            "_id": "interrupted-single",
+            "status": "ambiguous",
+            "provider": "openai",
+            "request": { "input": "hello" },
+            "error": "provider outcome unknown",
+        };
+        let restored: DurableLlmJob = mongodb::bson::from_document(document)
+            .expect("deserialize ambiguous recovered job");
+        assert_eq!(restored.status, "ambiguous");
+        assert_eq!(restored.error.as_deref(), Some("provider outcome unknown"));
+    }
+
+    #[test]
     fn durable_single_llm_job_schema_reads_legacy_minimal_records() {
         let document = mongodb::bson::doc! {
             "_id": "legacy-single",
