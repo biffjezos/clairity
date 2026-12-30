@@ -15,7 +15,7 @@ struct OpenAiRequest {
     model: String,
     messages: Vec<OpenAiMessage>,
     #[serde(default = "default_max_tokens")]
-    "max_completion_tokens": 4096,
+    max_completion_tokens: 4096,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
 }
