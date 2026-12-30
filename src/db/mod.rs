@@ -1457,8 +1457,8 @@ impl Store {
         idempotency_key: &str,
         request: &mongodb::bson::Document,
     ) -> Result<(), String> {
-        if job_id.trim().is_empty() || provider.trim().is_empty() {
-            return Err("Cannot persist an LLM job without job ID and provider".to_string());
+        if job_id.trim().is_empty() || provider.trim().is_empty() || idempotency_key.trim().is_empty() {
+            return Err("Cannot persist an LLM job without job ID, provider, and stable idempotency key".to_string());
         }
         let now_ms = Utc::now().timestamp_millis();
         self.llm_jobs.update_one(
