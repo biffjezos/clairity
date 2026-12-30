@@ -1485,6 +1485,24 @@ impl Store {
         Ok(keys)
     }
 
+    /// Return every durable batch job key, regardless of lifecycle state.
+    /// Used to detect provider-side Clairity jobs whose MongoDB record is missing.
+    pub async fn load_all_batch_job_keys(&self) -> Result<Vec<String>, String> {
+        let mut cursor = self.batch_jobs
+            .find(doc! {})
+            .projection(doc! { "_id": 1 })
+            .await
+            .map_err(|e| format!("Failed to query durable LLM batch jobs: {}", e))?;
+        let mut keys = Vec::new();
+        while let Some(document) = cursor.try_next().await
+            .map_err(|e| format!("Failed to read durable LLM batch jobs: {}", e))? {
+            if let Ok(key) = document.get_str("_id") {
+                if !key.is_empty() { keys.push(key.to_string()); }
+            }
+        }
+        Ok(keys)
+    }
+
     /// Attach the provider's batch ID only after it has accepted the job.
     pub async fn mark_batch_job_submitted(&self, job_key: &str, batch_id: &str) -> Result<(), String> {
         self.batch_jobs
