@@ -289,6 +289,11 @@ pub struct DurableLlmJob {
     /// Provider completion/message ID, persisted as soon as the response arrives.
     #[serde(default)]
     pub provider_request_id: Option<String>,
+    /// Last authoritative/inconclusive provider reconciliation classification.
+    #[serde(default)]
+    pub reconciliation_outcome: Option<String>,
+    #[serde(default)]
+    pub reconciliation_checked_at_ms: Option<i64>,
     #[serde(default)]
     pub model: Option<String>,
     pub request: mongodb::bson::Document,
@@ -1618,6 +1623,78 @@ impl Store {
                 .map_err(|e| format!("Invalid recovered LLM job: {}", e))?);
         }
         Ok(jobs)
+    }
+
+    /// Record a reconciliation observation without making an ambiguous job
+    /// eligible for dispatch. Unknown and Pending remain ambiguous.
+    pub async fn record_llm_reconciliation_outcome(
+        &self,
+        job_id: &str,
+        outcome: &str,
+    ) -> Result<(), String> {
+        if !matches!(outcome, "pending" | "still_unknown") {
+            return Err(format!("Invalid non-terminal reconciliation outcome: {}", outcome));
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let update = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": "ambiguous" },
+            doc! { "$set": {
+                "reconciliation_outcome": outcome,
+                "reconciliation_checked_at_ms": now_ms,
+                "updated_at_ms": now_ms,
+            }},
+        ).await.map_err(|e| format!("Failed to record reconciliation outcome for {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!("Ambiguous LLM job {} changed state during reconciliation", job_id));
+        }
+        Ok(())
+    }
+
+    /// Only authoritative provider evidence that a request was not accepted
+    /// may move it back to queued, where the normal single-claim retry path
+    /// can safely dispatch it.
+    pub async fn mark_ambiguous_llm_job_not_accepted(&self, job_id: &str) -> Result<(), String> {
+        let now_ms = Utc::now().timestamp_millis();
+        let update = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": "ambiguous" },
+            doc! { "$set": {
+                "status": "queued",
+                "reconciliation_outcome": "not_accepted",
+                "reconciliation_checked_at_ms": now_ms,
+                "error": "Provider reconciliation established that the original request was not accepted",
+                "updated_at_ms": now_ms,
+            }},
+        ).await.map_err(|e| format!("Failed to record not-accepted outcome for {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!("Ambiguous LLM job {} changed state during reconciliation", job_id));
+        }
+        Ok(())
+    }
+
+    /// Persist a provider-retrieved original response for an ambiguous job.
+    /// This path never re-dispatches the request.
+    pub async fn complete_reconciled_llm_job(
+        &self,
+        job_id: &str,
+        result_doc: &mongodb::bson::Document,
+    ) -> Result<(), String> {
+        let now_ms = Utc::now().timestamp_millis();
+        let update = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": "ambiguous" },
+            doc! { "$set": {
+                "status": "completed",
+                "result": result_doc.clone(),
+                "error": mongodb::bson::Bson::Null,
+                "reconciliation_outcome": "completed",
+                "reconciliation_checked_at_ms": now_ms,
+                "updated_at_ms": now_ms,
+                "completed_at_ms": now_ms,
+            }},
+        ).await.map_err(|e| format!("Failed to persist reconciled result for {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!("Ambiguous LLM job {} changed state during reconciliation", job_id));
+        }
+        Ok(())
     }
 
     /// Return all single-request jobs which did not reach a terminal state.
