@@ -626,7 +626,8 @@ pub async fn analyze_handler(
         document_types: settings.document_types.clone(),
         ..request.analysis.clone()
     };
-    let outcome = match pipeline::run_analysis(
+    let outcome = match pipeline::run_analysis_with_store(
+        state.db.as_ref(),
         &llm_config,
         &cleaned_document,
         &analysis_config,
