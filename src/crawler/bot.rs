@@ -73,9 +73,9 @@ pub async fn run(state: SharedState) {
     match db.load_submitted_batch_jobs().await {
         Ok(jobs) => {
             let restored = jobs.len();
-            for (job_key, batch_id, pages, submitted_at) in jobs {
+            for (job_key, batch_id, pages, submitted_at, completed_page_indices) in jobs {
                 state.batch_queue.record_in_flight(crate::crawler::batch::InFlightBatch {
-                    job_key, batch_id, pages, submitted_at,
+                    job_key, batch_id, pages, completed_page_indices, submitted_at,
                 });
             }
             if restored > 0 {
@@ -1334,6 +1334,7 @@ async fn submit_pending_batch(
                 job_key,
                 batch_id,
                 pages,
+                completed_page_indices: Vec::new(),
                 submitted_at,
             });
         }
@@ -1374,13 +1375,40 @@ async fn finish_completed_batch(
     let settings = db.load_settings().await.unwrap_or_default();
     let mut finish_failed = false;
     for (i, page) in batch.pages.iter().enumerate() {
-        let custom_id = format!("page-{:05}", i);
-        let (outcome, usage) = by_custom_id.remove(&custom_id).unwrap_or_else(|| {
-            (Err("No result returned for this page in the batch".to_string()), None)
-        });
-        if let Err(e) = finish_page(state, db, &settings, page, model_name, outcome, usage).await {
-            tracing::warn!("Failed to finish batched page {}: {}", page.url, e);
+        if batch.completed_page_indices.contains(&i) {
+            continue;
+        }
+
+        // A crash can happen after the page upsert succeeds but before the
+        // checkpoint write. Detect that durable result and checkpoint it
+        // without repeating counters, semantic indexing, or the DB write.
+        match db.find_by_url(&page.canonical_url).await {
+            Ok(Some(stored)) if stored.reasoning_model.is_some() => {
+                tracing::info!("Batch page {} was already stored; checkpointing without reprocessing", page.canonical_url);
+            }
+            Ok(_) => {
+                let custom_id = format!("page-{:05}", i);
+                let (outcome, usage) = by_custom_id.remove(&custom_id).unwrap_or_else(|| {
+                    (Err("No result returned for this page in the batch".to_string()), None)
+                });
+                if let Err(e) = finish_page(state, db, &settings, page, model_name, outcome, usage).await {
+                    tracing::warn!("Failed to finish batched page {}: {}", page.url, e);
+                    finish_failed = true;
+                    continue;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Could not check whether batch page {} was already stored: {}", page.url, e);
+                finish_failed = true;
+                continue;
+            }
+        }
+
+        if let Err(e) = db.mark_batch_page_completed(&batch.job_key, i).await {
+            tracing::error!("Failed to checkpoint batch page {} ({}): {}", i, page.url, e);
             finish_failed = true;
+        } else {
+            batch.completed_page_indices.push(i);
         }
     }
     if finish_failed {
