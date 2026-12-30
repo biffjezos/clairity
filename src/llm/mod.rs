@@ -128,6 +128,7 @@ pub struct ProviderBatch {
 /// `LlmBackend::fetch_batch_results`. `response` is `Err` for a request
 /// that itself failed (bad content, provider-side error on that one item)
 /// without the whole batch job failing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchResult {
     pub custom_id: String,
     pub response: Result<String, String>,
@@ -144,7 +145,7 @@ pub struct BatchResult {
 /// in some form; `cached_tokens` is 0 unless `Settings.
 /// llm_prompt_caching_enabled` is on and this particular call was a cache
 /// hit.
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
