@@ -1,0 +1,88 @@
+# Commit classification — durable-llm-batch-jobs
+
+This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes the Step 1 follow-up commit added after the original 40-commit branch review.
+
+**Branch:** `durable-llm-batch-jobs`  
+**Latest commit at the time this file was written:** `640d1b7e245f268a95f4fcee5ae67bf31053236b`
+
+## How to read this classification
+
+The steps are an **ordered implementation plan**, not independent buckets. Later steps depend on the foundations established by earlier steps. A commit is classified by the requirement it advances; its presence does not mean that the whole step is complete.
+
+1. MongoDB persistence — durable records and checkpoints.
+2. Batch lifecycle — durable submission, result handling and completion.
+3. Startup recovery — restore durable work after process restart.
+4. Provider reconciliation — reconcile local records with provider-side jobs.
+5. Persistent queue — persist and restore work waiting for submission.
+6. Integration tests — verify crash/restart/retry behavior end to end.
+
+Some commits add unit tests for the feature they exercise. They are classified with that feature, not Step 6: Step 6 specifically means end-to-end integration coverage for the ordered workflow.
+
+## Step 1 — MongoDB persistence
+
+- `6afbf73bda413f07f4cb758836e416d8ffbf367d` — Add durable LLM batch-job storage
+- `9d0effaf3c16b1312698e2d90b1f534152d1ec8e` — Fix mutable batch checkpoint update
+- `73aeee0dfb43462bb6245a166e67205e16f6f5a1` — Simplify initial checkpoint field serialization
+- `640d1b7e245f268a95f4fcee5ae67bf31053236b` — Harden durable batch-job persistence for step 1
+
+## Step 2 — Batch lifecycle
+
+- `8aa78708fc906f2a06fa85cd9727d795864d1e80` — Preserve ambiguous batch submissions for reconciliation
+- `befdde6c73444b8cd5038ebd36e89b3edd2847e7` — Do not resubmit provider batches on local timeout
+- `9d5cdc4a727736fb76cc900d77ebb6c1876f0d76` — Add durable per-page batch completion checkpoints
+- `6d8ee846e4ff81325d0ae883a4c0fa148665f05a` — Track completed page indices in in-flight batches
+- `ffd332bd2c86c4dee124520d71d66582e0b199ab` — Checkpoint each completed batch page
+- `1825a8af99f91cf762713d6c6dc81e068f6f579c` — Update in-flight batch tests for page checkpoints
+
+## Step 3 — Startup recovery
+
+- `d68b722ff7a92f9bf00bfbca7b32fd516cf359be` — Restore and checkpoint LLM batch jobs
+- `b371da708e951a8d6eff3662d10fdade7746991a` — Load unresolved durable batch submissions
+
+## Step 4 — Provider reconciliation
+
+- `739ae0881ffa7ed800f3dff74bba9d5c7a61c02c` — Add provider batch listing APIs for recovery
+- `f50c0e17374f7cbee1e5020c261f6a6c36ee03be` — Add provider batch listing APIs for recovery
+- `c02a34f8c7d7a965bbaf5f13d9f2df6b36602e06` — Add provider batch listing APIs for recovery
+- `527304653e52c06040f2baab91b0366c1e48134d` — Add metadata-aware batch submission hook
+- `62c3b2bcb861f4ef8f395d3fe4f495d01377ee5c` — Attach durable job metadata to OpenAI-compatible batches
+- `31bffdfbf396102d0c7920a86975957381f75350` — Refactor metadata-aware provider submit method
+- `0289d1e4db944ab57057e5533a3b437384f70e8f` — Reconcile ambiguous batch submissions using provider metadata
+- `f6d9a0f7342eacb3e47ff8b9f8c318d468fb9525` — Paginate Mistral batch listing during recovery
+- `dc2e1ece5fc0b74e3ebf0796cfcb1a339b49ecfd` — Clone provider metadata value explicitly
+- `5321a4d95038bab1572fb19500efd43d2a5ff990` — Add durable batch-key inventory for provider reconciliation
+- `b3ed98ba0dbd2789eabf319333557c472d3c5a13` — Detect provider batches missing durable MongoDB records
+- `a684130c34dbfb03e96ca7aee515750e131ce6fc` — Correct Anthropic batch listing pagination and timestamps
+- `6bf81656cff855d225ea3dc028c78d05ef25ea57` — Run provider orphan inventory even without unresolved jobs
+- `8f17e0559f0a34d9d7871864d760aa40b3f016da` — Use Anthropic maximum batch-list page size
+- `f4b743b5fcac111d19516d3f0138177c258a2ac1` — Embed durable job key in batch request custom IDs
+- `b2f6cbe9ee33bb1c068489d3e8be396f33d02d62` — Test provider-safe batch request correlation IDs
+- `eb6e62067e96876b91a954bb6e0ed5ff8caee2c9` — Preserve result mapping for batches submitted before correlation IDs
+- `e1671d3e7ac92705937c8045dfe122672a1d66f9` — Reconcile completed Anthropic batches by durable request IDs
+- `7d47b760ab7f0f984cb03722de1d94960fbce7a4` — Fail safely on incomplete Anthropic batch pagination
+- `454659fc5d7b97b9ab2535dd0e952c701a3ed74a` — Fail safely on incomplete OpenAI batch pagination
+- `95cca506f16627533d37ee94dc2c0d777b1ce2c1` — Test exact-match provider batch reconciliation
+- `c29132572f16e9bb0888b763e68396ae3f322e7b` — Surface unresolved batch reconciliation in admin events
+- `33bbafb41c186883cf428bdfe61a477c92c0bb21` — Clarify provider batch correlation capabilities
+
+## Step 5 — Persistent queue
+
+- `0d05ce02f13c0ad5c970d20d6724ca29c43b9dbe` — Persist batch payload types
+- `8d1f07a11ffe2129bfb47d0782fd8c1da083c1d1` — Persist and restore pending LLM batch pages
+- `1713ca04a5b7e5cda937014f3ca24f4c8827f424` — Restore durable pending batch buffer
+- `847297e8de2265975fa208749e6733efb6ef35ea` — Prevent recrawling restored pending batch pages
+
+## Step 6 — Integration tests
+
+**No commit in this branch implements the planned end-to-end crash/restart/retry integration tests.** Unit tests for narrower lifecycle and provider-reconciliation behavior are listed under Steps 2 and 4 above; they do not satisfy Step 6.
+
+## Does not fit the six implementation steps
+
+- `f0044557bc0b6da7de38eb90eceb675baeba286a` — Clarify crawler startup documentation
+- `b7b772aa170082101889f584377d8a69cb483f19` — Document durable pending batch buffer
+
+These are documentation-only commits. They describe behavior or startup configuration but do not themselves implement one of the six functional steps.
+
+---
+
+**Important:** This is a commit-to-step map, not a completion report. A step is DONE only when all of its requirements are implemented and the relevant tests pass. Code being present or a commit being classified under a step is not sufficient evidence of completion.
