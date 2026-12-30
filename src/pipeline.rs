@@ -812,8 +812,15 @@ pub async fn reconcile_ambiguous_single_llm_jobs(
     llm_config: &LlmConfig,
 ) -> Result<(usize, usize, usize), String> {
     let jobs = db.load_unresolved_llm_jobs().await?;
-    let backend = create_backend(llm_config).await
-        .map_err(|e| format!("Failed to create reconciliation LLM backend: {}", e))?;
+    let backend = match create_backend(llm_config).await {
+        Ok(backend) => backend,
+        Err(error) => {
+            for job in jobs.iter().filter(|job| job.status == "ambiguous") {
+                db.record_llm_reconciliation_outcome(&job.job_id, "still_unknown").await?;
+            }
+            return Err(format!("Failed to create reconciliation LLM backend: {}", error));
+        }
+    };
     let capabilities = backend.sync_request_capabilities();
     let mut completed = 0usize;
     let mut not_accepted = 0usize;
