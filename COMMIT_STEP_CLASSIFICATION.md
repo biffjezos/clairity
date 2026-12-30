@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `30fa21c330dda232eecaad16250ea1594a4d077c`
+**Latest classified commit:** `166cd7faaad29cde2658535a1225fb4a714626e8`
 
 ## How to read this classification
 
@@ -90,13 +90,19 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `ce56658b9f5139d8ed2c892c918a920b4a2f2c3e` — Add metadata-aware synchronous LLM dispatch hook
 - `e903bceb6ac9f120d2d9180dcead538c719a6ef9` — Attach durable job metadata to OpenAI stored completions
 - `30fa21c330dda232eecaad16250ea1594a4d077c` — Pass durable job IDs on initial and resumed synchronous dispatch
+- `4385e89d3e8dfd47165ff23886cd96ec8c6c9a3f` — Add metadata-based synchronous lookup to the recovery contract
+- `01b661efaed781297e37bfec5d407198c4612bfa` — Implement OpenAI stored completion lookup by durable metadata
+- `c61bc20512c55c862f6c626c1882cf8bea1f6849` — Fall back to metadata lookup during ambiguous-job reconciliation
+- `9bb51ce2c14049c90dad761d9f2116723ab3eb47` — Test unique and ambiguous metadata matches
+- `193a36f09a5ee8cb789c9215330d34b77d895212` — Correct HTTP response framing in lookup tests
+- `166cd7faaad29cde2658535a1225fb4a714626e8` — Update unsupported-provider lookup test for the expanded query
 
-Current recovery limitation: OpenAI stored Chat Completions can be retrieved by persisted provider completion ID. Anthropic and Mistral have no supported synchronous lookup in this integration, so ambiguous jobs remain unknown rather than being retried automatically. The Clairity correlation key is persisted but is not sent as a provider idempotency token because no supported guarantee is established. The admin action permits an explicitly acknowledged retry, which may incur duplicate billing, or dismissal as unresolved; neither action fabricates a successful provider result.
+Current recovery behavior: OpenAI stored Chat Completions are retrieved by persisted provider completion ID first, then by exact `metadata.clairity_job_id` if the ID lookup is unavailable or returns 404. Metadata search is accepted only when exactly one matching completion is returned; zero or multiple matches remain unknown. Anthropic and Mistral have no supported synchronous lookup in this integration, so ambiguous jobs remain unknown rather than being retried automatically. Anthropic and Mistral have no supported synchronous lookup in this integration, so ambiguous jobs remain unknown rather than being retried automatically. The Clairity correlation key is persisted but is not sent as a provider idempotency token because no supported guarantee is established. The admin action permits an explicitly acknowledged retry, which may incur duplicate billing, or dismissal as unresolved; neither action fabricates a successful provider result.
 
 Remaining Step 3 work, in implementation order:
 
 - Completed — Attach the durable Clairity job ID as `metadata.clairity_job_id` to OpenAI stored Chat Completions on initial dispatch and queued-job resume.
-- TODO — Recover OpenAI completions by the durable metadata correlation ID when the provider completion ID was not persisted before a crash.
+- Completed — Recover OpenAI stored completions by exact `metadata.clairity_job_id` when the provider completion ID is absent; require exactly one metadata match and leave zero/multiple matches unknown.
 - TODO — Implement and verify provider-specific recovery for Anthropic and Mistral; use their durable batch APIs for recoverable work where synchronous lookup or idempotent submission is unavailable.
 - TODO — Integrate synchronous lookup and durable-batch recovery into one startup/recovery flow, preserving unknown outcomes and retrying only when the provider authoritatively establishes that a request was not accepted.
 
