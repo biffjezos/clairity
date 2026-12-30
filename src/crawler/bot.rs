@@ -56,10 +56,28 @@ fn provider_batches_matching_job<'a>(
         .collect()
 }
 
+/// Return provider batches carrying a Clairity job key that has no durable
+/// MongoDB record. Only explicit provider metadata is considered; timestamps,
+/// models, and request counts are not safe identifiers.
+fn provider_batches_without_durable_job<'a>(
+    provider_batches: &'a [crate::llm::ProviderBatch],
+    durable_job_keys: &std::collections::HashSet<String>,
+) -> Vec<&'a crate::llm::ProviderBatch> {
+    provider_batches
+        .iter()
+        .filter(|batch| {
+            let key = batch.metadata.as_ref()
+                .and_then(|metadata| metadata.get("clairity_job_key"))
+                .and_then(serde_json::Value::as_str);
+            key.map(|key| !durable_job_keys.contains(key)).unwrap_or(false)
+        })
+        .collect()
+}
+
 /// Recover provider-accepted submissions whose IDs were lost before MongoDB
 /// could be updated. OpenAI and Mistral expose batch metadata in list APIs;
-/// Anthropic currently does not, so its ambiguous submissions remain safely
-/// quarantined rather than being guessed or resubmitted.
+/// Anthropic's Messages Batches API does not expose caller metadata, so its
+/// ambiguous submissions remain safely quarantined rather than guessed.
 async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
     let unresolved = match db.load_unresolved_batch_job_keys().await {
         Ok(keys) => keys,
@@ -90,6 +108,32 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
             return;
         }
     };
+
+    // Detect provider-side Clairity batches whose durable MongoDB record has
+    // disappeared. This is possible only for providers that return the
+    // caller-supplied correlation metadata (currently OpenAI and Mistral).
+    // Never infer ownership from approximate timestamps or request counts.
+    match db.load_all_batch_job_keys().await {
+        Ok(keys) => {
+            let durable_keys: std::collections::HashSet<String> = keys.into_iter().collect();
+            for batch in provider_batches_without_durable_job(&provider_batches, &durable_keys) {
+                let key = batch.metadata.as_ref()
+                    .and_then(|metadata| metadata.get("clairity_job_key"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                tracing::error!(
+                    "Provider batch {} references missing durable Clairity job {}",
+                    batch.id, key
+                );
+                state.events.push(
+                    "(batch)",
+                    "provider batch missing MongoDB record",
+                    Some(format!("provider batch {} references missing job {}", batch.id, key)),
+                );
+            }
+        }
+        Err(e) => tracing::error!("Could not inventory durable batch jobs for orphan detection: {}", e),
+    }
 
     for job_key in unresolved {
         let matches = provider_batches_matching_job(&provider_batches, &job_key);
@@ -1589,6 +1633,20 @@ mod batch_reconciliation_tests {
         let batches = vec![provider_batch("anthropic-batch", None)];
 
         assert!(provider_batches_matching_job(&batches, "job-1").is_empty());
+    }
+
+    #[test]
+    fn provider_batches_with_unknown_durable_keys_are_reported_as_orphans() {
+        let batches = vec![
+            provider_batch("known", Some(serde_json::json!({"clairity_job_key": "job-1"}))),
+            provider_batch("orphan", Some(serde_json::json!({"clairity_job_key": "job-gone"}))),
+            provider_batch("external", Some(serde_json::json!({"external_tag": "other"}))),
+            provider_batch("unmarked", None),
+        ];
+        let durable = std::collections::HashSet::from(["job-1".to_string()]);
+        let orphans = provider_batches_without_durable_job(&batches, &durable);
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].id, "orphan");
     }
 
     #[test]
