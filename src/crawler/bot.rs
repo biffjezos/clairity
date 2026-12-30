@@ -70,6 +70,22 @@ pub async fn run(state: SharedState) {
         Err(e) => tracing::warn!("Startup queue rebuild failed: {}", e),
     }
 
+    match db.load_submitted_batch_jobs().await {
+        Ok(jobs) => {
+            let restored = jobs.len();
+            for (job_key, batch_id, pages, submitted_at) in jobs {
+                state.batch_queue.record_in_flight(crate::crawler::batch::InFlightBatch {
+                    job_key, batch_id, pages, submitted_at,
+                });
+            }
+            if restored > 0 {
+                tracing::info!("Restored {} submitted LLM batch job(s) from MongoDB", restored);
+                state.events.push("(batch)", "restored persisted batches", Some(format!("{} job(s)", restored)));
+            }
+        }
+        Err(e) => tracing::error!("Failed to restore persisted LLM batch jobs: {}", e),
+    }
+
     tracing::info!(
         "Crawler bot starting: interval={}s, scope={:?}, max_indexed_pages={}",
         state.config.crawler.interval_secs,
@@ -1127,7 +1143,7 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
             )
         };
         if let Some(pages) = to_submit {
-            submit_pending_batch(state, pages, &reason).await;
+            submit_pending_batch(state, db, pages, &reason).await;
         }
     }
 
@@ -1165,13 +1181,22 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
                         "batch ready",
                         Some(format!("{} ({} pages)", batch_id, batch.pages.len())),
                     );
-                    finish_completed_batch(state, db, backend.as_ref(), batch, &llm_config.model).await;
+                    if let Some(batch) = finish_completed_batch(state, db, backend.as_ref(), batch, &llm_config.model).await {
+                        // Keep both the durable record and the in-memory job so
+                        // a transient fetch/storage failure is retried next tick.
+                        state.batch_queue.record_in_flight(batch);
+                    }
                 }
             }
             Ok(crate::llm::BatchStatus::Pending) => {}
             Ok(crate::llm::BatchStatus::Failed(reason)) => {
                 tracing::warn!("Batch {} failed: {}", batch_id, reason);
                 for batch in state.batch_queue.take_matching(|b| b.batch_id == batch_id) {
+                    if let Err(e) = db.delete_batch_job(&batch.job_key).await {
+                        tracing::error!("Failed to delete failed batch record {}: {}", batch.job_key, e);
+                        state.batch_queue.record_in_flight(batch);
+                        continue;
+                    }
                     requeue_batch(state, batch.pages, &format!("batch job failed: {}", reason));
                 }
             }
@@ -1187,6 +1212,11 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
         .batch_queue
         .take_matching(|b| chrono::Utc::now() - b.submitted_at > timeout)
     {
+        if let Err(e) = db.delete_batch_job(&batch.job_key).await {
+            tracing::error!("Failed to delete timed-out batch record {}: {}", batch.job_key, e);
+            state.batch_queue.record_in_flight(batch);
+            continue;
+        }
         requeue_batch(
             state,
             batch.pages,
@@ -1207,6 +1237,7 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
 /// since nothing about the fetch/extraction step was at fault.
 async fn submit_pending_batch(
     state: &SharedState,
+    db: &Store,
     mut pages: Vec<crate::crawler::batch::PendingPage>,
     reason: &str,
 ) {
@@ -1240,6 +1271,18 @@ async fn submit_pending_batch(
         })
         .collect();
 
+    // Persist the full request payload before the provider call. If the process
+    // dies after provider acceptance but before its ID is recorded, the
+    // `submitting` record is retained for reconciliation rather than silently
+    // dropping pages or blindly resubmitting a potentially billable batch.
+    let job_key = format!("batch-{}-{}", chrono::Utc::now().timestamp_millis(), rand::random::<u64>());
+    let submitted_at = chrono::Utc::now();
+    if let Err(e) = db.save_batch_job(&job_key, &pages, submitted_at, "submitting").await {
+        tracing::error!("Could not durably record batch before submission: {}", e);
+        requeue_batch(state, pages, "could not persist batch job before submission");
+        return;
+    }
+
     state.events.push(
         "(batch)",
         "submitting batch",
@@ -1253,14 +1296,24 @@ async fn submit_pending_batch(
                 "batch submitted",
                 Some(format!("{} ({} pages)", batch_id, pages.len())),
             );
+            if let Err(e) = db.mark_batch_job_submitted(&job_key, &batch_id).await {
+                // Keep the in-memory copy alive, but the Mongo record remains
+                // in "submitting" and will be flagged for manual reconciliation
+                // after a restart rather than risking a duplicate submission.
+                tracing::error!("Provider accepted batch {} but its ID could not be persisted: {}", batch_id, e);
+            }
             state.batch_queue.record_in_flight(crate::crawler::batch::InFlightBatch {
+                job_key,
                 batch_id,
                 pages,
-                submitted_at: chrono::Utc::now(),
+                submitted_at,
             });
         }
         Err(e) => {
             tracing::warn!("Batch submission failed: {}", e);
+            if let Err(delete_error) = db.delete_batch_job(&job_key).await {
+                tracing::error!("Could not clear failed batch record {}: {}", job_key, delete_error);
+            }
             requeue_batch(state, pages, &format!("batch submission failed: {}", e));
         }
     }
@@ -1277,13 +1330,12 @@ async fn finish_completed_batch(
     backend: &dyn crate::llm::LlmBackend,
     batch: crate::crawler::batch::InFlightBatch,
     model_name: &str,
-) {
+) -> Option<crate::crawler::batch::InFlightBatch> {
     let results = match backend.fetch_batch_results(&batch.batch_id).await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("Failed to fetch results for batch {}: {}", batch.batch_id, e);
-            requeue_batch(state, batch.pages, &format!("failed to fetch batch results: {}", e));
-            return;
+            return Some(batch);
         }
     };
     let mut by_custom_id: std::collections::HashMap<
@@ -1292,6 +1344,7 @@ async fn finish_completed_batch(
     > = results.into_iter().map(|r| (r.custom_id, (r.response, r.usage))).collect();
 
     let settings = db.load_settings().await.unwrap_or_default();
+    let mut finish_failed = false;
     for (i, page) in batch.pages.iter().enumerate() {
         let custom_id = format!("page-{:05}", i);
         let (outcome, usage) = by_custom_id.remove(&custom_id).unwrap_or_else(|| {
@@ -1299,8 +1352,17 @@ async fn finish_completed_batch(
         });
         if let Err(e) = finish_page(state, db, &settings, page, model_name, outcome, usage).await {
             tracing::warn!("Failed to finish batched page {}: {}", page.url, e);
+            finish_failed = true;
         }
     }
+    if finish_failed {
+        return Some(batch);
+    }
+    if let Err(e) = db.delete_batch_job(&batch.job_key).await {
+        tracing::error!("Failed to clear completed batch record {}: {}", batch.job_key, e);
+        return Some(batch);
+    }
+    None
 }
 
 /// Requeue every page in a batch that failed, timed out, or otherwise
