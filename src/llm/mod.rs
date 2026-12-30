@@ -209,6 +209,17 @@ pub trait LlmBackend: Send + Sync {
         )))
     }
 
+    /// Submit a batch with provider-visible correlation metadata when supported.
+    /// Backends without metadata support retain the conservative default.
+    async fn submit_batch_with_metadata(
+        &self,
+        requests: &[BatchRequest],
+        metadata: &serde_json::Value,
+    ) -> Result<String, LlmError> {
+        let _ = metadata;
+        self.submit_batch(requests).await
+    }
+
     /// Check a submitted batch job's status.
     async fn poll_batch(&self, batch_id: &str) -> Result<BatchStatus, LlmError> {
         let _ = batch_id;
