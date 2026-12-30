@@ -1500,6 +1500,18 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically claim a queued single-request job for exactly one recovery
+    /// worker. Unlike mark_llm_job_running, this deliberately does not treat an
+    /// already-running record as success: that would let two workers submit it.
+    pub async fn claim_queued_llm_job(&self, job_id: &str, execution_owner: &str) -> Result<bool, String> {
+        let result = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": "queued" },
+            doc! { "$set": { "status": "running", "execution_owner": execution_owner,
+                "updated_at_ms": Utc::now().timestamp_millis() } },
+        ).await.map_err(|e| format!("Failed to claim queued LLM job {}: {}", job_id, e))?;
+        Ok(result.modified_count == 1)
+    }
+
     /// Store the provider result before returning it to the caller.
     pub async fn complete_llm_job(&self, job_id: &str, result_doc: &mongodb::bson::Document) -> Result<(), String> {
         let now_ms = Utc::now().timestamp_millis();
