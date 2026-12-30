@@ -993,7 +993,7 @@ pub async fn reconcile_ambiguous_single_llm_jobs(
                 provider_request_id,
                 clairity_job_id: capabilities.lookup_by_metadata.then_some(job.job_id.as_str()),
                 idempotency_key: None,
-            }).await
+            }).await.map_err(|error| error.to_string())
         } else {
             db.record_llm_reconciliation_outcome(&job.job_id, "still_unknown").await?;
             still_unknown += 1;
