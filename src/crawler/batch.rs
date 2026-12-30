@@ -217,12 +217,14 @@ mod tests {
             job_key: "keep-job".to_string(),
             batch_id: "keep".to_string(),
             pages: vec![],
+            completed_page_indices: vec![],
             submitted_at: Utc::now(),
         });
         queue.record_in_flight(InFlightBatch {
             job_key: "take-job".to_string(),
             batch_id: "take".to_string(),
             pages: vec![],
+            completed_page_indices: vec![],
             submitted_at: Utc::now(),
         });
         let taken = queue.take_matching(|b| b.batch_id == "take");
@@ -246,12 +248,14 @@ mod tests {
             job_key: "one-job".to_string(),
             batch_id: "one".to_string(),
             pages: vec![page("https://a.com"), page("https://b.com")],
+            completed_page_indices: vec![],
             submitted_at: Utc::now(),
         });
         queue.record_in_flight(InFlightBatch {
             job_key: "two-job".to_string(),
             batch_id: "two".to_string(),
             pages: vec![page("https://c.com")],
+            completed_page_indices: vec![],
             submitted_at: Utc::now(),
         });
         assert_eq!(queue.in_flight_page_count(), 3);
