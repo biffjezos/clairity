@@ -370,6 +370,54 @@ impl LlmBackend for AnthropicBackend {
         }
     }
 
+    async fn list_batches(&self) -> Result<Vec<super::ProviderBatch>, LlmError> {
+        let mut batches = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let mut url = reqwest::Url::parse(&self.batch_base_url)
+                .map_err(|e| LlmError::api(e.to_string()))?;
+            url.query_pairs_mut().append_pair("limit", "1000");
+            if let Some(cursor) = &after {
+                url.query_pairs_mut().append_pair("after_id", cursor);
+            }
+            let response = tokio::time::timeout(
+                self.timeout,
+                self.auth_headers(self.client.get(url)).send(),
+            ).await.map_err(|_| LlmError::timeout(self.timeout.as_secs()))?
+              .map_err(|e| LlmError::api(e.to_string()))?;
+            let status = response.status();
+            let body = response.text().await.map_err(|e| LlmError::api(e.to_string()))?;
+            if !status.is_success() {
+                return Err(LlmError::api(format!("Anthropic batch listing returned HTTP {}: {}", status, body)));
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| LlmError::parse(e.to_string()))?;
+            let data = parsed.get("data").and_then(|v| v.as_array())
+                .ok_or_else(|| LlmError::parse("Anthropic batch listing response has no data array"))?;
+            let count = data.len();
+            for item in data {
+                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                if id.is_empty() { continue; }
+                let counts = item.get("request_counts").cloned();
+                let total_requests = counts.as_ref().and_then(|v| v.as_object()).map(|obj| {
+                    obj.values().filter_map(|v| v.as_u64()).sum::<u64>() as usize
+                });
+                batches.push(super::ProviderBatch {
+                    id: id.to_string(),
+                    status: item.get("processing_status").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    created_at: None,
+                    model: None,
+                    metadata: None,
+                    request_counts: counts,
+                    total_requests,
+                });
+            }
+            if !parsed.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false) || count == 0 { break; }
+            after = parsed.get("last_id").and_then(|v| v.as_str()).map(str::to_string);
+            if after.is_none() { break; }
+        }
+        Ok(batches)
+    }
+
     async fn fetch_batch_results(&self, batch_id: &str) -> Result<Vec<BatchResult>, LlmError> {
         // Anthropic doesn't expose a fixed results URL - it only appears on
         // the status response once the batch has actually ended.
