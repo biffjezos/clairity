@@ -1531,9 +1531,36 @@ impl Store {
         Ok(())
     }
 
+    /// Reconcile single-request jobs left non-terminal by a process restart.
+    /// A queued job is known not to have entered provider execution and remains
+    /// safe for a future retry. A running job is ambiguous: the provider may
+    /// have accepted/completed it before the process died, so never resubmit it
+    /// automatically (that could duplicate a billable request).
+    pub async fn recover_interrupted_llm_jobs(&self) -> Result<Vec<DurableLlmJob>, String> {
+        let now_ms = Utc::now().timestamp_millis();
+        self.llm_jobs.update_many(
+            doc! { "status": "running" },
+            doc! { "$set": {
+                "status": "ambiguous",
+                "error": "Process restarted while provider execution was in progress; provider outcome is unknown and automatic retry is unsafe",
+                "updated_at_ms": now_ms,
+            } },
+        ).await.map_err(|e| format!("Failed to classify interrupted LLM jobs: {}", e))?;
+
+        let mut cursor = self.llm_jobs.find(doc! { "status": { "$in": ["queued", "ambiguous"] } }).await
+            .map_err(|e| format!("Failed to load recovered LLM jobs: {}", e))?;
+        let mut jobs = Vec::new();
+        while let Some(document) = cursor.try_next().await
+            .map_err(|e| format!("Failed to read recovered LLM jobs: {}", e))? {
+            jobs.push(mongodb::bson::from_document(document)
+                .map_err(|e| format!("Invalid recovered LLM job: {}", e))?);
+        }
+        Ok(jobs)
+    }
+
     /// Return all single-request jobs which did not reach a terminal state.
     pub async fn load_unresolved_llm_jobs(&self) -> Result<Vec<DurableLlmJob>, String> {
-        let mut cursor = self.llm_jobs.find(doc! { "status": { "$in": ["queued", "running"] } }).await
+        let mut cursor = self.llm_jobs.find(doc! { "status": { "$in": ["queued", "running", "ambiguous"] } }).await
             .map_err(|e| format!("Failed to query unresolved LLM jobs: {}", e))?;
         let mut jobs = Vec::new();
         while let Some(document) = cursor.try_next().await
