@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use crate::admin::RequestStatsSnapshot;
 use crate::config::DbConfig;
 use crate::models::DocumentAnalysis;
+use crate::crawler::batch::PendingPage;
 
 /// A page stored in the index: source URL plus its structured analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,6 +249,9 @@ pub struct Store {
     /// `pages`/`excluded_patterns` - currently just the persisted request
     /// counters (see `load_stats`/`save_stats`).
     meta: Collection<mongodb::bson::Document>,
+    /// Durable provider batch jobs. These survive process restarts so the crawler
+    /// can resume polling and processing results after a Railway redeploy.
+    batch_jobs: Collection<mongodb::bson::Document>,
 }
 
 /// `_id` of the persisted request-counters document in the `meta` collection.
@@ -1356,15 +1360,94 @@ impl Store {
         let excluded_patterns: Collection<ExcludedPattern> =
             database.collection("excluded_patterns");
         let meta: Collection<mongodb::bson::Document> = database.collection("meta");
+        let batch_jobs: Collection<mongodb::bson::Document> = database.collection("llm_batch_jobs");
 
         let store = Self {
             pages,
             excluded_patterns,
             meta,
+            batch_jobs,
         };
         store.ensure_indexes().await?;
         store.backfill_untitled_status().await;
         Ok(store)
+    }
+
+    /// Persist the complete payload for a provider batch before submitting it.
+    /// The initial `submitting` state deliberately records the pages before the
+    /// external side effect, so a crash cannot silently discard the work.
+    pub async fn save_batch_job(
+        &self,
+        job_key: &str,
+        pages: &[PendingPage],
+        submitted_at: DateTime<Utc>,
+        status: &str,
+    ) -> Result<(), String> {
+        let pages = mongodb::bson::to_bson(pages)
+            .map_err(|e| format!("Failed to serialize LLM batch pages: {}", e))?;
+        self.batch_jobs
+            .update_one(
+                doc! { "_id": job_key },
+                doc! { "$set": {
+                    "status": status,
+                    "pages": pages,
+                    "submitted_at_ms": submitted_at.timestamp_millis(),
+                }},
+            )
+            .upsert(true)
+            .await
+            .map_err(|e| format!("Failed to persist LLM batch job: {}", e))?;
+        Ok(())
+    }
+
+    /// Attach the provider's batch ID only after it has accepted the job.
+    pub async fn mark_batch_job_submitted(&self, job_key: &str, batch_id: &str) -> Result<(), String> {
+        self.batch_jobs
+            .update_one(
+                doc! { "_id": job_key },
+                doc! { "$set": { "status": "submitted", "batch_id": batch_id } },
+            )
+            .await
+            .map_err(|e| format!("Failed to record provider batch ID: {}", e))?;
+        Ok(())
+    }
+
+    /// Restore only jobs with a known provider ID. A leftover `submitting`
+    /// record is intentionally not resubmitted automatically: the provider may
+    /// have accepted it just before the process died, and blind retry could bill
+    /// twice. Such records remain in Mongo for manual reconciliation.
+    pub async fn load_submitted_batch_jobs(
+        &self,
+    ) -> Result<Vec<(String, String, Vec<PendingPage>, DateTime<Utc>)>, String> {
+        let mut cursor = self.batch_jobs
+            .find(doc! { "status": "submitted" })
+            .await
+            .map_err(|e| format!("Failed to query persisted LLM batches: {}", e))?;
+        let mut jobs = Vec::new();
+        while let Some(document) = cursor.try_next().await
+            .map_err(|e| format!("Failed to read persisted LLM batches: {}", e))? {
+            let job_key = document.get_str("_id").unwrap_or_default().to_string();
+            let batch_id = document.get_str("batch_id").unwrap_or_default().to_string();
+            let Some(pages_value) = document.get("pages").cloned() else { continue; };
+            let pages: Vec<PendingPage> = mongodb::bson::from_bson(pages_value)
+                .map_err(|e| format!("Failed to deserialize persisted batch {}: {}", job_key, e))?;
+            let submitted_ms = document.get_i64("submitted_at_ms").unwrap_or_else(|_| Utc::now().timestamp_millis());
+            let submitted_at = DateTime::<Utc>::from_timestamp_millis(submitted_ms).unwrap_or_else(Utc::now);
+            if !job_key.is_empty() && !batch_id.is_empty() {
+                jobs.push((job_key, batch_id, pages, submitted_at));
+            }
+        }
+        Ok(jobs)
+    }
+
+    /// Remove a durable job only after it has been completed or deliberately
+    /// moved back to the crawler's retry path.
+    pub async fn delete_batch_job(&self, job_key: &str) -> Result<(), String> {
+        self.batch_jobs
+            .delete_one(doc! { "_id": job_key })
+            .await
+            .map_err(|e| format!("Failed to delete persisted LLM batch {}: {}", job_key, e))?;
+        Ok(())
     }
 
     /// Load the persisted request counters, if any (defaults to all zero
