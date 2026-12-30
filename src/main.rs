@@ -200,10 +200,11 @@ async fn recover_single_llm_jobs(state: &SharedState) {
                 }
             };
             let queued = refreshed.iter().filter(|job| job.status == "queued").count();
-            if !jobs.is_empty() {
+            let still_ambiguous = refreshed.iter().filter(|job| job.status == "ambiguous").count();
+            if !refreshed.is_empty() {
                 tracing::warn!(
-                    "Recovered {} unresolved single-request LLM job(s): {} queued (not yet submitted), {} ambiguous (provider outcome unknown; not automatically retried)",
-                    jobs.len(), queued, ambiguous
+                    "Recovered {} unresolved single-request LLM job(s): {} queued (eligible only after safe recovery checks), {} ambiguous (provider outcome remains unresolved; not automatically retried)",
+                    refreshed.len(), queued, still_ambiguous
                 );
             }
             if queued > 0 {
