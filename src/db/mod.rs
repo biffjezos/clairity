@@ -267,6 +267,32 @@ pub struct DurableBatchJob {
     pub updated_at_ms: i64,
 }
 
+/// Durable record for one non-batch LLM request. The request and eventual
+/// result are stored as BSON documents so the DB layer does not depend on
+/// provider-specific request/response types.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DurableLlmJob {
+    #[serde(rename = "_id")]
+    pub job_id: String,
+    pub status: String,
+    pub provider: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub request: mongodb::bson::Document,
+    #[serde(default)]
+    pub result: Option<mongodb::bson::Document>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub completed_at_ms: Option<i64>,
+    #[serde(default)]
+    pub schema_version: i32,
+}
+
 /// MongoDB-backed store for indexed pages.
 #[derive(Clone)]
 pub struct Store {
@@ -276,6 +302,8 @@ pub struct Store {
     /// `pages`/`excluded_patterns` - currently just the persisted request
     /// counters (see `load_stats`/`save_stats`).
     meta: Collection<mongodb::bson::Document>,
+    /// Durable single-request LLM jobs, separate from provider batch jobs.
+    llm_jobs: Collection<mongodb::bson::Document>,
     /// Durable provider batch jobs. These survive process restarts so the crawler
     /// can resume polling and processing results after a Railway redeploy.
     batch_jobs: Collection<mongodb::bson::Document>,
@@ -1389,6 +1417,7 @@ impl Store {
         let excluded_patterns: Collection<ExcludedPattern> =
             database.collection("excluded_patterns");
         let meta: Collection<mongodb::bson::Document> = database.collection("meta");
+        let llm_jobs: Collection<mongodb::bson::Document> = database.collection("llm_jobs");
         let batch_jobs: Collection<mongodb::bson::Document> = database.collection("llm_batch_jobs");
         let batch_pending: Collection<mongodb::bson::Document> = database.collection("llm_batch_pending");
 
@@ -1396,12 +1425,118 @@ impl Store {
             pages,
             excluded_patterns,
             meta,
+            llm_jobs,
             batch_jobs,
             batch_pending,
         };
         store.ensure_indexes().await?;
         store.backfill_untitled_status().await;
         Ok(store)
+    }
+
+    /// Insert a single-request LLM job before calling the provider. Repeating
+    /// the same ID is idempotent only when the original request is identical.
+    pub async fn save_llm_job(
+        &self,
+        job_id: &str,
+        provider: &str,
+        model: Option<&str>,
+        request: &mongodb::bson::Document,
+    ) -> Result<(), String> {
+        if job_id.trim().is_empty() || provider.trim().is_empty() {
+            return Err("Cannot persist an LLM job without job ID and provider".to_string());
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        self.llm_jobs.update_one(
+            doc! { "_id": job_id },
+            doc! { "$setOnInsert": {
+                "status": "queued",
+                "provider": provider,
+                "model": model,
+                "request": request.clone(),
+                "result": mongodb::bson::Bson::Null,
+                "error": mongodb::bson::Bson::Null,
+                "created_at_ms": now_ms,
+                "updated_at_ms": now_ms,
+                "completed_at_ms": mongodb::bson::Bson::Null,
+                "schema_version": 1_i32,
+            }},
+        ).upsert(true).await
+          .map_err(|e| format!("Failed to persist LLM job {}: {}", job_id, e))?;
+
+        let stored = self.llm_jobs.find_one(doc! { "_id": job_id }).await
+            .map_err(|e| format!("Failed to verify LLM job {}: {}", job_id, e))?
+            .ok_or_else(|| format!("LLM job {} disappeared after upsert", job_id))?;
+        let durable: DurableLlmJob = mongodb::bson::from_document(stored)
+            .map_err(|e| format!("Persisted LLM job {} is invalid: {}", job_id, e))?;
+        if durable.provider != provider || durable.model.as_deref() != model || durable.request != *request {
+            return Err(format!("Durable LLM job key collision: {} identifies a different request", job_id));
+        }
+        Ok(())
+    }
+
+    /// Mark a single request as actively executing. Idempotent for a job
+    /// already in this state; terminal states cannot be reopened accidentally.
+    pub async fn mark_llm_job_running(&self, job_id: &str) -> Result<(), String> {
+        let result = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": "queued" },
+            doc! { "$set": { "status": "running", "updated_at_ms": Utc::now().timestamp_millis() } },
+        ).await.map_err(|e| format!("Failed to start LLM job {}: {}", job_id, e))?;
+        if result.matched_count == 0 {
+            let existing = self.llm_jobs.find_one(doc! { "_id": job_id }).await
+                .map_err(|e| format!("Failed to verify LLM job {}: {}", job_id, e))?;
+            if existing.as_ref().and_then(|d| d.get_str("status").ok()) == Some("running") {
+                return Ok(());
+            }
+            return Err(format!("LLM job {} is missing or is not queued", job_id));
+        }
+        Ok(())
+    }
+
+    /// Store the provider result before returning it to the caller.
+    pub async fn complete_llm_job(&self, job_id: &str, result_doc: &mongodb::bson::Document) -> Result<(), String> {
+        let now_ms = Utc::now().timestamp_millis();
+        let update = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": { "$in": ["queued", "running"] } },
+            doc! { "$set": { "status": "completed", "result": result_doc.clone(), "error": mongodb::bson::Bson::Null,
+                "updated_at_ms": now_ms, "completed_at_ms": now_ms } },
+        ).await.map_err(|e| format!("Failed to persist result for LLM job {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            let existing = self.llm_jobs.find_one(doc! { "_id": job_id }).await
+                .map_err(|e| format!("Failed to verify completed LLM job {}: {}", job_id, e))?;
+            if existing.as_ref().and_then(|d| d.get_str("status").ok()) == Some("completed")
+                && existing.as_ref().and_then(|d| d.get_document("result").ok()) == Some(result_doc) {
+                return Ok(());
+            }
+            return Err(format!("LLM job {} is missing, terminal, or has a conflicting result", job_id));
+        }
+        Ok(())
+    }
+
+    /// Record a terminal request error without deleting the original request.
+    pub async fn fail_llm_job(&self, job_id: &str, error: &str) -> Result<(), String> {
+        let now_ms = Utc::now().timestamp_millis();
+        let update = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": { "$in": ["queued", "running"] } },
+            doc! { "$set": { "status": "failed", "error": error, "updated_at_ms": now_ms, "completed_at_ms": now_ms } },
+        ).await.map_err(|e| format!("Failed to persist failure for LLM job {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!("LLM job {} is missing or already terminal", job_id));
+        }
+        Ok(())
+    }
+
+    /// Return all single-request jobs which did not reach a terminal state.
+    pub async fn load_unresolved_llm_jobs(&self) -> Result<Vec<DurableLlmJob>, String> {
+        let mut cursor = self.llm_jobs.find(doc! { "status": { "$in": ["queued", "running"] } }).await
+            .map_err(|e| format!("Failed to query unresolved LLM jobs: {}", e))?;
+        let mut jobs = Vec::new();
+        while let Some(document) = cursor.try_next().await
+            .map_err(|e| format!("Failed to read unresolved LLM jobs: {}", e))? {
+            jobs.push(mongodb::bson::from_document(document)
+                .map_err(|e| format!("Invalid durable LLM job: {}", e))?);
+        }
+        Ok(jobs)
     }
 
     /// Persist one fully-preprocessed page waiting for batch submission.
@@ -2270,6 +2405,12 @@ impl Store {
             .create_index(unique_pattern_index)
             .await
             .map_err(|e| format!("Failed to create pattern index: {}", e))?;
+
+        let llm_job_status_index = IndexModel::builder()
+            .keys(doc! { "status": 1, "created_at_ms": 1 })
+            .build();
+        self.llm_jobs.create_index(llm_job_status_index).await
+            .map_err(|e| format!("Failed to create LLM job status index: {}", e))?;
 
         // Recovery frequently filters by lifecycle status and looks up a
         // provider batch ID. These indexes keep that reconciliation bounded
@@ -3396,6 +3537,48 @@ impl Store {
 mod tests {
     use super::*;
     use crate::models::DocumentAnalysis;
+
+    #[test]
+    fn durable_single_llm_job_schema_round_trips_request_and_result() {
+        let job = DurableLlmJob {
+            job_id: "single-test".to_string(),
+            status: "completed".to_string(),
+            provider: "openai".to_string(),
+            model: Some("gpt-test".to_string()),
+            request: mongodb::bson::doc! { "input": "hello" },
+            result: Some(mongodb::bson::doc! { "output": "world" }),
+            error: None,
+            created_at_ms: 10,
+            updated_at_ms: 20,
+            completed_at_ms: Some(20),
+            schema_version: 1,
+        };
+        let document = mongodb::bson::to_document(&job).expect("serialize durable single job");
+        let restored: DurableLlmJob = mongodb::bson::from_document(document)
+            .expect("deserialize durable single job");
+        assert_eq!(restored.job_id, job.job_id);
+        assert_eq!(restored.provider, "openai");
+        assert_eq!(restored.request, job.request);
+        assert_eq!(restored.result, job.result);
+        assert_eq!(restored.completed_at_ms, Some(20));
+    }
+
+    #[test]
+    fn durable_single_llm_job_schema_reads_legacy_minimal_records() {
+        let document = mongodb::bson::doc! {
+            "_id": "legacy-single",
+            "status": "running",
+            "provider": "openai",
+            "request": { "input": "hello" },
+        };
+        let restored: DurableLlmJob = mongodb::bson::from_document(document)
+            .expect("deserialize legacy single job");
+        assert_eq!(restored.job_id, "legacy-single");
+        assert_eq!(restored.model, None);
+        assert_eq!(restored.result, None);
+        assert_eq!(restored.error, None);
+        assert_eq!(restored.schema_version, 0);
+    }
 
     #[test]
     fn durable_batch_job_schema_round_trips_persisted_lifecycle_fields() {
