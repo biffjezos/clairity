@@ -554,6 +554,7 @@ mod tests {
         let backend = AnthropicBackend::new("test".into(), "model".into(), 5);
         let result = backend.lookup_sync_request(super::super::SyncRequestLookupQuery {
             provider_request_id: Some("msg_test"),
+            clairity_job_id: None,
             idempotency_key: None,
         }).await;
         assert!(matches!(result, Err(LlmError::UnsupportedBackend(_))));
