@@ -1205,12 +1205,17 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
 /// already-fetched pages are put straight back into the batch buffer for
 /// the next submission attempt (see `requeue_batch`) - not re-crawled -
 /// since nothing about the fetch/extraction step was at fault.
-async fn submit_pending_batch(state: &SharedState, pages: Vec<crate::crawler::batch::PendingPage>, reason: &str) {
+async fn submit_pending_batch(
+    state: &SharedState,
+    mut pages: Vec<crate::crawler::batch::PendingPage>,
+    reason: &str,
+) {
     let Some(llm_config) = state.config.llm_index.as_ref().or(state.config.llm.as_ref()) else {
         tracing::error!("Cannot submit batch: no LLM backend configured (SERVICE_MODE does not include an LLM backend)");
         requeue_batch(state, pages, "no LLM backend available");
         return;
     };
+
     let backend = match crate::llm::create_backend(llm_config).await {
         Ok(b) => b,
         Err(e) => {
@@ -1220,10 +1225,20 @@ async fn submit_pending_batch(state: &SharedState, pages: Vec<crate::crawler::ba
         }
     };
 
+    // Remove duplicate canonical URLs before submitting.
+    let mut seen = std::collections::HashSet::new();
+    pages.retain(|p| seen.insert(p.canonical_url.clone()));
+
+    // Remove duplicate canonical URLs before submitting.
+    let mut seen = std::collections::HashSet::new();
+    pages.retain(|p| seen.insert(p.canonical_url.clone()));
+    
+    // Use unique IDs within this batch, independent of page URLs.
     let requests: Vec<crate::llm::BatchRequest> = pages
         .iter()
-        .map(|p| crate::llm::BatchRequest {
-            custom_id: p.canonical_url.clone(),
+        .enumerate()
+        .map(|(i, p)| crate::llm::BatchRequest {
+            custom_id: format!("page-{:05}", i),
             prompt: p.prompt.clone(),
             cache_boundary: p.cache_boundary,
         })
@@ -1281,14 +1296,11 @@ async fn finish_completed_batch(
     > = results.into_iter().map(|r| (r.custom_id, (r.response, r.usage))).collect();
 
     let settings = db.load_settings().await.unwrap_or_default();
-    for page in &batch.pages {
-        let (outcome, usage) = by_custom_id.remove(&page.canonical_url).unwrap_or_else(|| {
+    for (i, page) in batch.pages.iter().enumerate() {
+        let custom_id = format!("page-{:05}", i);
+        let (outcome, usage) = by_custom_id.remove(&custom_id).unwrap_or_else(|| {
             (Err("No result returned for this page in the batch".to_string()), None)
-        });
-        if let Err(e) = finish_page(state, db, &settings, page, model_name, outcome, usage).await {
-            tracing::warn!("Failed to finish batched page {}: {}", page.url, e);
-        }
-    }
+    });
 }
 
 /// Requeue every page in a batch that failed, timed out, or otherwise
