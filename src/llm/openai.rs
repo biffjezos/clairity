@@ -300,7 +300,7 @@ impl LlmBackend for OpenAiBackend {
         // OpenAI and Mistral both persist caller-supplied batch metadata and
         // return it from their batch-listing endpoints.
         if let Some(metadata) = metadata {
-            job_body["metadata"] = metadata.clone();
+            job_body["metadata"] = (*metadata).clone();
         }
 
         let response = tokio::time::timeout(
