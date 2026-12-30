@@ -175,6 +175,8 @@ pub struct SyncRequestCapabilities {
     pub idempotency_key: bool,
     /// The provider can retrieve the final outcome using a provider request ID.
     pub lookup_by_request_id: bool,
+    /// The provider can retrieve the outcome using caller-supplied metadata.
+    pub lookup_by_metadata: bool,
     /// The provider can retrieve the outcome using the caller's idempotency key.
     pub lookup_by_idempotency_key: bool,
 }
@@ -186,6 +188,8 @@ pub struct SyncRequestCapabilities {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SyncRequestLookupQuery<'a> {
     pub provider_request_id: Option<&'a str>,
+    /// Durable Clairity job ID embedded in provider-visible request metadata.
+    pub clairity_job_id: Option<&'a str>,
     pub idempotency_key: Option<&'a str>,
 }
 
