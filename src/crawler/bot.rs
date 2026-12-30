@@ -86,12 +86,14 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
             return;
         }
     };
-    if unresolved.is_empty() {
-        return;
-    }
-
+    // Provider inventory must run even when MongoDB has no unresolved
+    // submissions: otherwise a provider-side Clairity batch whose Mongo
+    // record was deleted is invisible unless some unrelated job is also
+    // stuck in "submitting".
     let Some(llm_config) = state.config.llm_index.as_ref().or(state.config.llm.as_ref()) else {
-        tracing::warn!("{} unresolved LLM batch job(s) cannot be reconciled: no LLM backend configured", unresolved.len());
+        if !unresolved.is_empty() {
+            tracing::warn!("{} unresolved LLM batch job(s) cannot be reconciled: no LLM backend configured", unresolved.len());
+        }
         return;
     };
     let backend = match crate::llm::create_backend(llm_config).await {
