@@ -1228,10 +1228,6 @@ async fn submit_pending_batch(
     // Remove duplicate canonical URLs before submitting.
     let mut seen = std::collections::HashSet::new();
     pages.retain(|p| seen.insert(p.canonical_url.clone()));
-
-    // Remove duplicate canonical URLs before submitting.
-    let mut seen = std::collections::HashSet::new();
-    pages.retain(|p| seen.insert(p.canonical_url.clone()));
     
     // Use unique IDs within this batch, independent of page URLs.
     let requests: Vec<crate::llm::BatchRequest> = pages
