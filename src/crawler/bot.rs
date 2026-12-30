@@ -62,6 +62,18 @@ fn provider_batches_matching_job<'a>(
         .collect()
 }
 
+/// Match a completed Anthropic batch to a durable job using the request
+/// custom IDs embedded at submission. Require the exact job-key prefix and a
+/// numeric page suffix; approximate/prefix-only matches are not safe.
+fn anthropic_results_match_job(custom_ids: &[String], job_key: &str) -> bool {
+    let prefix = format!("{}-p", job_key);
+    custom_ids.iter().any(|custom_id| {
+        custom_id.strip_prefix(&prefix)
+            .map(|suffix| suffix.len() >= 5 && suffix.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or(false)
+    })
+}
+
 /// Return provider batches carrying a Clairity job key that has no durable
 /// MongoDB record. Only explicit provider metadata is considered; timestamps,
 /// models, and request counts are not safe identifiers.
@@ -143,43 +155,80 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
         Err(e) => tracing::error!("Could not inventory durable batch jobs for orphan detection: {}", e),
     }
 
-    for job_key in unresolved {
-        let matches = provider_batches_matching_job(&provider_batches, &job_key);
+    // Anthropic does not expose custom IDs while a batch is processing, but
+    // completed batches expose them in the results JSONL. Cache each result
+    // inventory so multiple unresolved jobs don't download the same file.
+    let mut anthropic_result_ids: std::collections::HashMap<String, Option<Vec<String>>> =
+        std::collections::HashMap::new();
 
-        match matches.as_slice() {
-            [batch] => {
-                match db.mark_batch_job_submitted(&job_key, &batch.id).await {
+    for job_key in unresolved {
+        let metadata_matches = provider_batches_matching_job(&provider_batches, &job_key);
+        let mut matching_batch_ids: Vec<String> =
+            metadata_matches.iter().map(|batch| batch.id.clone()).collect();
+        let mut result_inventory_incomplete = false;
+
+        if matching_batch_ids.is_empty()
+            && matches!(backend.backend_type(), crate::llm::BackendType::Anthropic)
+        {
+            for batch in provider_batches.iter().filter(|batch| batch.status == "ended") {
+                if !anthropic_result_ids.contains_key(&batch.id) {
+                    let ids = match backend.fetch_batch_results(&batch.id).await {
+                        Ok(results) => Some(results.into_iter().map(|result| result.custom_id).collect()),
+                        Err(e) => {
+                            tracing::warn!(
+                                "Could not inspect completed Anthropic batch {} during reconciliation: {}",
+                                batch.id, e
+                            );
+                            None
+                        }
+                    };
+                    anthropic_result_ids.insert(batch.id.clone(), ids);
+                }
+
+                match anthropic_result_ids.get(&batch.id) {
+                    Some(Some(ids)) if anthropic_results_match_job(ids, &job_key) => {
+                        matching_batch_ids.push(batch.id.clone());
+                    }
+                    Some(None) => result_inventory_incomplete = true,
+                    _ => {}
+                }
+            }
+        }
+
+        match matching_batch_ids.as_slice() {
+            [batch_id] => {
+                match db.mark_batch_job_submitted(&job_key, batch_id).await {
                     Ok(()) => {
-                        tracing::warn!("Reconciled durable batch job {} to provider batch {}", job_key, batch.id);
+                        tracing::warn!("Reconciled durable batch job {} to provider batch {}", job_key, batch_id);
                         state.events.push(
                             "(batch)",
                             "reconciled provider batch",
-                            Some(format!("{} -> {}", job_key, batch.id)),
+                            Some(format!("{} -> {}", job_key, batch_id)),
                         );
                     }
-                    Err(e) => tracing::error!("Provider batch {} matched {}, but MongoDB update failed: {}", batch.id, job_key, e),
+                    Err(e) => tracing::error!("Provider batch {} matched {}, but MongoDB update failed: {}", batch_id, job_key, e),
                 }
             }
             [] => {
-                let reason = format!(
-                    "No provider batch exposes correlation metadata for {:?}; job remains quarantined and will not be resubmitted",
-                    backend.backend_type()
-                );
+                let reason = if result_inventory_incomplete {
+                    "One or more completed Anthropic result files could not be inspected; job remains quarantined and will be retried during the next reconciliation"
+                } else if matches!(backend.backend_type(), crate::llm::BackendType::Anthropic) {
+                    "No completed Anthropic batch result contains this job's exact request custom IDs; in-progress batches cannot yet be identified"
+                } else {
+                    "No provider batch exposes matching correlation metadata"
+                };
                 tracing::warn!("Durable batch job {} remains unresolved: {}", job_key, reason);
-                // Make the quarantine visible in the admin event stream as
-                // well as logs. In particular, Anthropic's batch listing
-                // omits the metadata needed to safely recover a lost ID.
                 state.events.push(
                     "(batch)",
                     "manual reconciliation required",
-                    Some(format!("{}: {}", job_key, reason)),
+                    Some(format!("{}: {}; will not resubmit automatically", job_key, reason)),
                 );
             }
             _ => {
                 tracing::error!(
                     "Durable batch job {} has {} provider matches; refusing ambiguous reconciliation",
                     job_key,
-                    matches.len()
+                    matching_batch_ids.len()
                 );
                 state.events.push(
                     "(batch)",
@@ -187,7 +236,7 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
                     Some(format!(
                         "{}: {} provider matches; refusing ambiguous reconciliation",
                         job_key,
-                        matches.len()
+                        matching_batch_ids.len()
                     )),
                 );
             },
@@ -1640,6 +1689,27 @@ mod batch_reconciliation_tests {
         assert_eq!(id, "batch-1760000000000-18446744073709551615-p00007");
         assert!(id.len() <= 64);
         assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    }
+
+    #[test]
+    fn anthropic_completed_results_match_exact_durable_job_custom_ids() {
+        let ids = vec![
+            "batch-123-456-p00000".to_string(),
+            "batch-123-456-p00001".to_string(),
+        ];
+        assert!(anthropic_results_match_job(&ids, "batch-123-456"));
+        assert!(!anthropic_results_match_job(&ids, "batch-123"));
+        assert!(!anthropic_results_match_job(&ids, "batch-123-45"));
+    }
+
+    #[test]
+    fn anthropic_custom_id_match_rejects_malformed_page_suffixes() {
+        let ids = vec![
+            "batch-123-456-pabcde".to_string(),
+            "batch-123-456-p0000".to_string(),
+            "batch-123-456-p00005-extra".to_string(),
+        ];
+        assert!(!anthropic_results_match_job(&ids, "batch-123-456"));
     }
 
     #[test]
