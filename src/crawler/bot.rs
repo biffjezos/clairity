@@ -1576,10 +1576,27 @@ async fn finish_completed_batch(
     mut batch: crate::crawler::batch::InFlightBatch,
     model_name: &str,
 ) -> Option<crate::crawler::batch::InFlightBatch> {
-    let results = match backend.fetch_batch_results(&batch.batch_id).await {
-        Ok(r) => r,
+    // Prefer the immutable MongoDB snapshot on every retry/restart. If the
+    // provider download succeeds, persist the entire response before touching
+    // any page so a later interruption never requires another result download.
+    let results = match db.load_batch_result_payload(&batch.job_key).await {
+        Ok(Some(results)) => results,
+        Ok(None) => {
+            let results = match backend.fetch_batch_results(&batch.batch_id).await {
+                Ok(results) => results,
+                Err(e) => {
+                    tracing::warn!("Failed to fetch results for batch {}: {}", batch.batch_id, e);
+                    return Some(batch);
+                }
+            };
+            if let Err(e) = db.save_batch_result_payload(&batch.job_key, &results).await {
+                tracing::error!("Fetched results for batch {} but could not persist them: {}", batch.batch_id, e);
+                return Some(batch);
+            }
+            results
+        }
         Err(e) => {
-            tracing::warn!("Failed to fetch results for batch {}: {}", batch.batch_id, e);
+            tracing::error!("Could not load persisted results for batch {}: {}", batch.batch_id, e);
             return Some(batch);
         }
     };
