@@ -3656,6 +3656,35 @@ mod tests {
     }
 
     #[test]
+    fn durable_batch_result_payload_round_trips_success_error_and_usage() {
+        let results = vec![
+            crate::llm::BatchResult {
+                custom_id: "job-p00000".to_string(),
+                response: Ok("{\"title\":\"A\"}".to_string()),
+                usage: Some(crate::llm::TokenUsage { prompt_tokens: 10, completion_tokens: 5, cached_tokens: 2 }),
+            },
+            crate::llm::BatchResult {
+                custom_id: "job-p00001".to_string(),
+                response: Err("provider item failed".to_string()),
+                usage: None,
+            },
+        ];
+        let payload = mongodb::bson::to_bson(&results).expect("serialize provider results");
+        let restored: Vec<crate::llm::BatchResult> = mongodb::bson::from_bson(payload)
+            .expect("deserialize provider results");
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].custom_id, "job-p00000");
+        assert_eq!(restored[0].response.as_ref().unwrap(), "{\"title\":\"A\"}");
+        let usage = restored[0].usage.expect("usage should round-trip");
+        assert_eq!(usage.prompt_tokens, 10);
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(usage.cached_tokens, 2);
+        assert_eq!(restored[1].custom_id, "job-p00001");
+        assert_eq!(restored[1].response.as_ref().unwrap_err(), "provider item failed");
+        assert!(restored[1].usage.is_none());
+    }
+
+    #[test]
     fn durable_batch_job_schema_reads_older_records_without_new_metadata() {
         let document = mongodb::bson::doc! {
             "_id": "legacy-job",
