@@ -171,6 +171,26 @@ async fn restore_persisted_state(state: &SharedState) {
     }
 }
 
+/// Classify interrupted single-request LLM work before background workers start.
+/// Queued records are safe candidates for a future retry; running records are
+/// ambiguous because the provider may already have accepted the request.
+async fn recover_single_llm_jobs(state: &SharedState) {
+    let Some(db) = &state.db else { return; };
+    match db.recover_interrupted_llm_jobs().await {
+        Ok(jobs) => {
+            let queued = jobs.iter().filter(|job| job.status == "queued").count();
+            let ambiguous = jobs.iter().filter(|job| job.status == "ambiguous").count();
+            if !jobs.is_empty() {
+                tracing::warn!(
+                    "Recovered {} unresolved single-request LLM job(s): {} queued (not yet submitted), {} ambiguous (provider outcome unknown; not automatically retried)",
+                    jobs.len(), queued, ambiguous
+                );
+            }
+        }
+        Err(e) => tracing::error!("Failed to recover interrupted single-request LLM jobs: {}", e),
+    }
+}
+
 /// `ServiceMode::All`/`Api` startup: identical DB/semantic connection,
 /// background crawler bot, and stats-flush loop either way - the only
 /// difference is whether the public search UI is mounted (`include_ui`),
@@ -187,6 +207,7 @@ async fn run_api_or_all_mode(config: AppConfig, include_ui: bool) {
     let state = build_state(config, db, semantic, None);
 
     restore_persisted_state(&state).await;
+    recover_single_llm_jobs(&state).await;
 
     let app = if include_ui {
         create_router(state.clone())
