@@ -650,6 +650,119 @@ pub fn llm_execution_owner_id() -> &'static str {
     })
 }
 
+/// Submit a durable one-request provider batch for Anthropic/Mistral and wait
+/// for its terminal result. The durable job ID is the provider custom_id; Mistral
+/// also receives it as batch metadata. Persist the provider batch ID before polling
+/// so a process restart can resume without submitting duplicate work.
+async fn run_durable_provider_batch(
+    backend: &dyn crate::llm::LlmBackend,
+    db: &crate::db::Store,
+    job_id: &str,
+    prompt: &str,
+    cache_boundary: Option<usize>,
+) -> Result<crate::llm::AnalyzeResult, String> {
+    let metadata = serde_json::json!({ "clairity_job_id": job_id });
+    let requests = [crate::llm::BatchRequest {
+        custom_id: job_id.to_string(),
+        prompt: prompt.to_string(),
+        cache_boundary,
+    }];
+    let batch_id = backend.submit_batch_with_metadata(&requests, &metadata).await
+        .map_err(|e| format!("Failed to submit durable provider batch: {}", e))?;
+    db.record_llm_provider_batch_id(job_id, &batch_id).await?;
+
+    loop {
+        match backend.poll_batch(&batch_id).await
+            .map_err(|e| format!("Failed to poll durable provider batch {}: {}", batch_id, e))? {
+            crate::llm::BatchStatus::Pending => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+            crate::llm::BatchStatus::Failed(reason) => {
+                return Err(format!("Durable provider batch {} failed: {}", batch_id, reason));
+            }
+            crate::llm::BatchStatus::Completed => {
+                let results = backend.fetch_batch_results(&batch_id).await
+                    .map_err(|e| format!("Failed to fetch durable provider batch {}: {}", batch_id, e))?;
+                let matches = results.into_iter().filter(|result| result.custom_id == job_id).collect::<Vec<_>>();
+                if matches.len() != 1 {
+                    return Err(format!(
+                        "Durable provider batch {} returned {} results for job {}; expected exactly one",
+                        batch_id, matches.len(), job_id
+                    ));
+                }
+                let result = matches.into_iter().next().unwrap();
+                let text = result.response.map_err(|e| format!("Provider batch request failed: {}", e))?;
+                return Ok(crate::llm::AnalyzeResult {
+                    text,
+                    usage: result.usage,
+                    provider_request_id: None,
+                });
+            }
+        }
+    }
+}
+
+/// Recover a durable Anthropic/Mistral batch after restart. Mistral's batch-level
+/// metadata can identify even an in-progress batch. Anthropic does not expose
+/// custom IDs until results exist, so only ended batches are candidates there.
+async fn lookup_durable_provider_batch(
+    backend: &dyn crate::llm::LlmBackend,
+    db: &crate::db::Store,
+    job: &crate::db::DurableLlmJob,
+) -> Result<crate::llm::SyncRequestLookup, String> {
+    let mut batch_id = job.provider_batch_id.clone();
+    if batch_id.is_none() {
+        let batches = backend.list_batches().await
+            .map_err(|e| format!("Failed to list provider batches: {}", e))?;
+        let mut candidates = Vec::new();
+        if job.provider == "mistral" {
+            for batch in batches {
+                if batch.metadata.as_ref()
+                    .and_then(|value| value.get("clairity_job_id"))
+                    .and_then(serde_json::Value::as_str) == Some(job.job_id.as_str()) {
+                    candidates.push(batch.id);
+                }
+            }
+        } else if job.provider == "anthropic" {
+            for batch in batches.into_iter().filter(|batch| batch.status == "ended") {
+                if let Ok(results) = backend.fetch_batch_results(&batch.id).await {
+                    if results.iter().any(|result| result.custom_id == job.job_id) {
+                        candidates.push(batch.id);
+                    }
+                }
+            }
+        }
+        candidates.sort();
+        candidates.dedup();
+        if candidates.len() != 1 {
+            return Ok(crate::llm::SyncRequestLookup::Unknown);
+        }
+        batch_id = candidates.into_iter().next();
+    }
+    let batch_id = batch_id.unwrap();
+    db.record_llm_provider_batch_id(&job.job_id, &batch_id).await?;
+    match backend.poll_batch(&batch_id).await
+        .map_err(|e| format!("Failed to poll recovered provider batch {}: {}", batch_id, e))? {
+        crate::llm::BatchStatus::Pending => Ok(crate::llm::SyncRequestLookup::Pending),
+        crate::llm::BatchStatus::Failed(_) => Ok(crate::llm::SyncRequestLookup::Unknown),
+        crate::llm::BatchStatus::Completed => {
+            let results = backend.fetch_batch_results(&batch_id).await
+                .map_err(|e| format!("Failed to fetch recovered provider batch {}: {}", batch_id, e))?;
+            let matches = results.into_iter().filter(|result| result.custom_id == job.job_id).collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Ok(crate::llm::SyncRequestLookup::Unknown);
+            }
+            let result = matches.into_iter().next().unwrap();
+            match result.response {
+                Ok(text) => Ok(crate::llm::SyncRequestLookup::Completed(crate::llm::AnalyzeResult {
+                    text,
+                    usage: result.usage,
+                    provider_request_id: None,
+                })),
+                Err(_) => Ok(crate::llm::SyncRequestLookup::Unknown),
+            }
+        }
+    }
+}
+
 /// Run a synchronous LLM request with a durable ledger entry when MongoDB is
 /// configured. The full request is committed before the provider is called;
 /// the raw response and parsed result are committed before success is returned.
@@ -696,15 +809,18 @@ pub async fn run_analysis_with_store(
     let correlation_metadata = db.map(|_| {
         serde_json::json!({ "clairity_job_id": job_id })
     });
-    let result = match backend
-        .analyze_with_metadata(
+    let result = match if db.is_some()
+        && matches!(llm_config.backend_type, crate::llm::BackendType::Anthropic | crate::llm::BackendType::Mistral) {
+        run_durable_provider_batch(backend.as_ref(), db.unwrap(), &job_id, &prompt, cache_boundary).await
+    } else {
+        backend.analyze_with_metadata(
             &prompt,
             cleaned_document,
             analysis_config,
             cache_boundary,
             correlation_metadata.as_ref(),
-        )
-        .await {
+        ).await.map_err(|error| error.to_string())
+    } {
         Ok(result) => result,
         Err(error) => {
             let message = format!("LLM error: {}", error);
@@ -786,13 +902,17 @@ pub async fn resume_queued_single_llm_jobs(
         let correlation_metadata = serde_json::json!({
             "clairity_job_id": job.job_id,
         });
-        match backend.analyze_with_metadata(
-            prompt,
-            &document,
-            &analysis_config,
-            cache_boundary,
-            Some(&correlation_metadata),
-        ).await {
+        match if matches!(llm_config.backend_type, crate::llm::BackendType::Anthropic | crate::llm::BackendType::Mistral) {
+            run_durable_provider_batch(backend.as_ref(), db, &job.job_id, prompt, cache_boundary).await
+        } else {
+            backend.analyze_with_metadata(
+                prompt,
+                &document,
+                &analysis_config,
+                cache_boundary,
+                Some(&correlation_metadata),
+            ).await.map_err(|error| error.to_string())
+        } {
             Ok(result) => {
                 if let Some(provider_request_id) = result.provider_request_id.as_deref() {
                     db.record_llm_provider_request_id(&job.job_id, provider_request_id).await?;
@@ -855,7 +975,9 @@ pub async fn reconcile_ambiguous_single_llm_jobs(
 
         let provider_request_id = job.provider_request_id.as_deref()
             .filter(|id| !id.trim().is_empty());
-        let lookup = if (provider_request_id.is_some() && capabilities.lookup_by_request_id)
+        let lookup = if matches!(llm_config.backend_type, crate::llm::BackendType::Anthropic | crate::llm::BackendType::Mistral) {
+            lookup_durable_provider_batch(backend.as_ref(), db, &job).await
+        } else if (provider_request_id.is_some() && capabilities.lookup_by_request_id)
             || capabilities.lookup_by_metadata {
             backend.lookup_sync_request(crate::llm::SyncRequestLookupQuery {
                 provider_request_id,
