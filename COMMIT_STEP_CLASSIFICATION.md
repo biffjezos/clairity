@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `34c6ccf3928b770c1baa7956957e323eda9da4be`
+**Latest classified commit:** `4cbbb02b38199fbda2a933ab08d580714f5adcc7`
 
 ## How to read this classification
 
@@ -64,7 +64,7 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `66c35dc434b63dad2490ac5d4a799143474426f7` — Run queued single LLM recovery at startup
 - `347f45f954e39e35c33aa4d01f2dfbf43285d20c` — Add atomic claim for queued single LLM recovery
 - `34c6ccf3928b770c1baa7956957e323eda9da4be` — Use exclusive claims for queued LLM recovery
-- TODO — Define a provider capability contract for synchronous request idempotency and request/result lookup, including explicit unsupported-capability behavior.
+- `4cbbb02b38199fbda2a933ab08d580714f5adcc7` — Define synchronous request recovery capability contract
 - TODO — Implement and verify the supported idempotency or lookup behavior separately for each configured provider; do not assume cross-provider semantics.
 - TODO — Persist the stable idempotency key and any provider request identifier before or as part of dispatch, so recovery has the identifiers needed for reconciliation.
 - TODO — Reconcile ambiguous jobs against provider state at startup and during recovery, recording verified completed, not-accepted, and still-unknown outcomes without blindly resubmitting.
