@@ -252,6 +252,8 @@ pub struct Store {
     /// Durable provider batch jobs. These survive process restarts so the crawler
     /// can resume polling and processing results after a Railway redeploy.
     batch_jobs: Collection<mongodb::bson::Document>,
+    /// Pages buffered for a future batch submission, persisted individually.
+    batch_pending: Collection<mongodb::bson::Document>,
 }
 
 /// `_id` of the persisted request-counters document in the `meta` collection.
@@ -1361,16 +1363,81 @@ impl Store {
             database.collection("excluded_patterns");
         let meta: Collection<mongodb::bson::Document> = database.collection("meta");
         let batch_jobs: Collection<mongodb::bson::Document> = database.collection("llm_batch_jobs");
+        let batch_pending: Collection<mongodb::bson::Document> = database.collection("llm_batch_pending");
 
         let store = Self {
             pages,
             excluded_patterns,
             meta,
             batch_jobs,
+            batch_pending,
         };
         store.ensure_indexes().await?;
         store.backfill_untitled_status().await;
         Ok(store)
+    }
+
+    /// Persist one fully-preprocessed page waiting for batch submission.
+    /// Canonical URL is the stable key, so duplicate crawls replace one item.
+    pub async fn save_pending_batch_page(&self, page: &PendingPage) -> Result<(), String> {
+        let canonical_url = page.canonical_url.clone();
+        let page = mongodb::bson::to_bson(page)
+            .map_err(|e| format!("Failed to serialize pending batch page: {}", e))?;
+        self.batch_pending
+            .update_one(
+                doc! { "_id": canonical_url },
+                doc! { "$set": { "page": page } },
+            )
+            .upsert(true)
+            .await
+            .map_err(|e| format!("Failed to persist pending batch page: {}", e))?;
+        Ok(())
+    }
+
+    /// Restore buffered pages, excluding any already represented by a durable
+    /// submitting/submitted batch record. This makes the handoff safe if the
+    /// process died after writing the batch record but before cleanup.
+    pub async fn load_pending_batch_pages(&self) -> Result<Vec<PendingPage>, String> {
+        let mut active = self.batch_jobs
+            .find(doc! { "status": { "$in": ["submitting", "submitted"] } })
+            .await
+            .map_err(|e| format!("Failed to query active LLM batches: {}", e))?;
+        let mut active_urls = HashSet::new();
+        while let Some(document) = active.try_next().await
+            .map_err(|e| format!("Failed to read active LLM batches: {}", e))? {
+            if let Some(value) = document.get("pages").cloned() {
+                let pages: Vec<PendingPage> = mongodb::bson::from_bson(value)
+                    .map_err(|e| format!("Failed to deserialize active batch pages: {}", e))?;
+                active_urls.extend(pages.into_iter().map(|p| p.canonical_url));
+            }
+        }
+
+        let mut cursor = self.batch_pending.find(doc! {}).await
+            .map_err(|e| format!("Failed to query pending LLM batch pages: {}", e))?;
+        let mut pages = Vec::new();
+        while let Some(document) = cursor.try_next().await
+            .map_err(|e| format!("Failed to read pending LLM batch pages: {}", e))? {
+            let Some(value) = document.get("page").cloned() else { continue; };
+            let page: PendingPage = mongodb::bson::from_bson(value)
+                .map_err(|e| format!("Failed to deserialize a pending LLM batch page: {}", e))?;
+            if !active_urls.contains(&page.canonical_url) {
+                pages.push(page);
+            }
+        }
+        Ok(pages)
+    }
+
+    /// Delete pending-buffer copies only after their corresponding batch has
+    /// completed successfully. The active batch record remains the recovery
+    /// source until this cleanup succeeds.
+    pub async fn delete_pending_batch_pages(&self, pages: &[PendingPage]) -> Result<(), String> {
+        let urls: Vec<String> = pages.iter().map(|p| p.canonical_url.clone()).collect();
+        if urls.is_empty() { return Ok(()); }
+        self.batch_pending
+            .delete_many(doc! { "_id": { "$in": urls } })
+            .await
+            .map_err(|e| format!("Failed to delete completed pending batch pages: {}", e))?;
+        Ok(())
     }
 
     /// Persist the complete payload for a provider batch before submitting it.
