@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `e7bb14588a0e12dd826b7381edb0ed2fc7362ddf`
+**Latest classified commit:** `f443a600d4f461af4826859ef1bb9b9d36ee7185`
 
 ## How to read this classification
 
@@ -84,8 +84,11 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `1c44281d4a81c6a2bb5a184be56592d7e7efb659` — Record unknown when reconciliation backend is unavailable
 - `b14b7497bd9abaeac5f1bdf25b55f46a9be8882b` — Report post-reconciliation startup job states
 - `e7bb14588a0e12dd826b7381edb0ed2fc7362ddf` — Test legacy reconciliation field defaults
-- TODO — Add a provider-supported idempotency or result-lookup mechanism for synchronous requests so ambiguous jobs can be reconciled without duplicate billing.
-- TODO — Add an explicit operator resolution path for ambiguous jobs when the provider cannot establish whether a request completed.
+- Provider lookup coverage: OpenAI stored Chat Completions can be retrieved by persisted provider completion ID; Anthropic and Mistral explicitly advertise no supported synchronous lookup in this integration and remain "still_unknown" rather than being retried automatically. The stable Clairity correlation key is persisted, but is not sent as an idempotency token because no provider guarantee is established.
+- `e4853bf4bdc159bed7d4ef3c3f24bab16a122de2` — Persist explicit operator resolution decisions for ambiguous single-request jobs
+- `0f7ec51c7d98094800a50758e43d6865ee205c4e` — Add protected admin action for ambiguous LLM job resolution
+- `f443a600d4f461af4826859ef1bb9b9d36ee7185` — Route explicit ambiguous LLM job operator resolution
+- Operator decisions are restricted to either an explicitly acknowledged retry (which may incur duplicate billing) or dismissal as unresolved; neither path fabricates a provider-completed result.
 
 ## Step 4 — Provider reconciliation
 
