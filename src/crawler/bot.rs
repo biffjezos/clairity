@@ -1428,12 +1428,20 @@ async fn submit_pending_batch(
     let mut seen = std::collections::HashSet::new();
     pages.retain(|p| seen.insert(p.canonical_url.clone()));
     
-    // Use unique IDs within this batch, independent of page URLs.
+    // The durable key is also embedded in each provider request's custom_id.
+    // OpenAI/Mistral expose batch metadata for live-job reconciliation, but
+    // Anthropic's batch listing omits metadata and request IDs. Anthropic does
+    // expose custom_ids in completed result files, so embedding the key lets
+    // us prove ownership of an ended batch without guessing from timestamps,
+    // model names, or request counts. Keep the ID within Anthropic's 64-char
+    // [a-zA-Z0-9_-] constraint.
+    let job_key = format!("batch-{}-{}", chrono::Utc::now().timestamp_millis(), rand::random::<u64>());
+    let submitted_at = chrono::Utc::now();
     let requests: Vec<crate::llm::BatchRequest> = pages
         .iter()
         .enumerate()
         .map(|(i, p)| crate::llm::BatchRequest {
-            custom_id: format!("page-{:05}", i),
+            custom_id: format!("{}-p{:05}", job_key, i),
             prompt: p.prompt.clone(),
             cache_boundary: p.cache_boundary,
         })
@@ -1443,8 +1451,6 @@ async fn submit_pending_batch(
     // dies after provider acceptance but before its ID is recorded, the
     // `submitting` record is retained for reconciliation rather than silently
     // dropping pages or blindly resubmitting a potentially billable batch.
-    let job_key = format!("batch-{}-{}", chrono::Utc::now().timestamp_millis(), rand::random::<u64>());
-    let submitted_at = chrono::Utc::now();
     if let Err(e) = db.save_batch_job(&job_key, &pages, submitted_at, "submitting").await {
         tracing::error!("Could not durably record batch before submission: {}", e);
         requeue_batch(state, pages, "could not persist batch job before submission");
@@ -1541,7 +1547,7 @@ async fn finish_completed_batch(
                 tracing::info!("Batch page {} was already stored; checkpointing without reprocessing", page.canonical_url);
             }
             Ok(_) => {
-                let custom_id = format!("page-{:05}", i);
+                let custom_id = format!("{}-p{:05}", batch.job_key, i);
                 let (outcome, usage) = by_custom_id.remove(&custom_id).unwrap_or_else(|| {
                     (Err("No result returned for this page in the batch".to_string()), None)
                 });
