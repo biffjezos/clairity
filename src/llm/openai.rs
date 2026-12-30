@@ -51,6 +51,16 @@ struct OpenAiResponse {
     choices: Vec<OpenAiChoice>,
     #[serde(default)]
     usage: Option<OpenAiUsage>,
+    #[serde(default)]
+    metadata: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiCompletionList {
+    #[serde(default)]
+    data: Vec<OpenAiResponse>,
+    #[serde(default)]
+    has_more: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,6 +283,7 @@ impl LlmBackend for OpenAiBackend {
             // guarantee for X-Client-Request-Id; that header is diagnostic only.
             BackendType::OpenAI => super::SyncRequestCapabilities {
                 lookup_by_request_id: true,
+                lookup_by_metadata: true,
                 ..Default::default()
             },
             // Mistral's compatible endpoint has no documented stored-completion
@@ -296,10 +307,59 @@ impl LlmBackend for OpenAiBackend {
                 "OpenAI Chat Completions does not support lookup by idempotency key".to_string(),
             ));
         }
-        let completion_id = query.provider_request_id.ok_or_else(|| {
-            LlmError::backend("OpenAI completion lookup requires a provider completion ID")
-        })?;
-        let url = format!("{}/{}", self.base_url.trim_end_matches('/'), completion_id);
+        if query.provider_request_id.is_none() && query.clairity_job_id.is_none() {
+            return Err(LlmError::backend(
+                "OpenAI completion lookup requires a provider completion ID or Clairity job ID"
+            ));
+        }
+
+        if let Some(completion_id) = query.provider_request_id.filter(|id| !id.trim().is_empty()) {
+            let url = format!("{}/{}", self.base_url.trim_end_matches('/'), completion_id);
+            let response = tokio::time::timeout(
+                self.timeout,
+                self.client
+                    .get(url)
+                    .header("Authorization", format!("Bearer {}", self.api_key))
+                    .send(),
+            )
+            .await
+            .map_err(|_| LlmError::timeout(self.timeout.as_secs()))?
+            .map_err(|e| LlmError::api(e.to_string()))?;
+            let status = response.status();
+            let body = response.text().await.map_err(|e| LlmError::api(e.to_string()))?;
+            if status.is_success() {
+                let response_body: OpenAiResponse = serde_json::from_str(&body)
+                    .map_err(|e| LlmError::parse(format!("Failed to parse stored OpenAI completion: {}", e)))?;
+                let content = response_body.choices.first()
+                    .map(|choice| choice.message.content.clone())
+                    .ok_or_else(|| LlmError::backend("Stored OpenAI completion has no message content"))?;
+                return Ok(super::SyncRequestLookup::Completed(AnalyzeResult {
+                    text: content,
+                    usage: response_body.usage.map(Into::into),
+                    provider_request_id: response_body.id.or_else(|| Some(completion_id.to_string())),
+                }));
+            }
+            if status != reqwest::StatusCode::NOT_FOUND {
+                return Err(LlmError::api(format!(
+                    "OpenAI completion lookup returned HTTP {}: {}", status, body
+                )));
+            }
+            // A 404 is inconclusive, but metadata lookup may still find the
+            // stored completion if its ID was not durably recorded.
+        }
+
+        let clairity_job_id = query.clairity_job_id
+            .filter(|id| !id.trim().is_empty());
+        let Some(clairity_job_id) = clairity_job_id else {
+            return Ok(super::SyncRequestLookup::Unknown);
+        };
+        let mut url = reqwest::Url::parse(&self.base_url)
+            .map_err(|e| LlmError::backend(format!("Invalid OpenAI Chat Completions URL: {}", e)))?;
+        url.query_pairs_mut()
+            .append_pair("metadata[clairity_job_id]", clairity_job_id)
+            .append_pair("model", &self.model)
+            .append_pair("limit", "2")
+            .append_pair("order", "desc");
         let response = tokio::time::timeout(
             self.timeout,
             self.client
@@ -313,24 +373,38 @@ impl LlmBackend for OpenAiBackend {
         let status = response.status();
         let body = response.text().await.map_err(|e| LlmError::api(e.to_string()))?;
         if status == reqwest::StatusCode::NOT_FOUND {
-            // A 404 can mean unavailable/not stored/wrong scope; it is not
-            // proof that the original request was never accepted.
             return Ok(super::SyncRequestLookup::Unknown);
         }
         if !status.is_success() {
             return Err(LlmError::api(format!(
-                "OpenAI completion lookup returned HTTP {}: {}", status, body
+                "OpenAI completion metadata lookup returned HTTP {}: {}", status, body
             )));
         }
-        let response_body: OpenAiResponse = serde_json::from_str(&body)
-            .map_err(|e| LlmError::parse(format!("Failed to parse stored OpenAI completion: {}", e)))?;
-        let content = response_body.choices.first()
+        let completions: OpenAiCompletionList = serde_json::from_str(&body)
+            .map_err(|e| LlmError::parse(format!(
+                "Failed to parse OpenAI completion metadata search: {}", e
+            )))?;
+        if completions.data.len() != 1 || completions.has_more {
+            // Zero matches, or more than one possible match, cannot establish
+            // a unique result for this durable job.
+            return Ok(super::SyncRequestLookup::Unknown);
+        }
+        let completion = completions.data.into_iter().next().unwrap();
+        if completion.metadata.as_ref()
+            .and_then(|metadata| metadata.get("clairity_job_id"))
+            .and_then(serde_json::Value::as_str) != Some(clairity_job_id) {
+            return Ok(super::SyncRequestLookup::Unknown);
+        }
+        let Some(completion_id) = completion.id.clone() else {
+            return Ok(super::SyncRequestLookup::Unknown);
+        };
+        let content = completion.choices.first()
             .map(|choice| choice.message.content.clone())
             .ok_or_else(|| LlmError::backend("Stored OpenAI completion has no message content"))?;
         Ok(super::SyncRequestLookup::Completed(AnalyzeResult {
             text: content,
-            usage: response_body.usage.map(Into::into),
-            provider_request_id: response_body.id.or_else(|| Some(completion_id.to_string())),
+            usage: completion.usage.map(Into::into),
+            provider_request_id: Some(completion_id),
         }))
     }
 
@@ -666,6 +740,7 @@ mod tests {
             openai.sync_request_capabilities(),
             super::super::SyncRequestCapabilities {
                 lookup_by_request_id: true,
+                lookup_by_metadata: true,
                 ..Default::default()
             }
         );
@@ -686,6 +761,7 @@ mod tests {
         );
         let result = backend.lookup_sync_request(super::super::SyncRequestLookupQuery {
             provider_request_id: Some("provider-id"),
+            clairity_job_id: None,
             idempotency_key: None,
         }).await;
         assert!(matches!(result, Err(LlmError::UnsupportedBackend(_))));
@@ -696,6 +772,7 @@ mod tests {
         let backend = OpenAiBackend::new("test".into(), "model".into(), 5);
         let result = backend.lookup_sync_request(super::super::SyncRequestLookupQuery {
             provider_request_id: None,
+            clairity_job_id: None,
             idempotency_key: Some("clairity-key"),
         }).await;
         assert!(matches!(result, Err(LlmError::UnsupportedBackend(_))));
@@ -760,6 +837,7 @@ mod tests {
         );
         let result = backend.lookup_sync_request(super::super::SyncRequestLookupQuery {
             provider_request_id: Some("chatcmpl_test"),
+            clairity_job_id: None,
             idempotency_key: None,
         }).await.unwrap();
         match result {
@@ -798,6 +876,7 @@ mod tests {
         );
         let result = backend.lookup_sync_request(super::super::SyncRequestLookupQuery {
             provider_request_id: Some("missing"),
+            clairity_job_id: None,
             idempotency_key: None,
         }).await.unwrap();
         assert!(matches!(result, super::super::SyncRequestLookup::Unknown));
