@@ -84,11 +84,18 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `1c44281d4a81c6a2bb5a184be56592d7e7efb659` — Record unknown when reconciliation backend is unavailable
 - `b14b7497bd9abaeac5f1bdf25b55f46a9be8882b` — Report post-reconciliation startup job states
 - `e7bb14588a0e12dd826b7381edb0ed2fc7362ddf` — Test legacy reconciliation field defaults
-- Provider lookup coverage: OpenAI stored Chat Completions can be retrieved by persisted provider completion ID; Anthropic and Mistral explicitly advertise no supported synchronous lookup in this integration and remain "still_unknown" rather than being retried automatically. The stable Clairity correlation key is persisted, but is not sent as an idempotency token because no provider guarantee is established.
 - `e4853bf4bdc159bed7d4ef3c3f24bab16a122de2` — Persist explicit operator resolution decisions for ambiguous single-request jobs
 - `0f7ec51c7d98094800a50758e43d6865ee205c4e` — Add protected admin action for ambiguous LLM job resolution
 - `f443a600d4f461af4826859ef1bb9b9d36ee7185` — Route explicit ambiguous LLM job operator resolution
-- Operator decisions are restricted to either an explicitly acknowledged retry (which may incur duplicate billing) or dismissal as unresolved; neither path fabricates a provider-completed result.
+
+Current recovery limitation: OpenAI stored Chat Completions can be retrieved by persisted provider completion ID. Anthropic and Mistral have no supported synchronous lookup in this integration, so ambiguous jobs remain unknown rather than being retried automatically. The Clairity correlation key is persisted but is not sent as a provider idempotency token because no supported guarantee is established. The admin action permits an explicitly acknowledged retry, which may incur duplicate billing, or dismissal as unresolved; neither action fabricates a successful provider result.
+
+Remaining Step 3 work, in implementation order:
+
+- TODO — Attach the durable Clairity job correlation ID as provider-visible metadata to OpenAI stored Chat Completions at dispatch.
+- TODO — Recover OpenAI completions by the durable metadata correlation ID when the provider completion ID was not persisted before a crash.
+- TODO — Implement and verify provider-specific recovery for Anthropic and Mistral; use their durable batch APIs for recoverable work where synchronous lookup or idempotent submission is unavailable.
+- TODO — Integrate synchronous lookup and durable-batch recovery into one startup/recovery flow, preserving unknown outcomes and retrying only when the provider authoritatively establishes that a request was not accepted.
 
 ## Step 4 — Provider reconciliation
 
