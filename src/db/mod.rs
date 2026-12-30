@@ -1459,6 +1459,7 @@ impl Store {
                     "status": status,
                     "pages": pages,
                     "submitted_at_ms": submitted_at.timestamp_millis(),
+                    "completed_page_indices": mongodb::bson::to_bson(&Vec::<i64>::new()).unwrap(),
                 }},
             )
             .upsert(true)
@@ -1485,7 +1486,7 @@ impl Store {
     /// twice. Such records remain in Mongo for manual reconciliation.
     pub async fn load_submitted_batch_jobs(
         &self,
-    ) -> Result<Vec<(String, String, Vec<PendingPage>, DateTime<Utc>)>, String> {
+    ) -> Result<Vec<(String, String, Vec<PendingPage>, DateTime<Utc>, Vec<usize>)>, String> {
         let mut cursor = self.batch_jobs
             .find(doc! { "status": "submitted" })
             .await
@@ -1500,11 +1501,29 @@ impl Store {
                 .map_err(|e| format!("Failed to deserialize persisted batch {}: {}", job_key, e))?;
             let submitted_ms = document.get_i64("submitted_at_ms").unwrap_or_else(|_| Utc::now().timestamp_millis());
             let submitted_at = DateTime::<Utc>::from_timestamp_millis(submitted_ms).unwrap_or_else(Utc::now);
+            let completed_page_indices = document
+                .get_array("completed_page_indices")
+                .map(|values| values.iter().filter_map(|v| v.as_i64().map(|n| n as usize)).collect())
+                .unwrap_or_else(|_| Vec::new());
             if !job_key.is_empty() && !batch_id.is_empty() {
-                jobs.push((job_key, batch_id, pages, submitted_at));
+                jobs.push((job_key, batch_id, pages, submitted_at, completed_page_indices));
             }
         }
         Ok(jobs)
+    }
+
+    /// Durably checkpoint one page after its result is stored (or a terminal
+    /// per-page analysis error is recorded). The set update makes duplicate
+    /// acknowledgements harmless.
+    pub async fn mark_batch_page_completed(&self, job_key: &str, page_index: usize) -> Result<(), String> {
+        self.batch_jobs
+            .update_one(
+                doc! { "_id": job_key, "status": "submitted" },
+                doc! { "$addToSet": { "completed_page_indices": page_index as i64 } },
+            )
+            .await
+            .map_err(|e| format!("Failed to checkpoint batch page {} in {}: {}", page_index, job_key, e))?;
+        Ok(())
     }
 
     /// Remove a durable job only after it has been completed or deliberately
