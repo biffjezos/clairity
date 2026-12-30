@@ -18,6 +18,10 @@ struct OpenAiRequest {
     max_completion_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
+    /// OpenAI stores chat completions only when requested. Mistral's
+    /// OpenAI-compatible endpoint does not advertise this storage contract.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store: Option<bool>,
 }
 
 pub(crate) const MISTRAL_PROMPT_CACHE_KEY: &str = "clairity-analysis";
@@ -39,6 +43,8 @@ struct OpenAiMessage {
 
 #[derive(Debug, Deserialize)]
 struct OpenAiResponse {
+    #[serde(default)]
+    id: Option<String>,
     choices: Vec<OpenAiChoice>,
     #[serde(default)]
     usage: Option<OpenAiUsage>,
@@ -194,6 +200,7 @@ impl LlmBackend for OpenAiBackend {
             }],
             max_completion_tokens: 4096,
             prompt_cache_key: mistral_prompt_cache_key(self.backend_type, cache_boundary),
+            store: (self.backend_type == BackendType::OpenAI).then_some(true),
         };
 
         let response = tokio::time::timeout(
@@ -235,7 +242,76 @@ impl LlmBackend for OpenAiBackend {
         Ok(AnalyzeResult {
             text: content,
             usage: response_body.usage.map(Into::into),
+            provider_request_id: response_body.id,
         })
+    }
+
+    fn sync_request_capabilities(&self) -> super::SyncRequestCapabilities {
+        match self.backend_type {
+            // OpenAI's stored Chat Completions API supports retrieval by the
+            // returned completion ID. It does not document an idempotency
+            // guarantee for X-Client-Request-Id; that header is diagnostic only.
+            BackendType::OpenAI => super::SyncRequestCapabilities {
+                lookup_by_request_id: true,
+                ..Default::default()
+            },
+            // Mistral's compatible endpoint has no documented stored-completion
+            // retrieval contract. Do not inherit OpenAI's capability.
+            BackendType::Mistral | BackendType::Anthropic => Default::default(),
+        }
+    }
+
+    async fn lookup_sync_request(
+        &self,
+        query: super::SyncRequestLookupQuery<'_>,
+    ) -> Result<super::SyncRequestLookup, LlmError> {
+        if self.backend_type != BackendType::OpenAI {
+            return Err(LlmError::UnsupportedBackend(format!(
+                "{:?} does not support stored chat-completion lookup",
+                self.backend_type
+            )));
+        }
+        if query.idempotency_key.is_some() {
+            return Err(LlmError::UnsupportedBackend(
+                "OpenAI Chat Completions does not support lookup by idempotency key".to_string(),
+            ));
+        }
+        let completion_id = query.provider_request_id.ok_or_else(|| {
+            LlmError::backend("OpenAI completion lookup requires a provider completion ID")
+        })?;
+        let url = format!("{}/{}", self.base_url.trim_end_matches('/'), completion_id);
+        let response = tokio::time::timeout(
+            self.timeout,
+            self.client
+                .get(url)
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .send(),
+        )
+        .await
+        .map_err(|_| LlmError::timeout(self.timeout.as_secs()))?
+        .map_err(|e| LlmError::api(e.to_string()))?;
+        let status = response.status();
+        let body = response.text().await.map_err(|e| LlmError::api(e.to_string()))?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            // A 404 can mean unavailable/not stored/wrong scope; it is not
+            // proof that the original request was never accepted.
+            return Ok(super::SyncRequestLookup::Unknown);
+        }
+        if !status.is_success() {
+            return Err(LlmError::api(format!(
+                "OpenAI completion lookup returned HTTP {}: {}", status, body
+            )));
+        }
+        let response_body: OpenAiResponse = serde_json::from_str(&body)
+            .map_err(|e| LlmError::parse(format!("Failed to parse stored OpenAI completion: {}", e)))?;
+        let content = response_body.choices.first()
+            .map(|choice| choice.message.content.clone())
+            .ok_or_else(|| LlmError::backend("Stored OpenAI completion has no message content"))?;
+        Ok(super::SyncRequestLookup::Completed(AnalyzeResult {
+            text: content,
+            usage: response_body.usage.map(Into::into),
+            provider_request_id: response_body.id.or_else(|| Some(completion_id.to_string())),
+        }))
     }
 
     fn backend_type(&self) -> BackendType {
