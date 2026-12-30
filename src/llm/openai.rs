@@ -247,22 +247,15 @@ impl LlmBackend for OpenAiBackend {
     }
 
     async fn submit_batch(&self, requests: &[BatchRequest]) -> Result<String, LlmError> {
-        self.submit_batch_internal(requests, None).await
+        self.submit_batch_with_metadata(requests, &serde_json::Value::Null).await
     }
 
     async fn submit_batch_with_metadata(
         &self,
         requests: &[BatchRequest],
-        metadata: &serde_json::Value,
+        metadata_value: &serde_json::Value,
     ) -> Result<String, LlmError> {
-        self.submit_batch_internal(requests, Some(metadata)).await
-    }
-
-    async fn submit_batch_internal(
-        &self,
-        requests: &[BatchRequest],
-        metadata: Option<&serde_json::Value>,
-    ) -> Result<String, LlmError> {
+        let metadata = if metadata_value.is_null() { None } else { Some(metadata_value) };
         if !matches!(self.backend_type, BackendType::OpenAI | BackendType::Mistral) {
             return Err(LlmError::UnsupportedBackend(format!(
                 "{:?} does not support batch processing",
