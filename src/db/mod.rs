@@ -3798,6 +3798,8 @@ mod tests {
         assert_eq!(restored.error.as_deref(), Some("provider outcome unknown"));
         assert_eq!(restored.idempotency_key, None);
         assert_eq!(restored.provider_request_id, None);
+        assert_eq!(restored.reconciliation_outcome, None);
+        assert_eq!(restored.reconciliation_checked_at_ms, None);
     }
 
     #[test]
