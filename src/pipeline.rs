@@ -637,6 +637,19 @@ pub async fn run_analysis(
     run_analysis_with_store(None, llm_config, cleaned_document, analysis_config, enable_prompt_caching).await
 }
 
+/// Stable per-process identity used to distinguish this instance's live
+/// requests from stale running records left by a previous process. This also
+/// prevents overlapping Railway deployments from misclassifying each other's
+/// active requests as abandoned.
+pub fn llm_execution_owner_id() -> &'static str {
+    static OWNER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OWNER.get_or_init(|| {
+        let mut random_id = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut random_id);
+        format!("{}-{}", std::process::id(), random_id.iter().map(|b| format!("{:02x}", b)).collect::<String>())
+    })
+}
+
 /// Run a synchronous LLM request with a durable ledger entry when MongoDB is
 /// configured. The full request is committed before the provider is called;
 /// the raw response and parsed result are committed before success is returned.
@@ -672,7 +685,7 @@ pub async fn run_analysis_with_store(
         };
         db.save_llm_job(&job_id, &format!("{:?}", llm_config.backend_type).to_lowercase(),
             Some(&llm_config.model), &request_doc).await?;
-        db.mark_llm_job_running(&job_id).await?;
+        db.mark_llm_job_running(&job_id, llm_execution_owner_id()).await?;
     }
 
     let result = match backend
