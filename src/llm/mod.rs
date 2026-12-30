@@ -103,6 +103,26 @@ pub enum BatchStatus {
     Failed(String),
 }
 
+/// A provider-side batch visible through its account-level listing API.
+/// Metadata is optional because Anthropic's listing endpoint does not expose
+/// custom metadata or request identifiers.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProviderBatch {
+    pub id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: Option<i64>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    pub request_counts: Option<serde_json::Value>,
+    #[serde(default)]
+    pub total_requests: Option<usize>,
+}
+
 /// One request's outcome from a completed batch job - see
 /// `LlmBackend::fetch_batch_results`. `response` is `Err` for a request
 /// that itself failed (bad content, provider-side error on that one item)
@@ -194,6 +214,15 @@ pub trait LlmBackend: Send + Sync {
         let _ = batch_id;
         Err(LlmError::UnsupportedBackend(format!(
             "{:?} does not support batch processing",
+            self.backend_type()
+        )))
+    }
+
+    /// List provider-side batches for conservative recovery of submissions
+    /// whose provider ID was not persisted before a process restart.
+    async fn list_batches(&self) -> Result<Vec<ProviderBatch>, LlmError> {
+        Err(LlmError::UnsupportedBackend(format!(
+            "{:?} does not support batch listing",
             self.backend_type()
         )))
     }
