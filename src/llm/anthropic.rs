@@ -376,7 +376,8 @@ impl LlmBackend for AnthropicBackend {
         loop {
             let mut url = reqwest::Url::parse(&self.batch_base_url)
                 .map_err(|e| LlmError::api(e.to_string()))?;
-            url.query_pairs_mut().append_pair("limit", "1000");
+            // Anthropic's Messages Batches API caps this parameter at 100.
+            url.query_pairs_mut().append_pair("limit", "100");
             if let Some(cursor) = &after {
                 url.query_pairs_mut().append_pair("after_id", cursor);
             }
@@ -404,7 +405,11 @@ impl LlmBackend for AnthropicBackend {
                 batches.push(super::ProviderBatch {
                     id: id.to_string(),
                     status: item.get("processing_status").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                    created_at: None,
+                    created_at: item.get("created_at")
+                        .and_then(|v| v.as_str())
+                        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                        .map(|value| value.timestamp()),
+                    // Anthropic's batch object does not expose a batch-level model.
                     model: None,
                     metadata: None,
                     request_counts: counts,
