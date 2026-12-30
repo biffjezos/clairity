@@ -38,6 +38,12 @@ const LINK_ONLY_GC_TICK_INTERVAL: u64 = 20;
 /// link-only backlog," defeating the point of having a cap at all.
 const LINK_ONLY_REVISIT_CAP: usize = 20;
 
+/// Build a provider request ID that can be traced back to its durable batch job.
+/// Anthropic only reveals request custom IDs in results after a batch ends.
+fn batch_request_custom_id(job_key: &str, page_index: usize) -> String {
+    format!("{}-p{:05}", job_key, page_index)
+}
+
 /// Return only provider batches carrying an exact Clairity job-key match.
 /// Similar timestamps, models, and request counts are not sufficient evidence:
 /// guessing here could attach the wrong paid provider job to a durable payload.
@@ -1441,7 +1447,7 @@ async fn submit_pending_batch(
         .iter()
         .enumerate()
         .map(|(i, p)| crate::llm::BatchRequest {
-            custom_id: format!("{}-p{:05}", job_key, i),
+            custom_id: batch_request_custom_id(&job_key, i),
             prompt: p.prompt.clone(),
             cache_boundary: p.cache_boundary,
         })
@@ -1547,7 +1553,7 @@ async fn finish_completed_batch(
                 tracing::info!("Batch page {} was already stored; checkpointing without reprocessing", page.canonical_url);
             }
             Ok(_) => {
-                let custom_id = format!("{}-p{:05}", batch.job_key, i);
+                let custom_id = batch_request_custom_id(&batch.job_key, i);
                 let (outcome, usage) = by_custom_id.remove(&custom_id).unwrap_or_else(|| {
                     (Err("No result returned for this page in the batch".to_string()), None)
                 });
@@ -1620,6 +1626,14 @@ mod batch_reconciliation_tests {
             request_counts: None,
             total_requests: None,
         }
+    }
+
+    #[test]
+    fn anthropic_custom_ids_encode_job_key_within_provider_constraints() {
+        let id = batch_request_custom_id("batch-1760000000000-18446744073709551615", 7);
+        assert_eq!(id, "batch-1760000000000-18446744073709551615-p00007");
+        assert!(id.len() <= 64);
+        assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
     }
 
     #[test]
