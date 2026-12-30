@@ -1554,7 +1554,13 @@ async fn finish_completed_batch(
             }
             Ok(_) => {
                 let custom_id = batch_request_custom_id(&batch.job_key, i);
-                let (outcome, usage) = by_custom_id.remove(&custom_id).unwrap_or_else(|| {
+                // Keep compatibility with batches submitted before durable job
+                // keys were embedded in custom IDs. Those jobs can survive a
+                // rolling deploy and still be restored from MongoDB.
+                let result = by_custom_id
+                    .remove(&custom_id)
+                    .or_else(|| by_custom_id.remove(&format!("page-{:05}", i)));
+                let (outcome, usage) = result.unwrap_or_else(|| {
                     (Err("No result returned for this page in the batch".to_string()), None)
                 });
                 if let Err(e) = finish_page(state, db, &settings, page, model_name, outcome, usage).await {
