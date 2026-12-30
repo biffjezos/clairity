@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `cbe07bf1e9edda9a7b1b34ea513453d38d3d6626`
+**Latest classified commit:** `45eec49f8e7315a00953290a250455884fc59f93`
 
 ## How to read this classification
 
@@ -44,8 +44,10 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `6d8ee846e4ff81325d0ae883a4c0fa148665f05a` — Track completed page indices in in-flight batches
 - `ffd332bd2c86c4dee124520d71d66582e0b199ab` — Checkpoint each completed batch page
 - `1825a8af99f91cf762713d6c6dc81e068f6f579c` — Update in-flight batch tests for page checkpoints
-- TODO — Persist fetched provider result payloads in MongoDB before per-page processing.
-- TODO — Resume page processing from persisted provider result payloads without downloading the results again.
+- `4f1c6457e091a8a49e5ab3558f9fec440daff0e8` — Make provider batch results serializable for durable recovery
+- `828b6bccfba47a7e79aa83159e5b02efbe125b2a` — Persist fetched batch result payloads in MongoDB
+- `46bfa99ccc628e0e869d60ccaa7c096be06f84db` — Resume batch processing from durable provider result snapshots
+- `45eec49f8e7315a00953290a250455884fc59f93` — Test durable batch result payload serialization
 
 ## Step 3 — Startup recovery
 
