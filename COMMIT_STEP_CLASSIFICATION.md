@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `45eec49f8e7315a00953290a250455884fc59f93`
+**Latest classified commit:** `5a3a52df70222de120dcabdbe0d3b8332d646e01`
 
 ## How to read this classification
 
@@ -54,10 +54,11 @@ Some commits add unit tests for the feature they exercise. They are classified w
 
 - `d68b722ff7a92f9bf00bfbca7b32fd516cf359be` — Restore and checkpoint LLM batch jobs
 - `b371da708e951a8d6eff3662d10fdade7746991a` — Load unresolved durable batch submissions
-- TODO — Load unresolved single-request `llm_jobs` during startup recovery.
-- TODO — Classify single-request jobs left in `running` state after a restart as ambiguous.
-- TODO — Reconcile or safely retry ambiguous single-request jobs without losing completed results.
-- TODO — Prevent duplicate billable provider submissions when retrying ambiguous single-request jobs.
+- `69708dc144ebaa6f29e71f818599249c4e950c43` — Recover interrupted single LLM jobs during startup
+- `3e88f1042887e407e9c0c9645bb088e79454ca11` — Classify interrupted single LLM jobs during recovery
+- `5a3a52df70222de120dcabdbe0d3b8332d646e01` — Test ambiguous single-job recovery schema
+- TODO — Resume queued single-request jobs after restart through a controlled retry worker.
+- TODO — Reconcile ambiguous single-request jobs using provider request lookup or idempotency keys; do not retry blindly because that can duplicate billable calls.
 
 ## Step 4 — Provider reconciliation
 
