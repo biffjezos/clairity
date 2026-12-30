@@ -1339,11 +1339,24 @@ async fn submit_pending_batch(
             });
         }
         Err(e) => {
-            tracing::warn!("Batch submission failed: {}", e);
-            if let Err(delete_error) = db.delete_batch_job(&job_key).await {
-                tracing::error!("Could not clear failed batch record {}: {}", job_key, delete_error);
-            }
-            requeue_batch(state, pages, &format!("batch submission failed: {}", e));
+            // A submit error is not proof that the provider rejected the job:
+            // the request may have been accepted and the response lost (or the
+            // client timed out). Keep the durable "submitting" record and do
+            // not requeue these pages, otherwise a retry can create a second
+            // billable provider job. Startup recovery deliberately leaves
+            // these records out of the pending queue until provider-side
+            // reconciliation can establish whether the submission exists.
+            tracing::error!(
+                "Batch submission outcome is ambiguous for durable job {} ({} pages): {}; retaining it for reconciliation",
+                job_key,
+                pages.len(),
+                e
+            );
+            state.events.push(
+                "(batch)",
+                "submission outcome ambiguous",
+                Some(format!("{} ({} pages); retained for reconciliation", job_key, pages.len())),
+            );
         }
     }
 }
