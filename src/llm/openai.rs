@@ -671,7 +671,6 @@ mod tests {
             );
             socket.write_all(response.as_bytes()).await.unwrap();
         });
-        let backend = OpenAiBackend::new("test".into(), "model".into(), 5);
         let backend = OpenAiBackend::with_base_url(
             BackendType::OpenAI,
             "test".into(),
