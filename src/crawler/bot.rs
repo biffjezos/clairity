@@ -1357,7 +1357,7 @@ async fn finish_completed_batch(
     state: &SharedState,
     db: &Store,
     backend: &dyn crate::llm::LlmBackend,
-    batch: crate::crawler::batch::InFlightBatch,
+    mut batch: crate::crawler::batch::InFlightBatch,
     model_name: &str,
 ) -> Option<crate::crawler::batch::InFlightBatch> {
     let results = match backend.fetch_batch_results(&batch.batch_id).await {
