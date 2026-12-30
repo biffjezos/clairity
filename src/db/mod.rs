@@ -1468,6 +1468,23 @@ impl Store {
         Ok(())
     }
 
+    /// Return durable submissions whose provider ID was not recorded.
+    /// These are reconciled by provider metadata; they are never blindly retried.
+    pub async fn load_unresolved_batch_job_keys(&self) -> Result<Vec<String>, String> {
+        let mut cursor = self.batch_jobs
+            .find(doc! { "status": "submitting" })
+            .await
+            .map_err(|e| format!("Failed to query unresolved LLM batches: {}", e))?;
+        let mut keys = Vec::new();
+        while let Some(document) = cursor.try_next().await
+            .map_err(|e| format!("Failed to read unresolved LLM batches: {}", e))? {
+            if let Ok(key) = document.get_str("_id") {
+                if !key.is_empty() { keys.push(key.to_string()); }
+            }
+        }
+        Ok(keys)
+    }
+
     /// Attach the provider's batch ID only after it has accepted the job.
     pub async fn mark_batch_job_submitted(&self, job_key: &str, batch_id: &str) -> Result<(), String> {
         self.batch_jobs
