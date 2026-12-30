@@ -1,9 +1,9 @@
 # Commit classification — durable-llm-batch-jobs
 
-This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes the Step 1 follow-up commit added after the original 40-commit branch review.
+This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest commit at the time this file was written:** `640d1b7e245f268a95f4fcee5ae67bf31053236b`
+**Latest classified commit:** `981e45c3e95635a38d0de8c4c8cee5a1ea2739c3`
 
 ## How to read this classification
 
@@ -24,6 +24,8 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `9d0effaf3c16b1312698e2d90b1f534152d1ec8e` — Fix mutable batch checkpoint update
 - `73aeee0dfb43462bb6245a166e67205e16f6f5a1` — Simplify initial checkpoint field serialization
 - `640d1b7e245f268a95f4fcee5ae67bf31053236b` — Harden durable batch-job persistence for step 1
+- `2927e2b149ee6dbaae3490f74ad78fc625047082` — Fix ownership of persisted batch payload BSON
+- `981e45c3e95635a38d0de8c4c8cee5a1ea2739c3` — Add durable persistence model for single LLM jobs
 
 ## Step 2 — Batch lifecycle
 
