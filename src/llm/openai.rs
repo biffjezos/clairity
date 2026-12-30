@@ -446,6 +446,10 @@ impl LlmBackend for OpenAiBackend {
         let mut batches = Vec::new();
         let mut after: Option<String> = None;
         let mut mistral_page = 0usize;
+        // Mistral uses page-number pagination rather than a continuation
+        // cursor. Detect an ignored/stuck page parameter before looping forever.
+        let mut seen_mistral_pages: std::collections::HashSet<Vec<String>> =
+            std::collections::HashSet::new();
         loop {
             let mut url = reqwest::Url::parse(&self.batch_jobs_url())
                 .map_err(|e| LlmError::api(e.to_string()))?;
@@ -471,9 +475,11 @@ impl LlmBackend for OpenAiBackend {
             let data = parsed.get("data").and_then(|v| v.as_array())
                 .ok_or_else(|| LlmError::parse("Batch listing response has no data array"))?;
             let count = data.len();
+            let mut page_ids = Vec::with_capacity(count);
             for item in data {
                 let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default();
                 if id.is_empty() { continue; }
+                page_ids.push(id.to_string());
                 let created_at = item.get("created_at").and_then(|v| v.as_i64());
                 let total_requests = item.get("request_counts").and_then(|v| v.get("total")).and_then(|v| v.as_u64()).map(|n| n as usize)
                     .or_else(|| item.get("total_requests").and_then(|v| v.as_u64()).map(|n| n as usize));
@@ -489,7 +495,15 @@ impl LlmBackend for OpenAiBackend {
             }
             if self.backend_type == BackendType::Mistral {
                 if count < 100 { break; }
-                mistral_page += 1;
+                if page_ids.is_empty() || !seen_mistral_pages.insert(page_ids) {
+                    return Err(LlmError::parse(format!(
+                        "Mistral batch listing page {} did not advance",
+                        mistral_page
+                    )));
+                }
+                mistral_page = mistral_page.checked_add(1).ok_or_else(|| {
+                    LlmError::parse("Mistral batch listing page counter overflowed")
+                })?;
                 continue;
             }
             let has_more = parsed.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -607,6 +621,16 @@ impl LlmBackend for OpenAiBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mistral_batch_page_progress_rejects_repeated_full_pages() {
+        let mut seen = std::collections::HashSet::new();
+        let first = (0..100).map(|i| format!("batch-{i}")).collect::<Vec<_>>();
+        assert!(seen.insert(first.clone()));
+        assert!(!seen.insert(first));
+        let next = (100..200).map(|i| format!("batch-{i}")).collect::<Vec<_>>();
+        assert!(seen.insert(next));
+    }
 
     #[test]
     fn only_openai_advertises_stored_completion_lookup() {
