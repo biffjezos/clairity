@@ -781,51 +781,6 @@ pub async fn ui_handler(
     }
 }
 
-/**
-pub async fn ui_handler(
-    State(state): State<SharedState>,
-    Query(params): Query<UiQuery>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let is_admin = is_admin_request(&state, &headers);
-
-    let page = if let Some(client) = &state.api_client {
-        match client.fetch_page_data(&params).await {
-            Ok(data) => data,
-            Err(e) => {
-                tracing::error!("Failed to fetch page data from API backend: {}", e);
-                let query_state = resolve_query_state(&params);
-                UiPageData {
-                    query: query_state.query,
-                    has_query: query_state.has_query,
-                    active_topic: query_state.active_topic,
-                    active_type: query_state.active_type,
-                    result_label: "0 results".to_string(),
-                    api_error: Some(
-                        "Search is temporarily unavailable - the API backend could not be reached.".to_string(),
-                    ),
-                    ..Default::default()
-                }
-            }
-        }
-    } else {
-        build_page_data(&state, &params, is_admin).await
-    };
-
-    let context = RenderContext {
-        page: &page,
-        git_commit: state.config.git_commit.clone(),
-    };
-
-    match state.templates.render("index", &context) {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            tracing::error!("Template render failed: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template render error").into_response()
-        }
-    }
-}
-*/
 /// `SERVICE_MODE=ui` forwarder for `POST /api/link-check`: the searcher's
 /// browser only ever knows about this (the UI) service, so its
 /// `navigator.sendBeacon` call (see `templates/index.hbs`) lands here
@@ -862,15 +817,7 @@ mod tests {
     
         templates
     }
-    // fn registry() -> handlebars::Handlebars<'static> {
-    //     let mut templates = handlebars::Handlebars::new();
-    //     templates
-    //         .register_template_string("index", include_str!("../../templates/index.hbs"))
-    //         .register_template_string("bot", include_str!("../../templates/bot.hbs"))
-    //         .expect("template should register");
-    //     templates
-    // }
-
+    
     fn render(page: &UiPageData) -> String {
         let context = RenderContext {
             page,
