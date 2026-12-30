@@ -376,8 +376,10 @@ impl LlmBackend for AnthropicBackend {
         loop {
             let mut url = reqwest::Url::parse(&self.batch_base_url)
                 .map_err(|e| LlmError::api(e.to_string()))?;
-            // Anthropic's Messages Batches API caps this parameter at 100.
-            url.query_pairs_mut().append_pair("limit", "100");
+            // Anthropic's current Messages Batches API allows up to 1000
+            // items per page. Use the maximum to reduce startup inventory
+            // round-trips for workspaces with a large batch history.
+            url.query_pairs_mut().append_pair("limit", "1000");
             if let Some(cursor) = &after {
                 url.query_pairs_mut().append_pair("after_id", cursor);
             }
