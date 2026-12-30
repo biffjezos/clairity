@@ -693,8 +693,17 @@ pub async fn run_analysis_with_store(
         db.mark_llm_job_running(&job_id, llm_execution_owner_id()).await?;
     }
 
+    let correlation_metadata = db.map(|_| {
+        serde_json::json!({ "clairity_job_id": job_id })
+    });
     let result = match backend
-        .analyze(&prompt, cleaned_document, analysis_config, cache_boundary)
+        .analyze_with_metadata(
+            &prompt,
+            cleaned_document,
+            analysis_config,
+            cache_boundary,
+            correlation_metadata.as_ref(),
+        )
         .await {
         Ok(result) => result,
         Err(error) => {
@@ -774,7 +783,16 @@ pub async fn resume_queued_single_llm_jobs(
         if !db.claim_queued_llm_job(&job.job_id, owner).await? {
             continue;
         }
-        match backend.analyze(prompt, &document, &analysis_config, cache_boundary).await {
+        let correlation_metadata = serde_json::json!({
+            "clairity_job_id": job.job_id,
+        });
+        match backend.analyze_with_metadata(
+            prompt,
+            &document,
+            &analysis_config,
+            cache_boundary,
+            Some(&correlation_metadata),
+        ).await {
             Ok(result) => {
                 if let Some(provider_request_id) = result.provider_request_id.as_deref() {
                     db.record_llm_provider_request_id(&job.job_id, provider_request_id).await?;
