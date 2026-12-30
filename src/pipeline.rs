@@ -803,6 +803,86 @@ pub async fn resume_queued_single_llm_jobs(
     Ok(resumed)
 }
 
+/// Reconcile ambiguous synchronous requests without resubmitting them.
+/// Only a provider's authoritative NotAccepted response returns a job to the
+/// queued retry path. Pending, unsupported, missing identifiers and lookup
+/// errors remain ambiguous and are explicitly recorded as still unknown.
+pub async fn reconcile_ambiguous_single_llm_jobs(
+    db: &crate::db::Store,
+    llm_config: &LlmConfig,
+) -> Result<(usize, usize, usize), String> {
+    let jobs = db.load_unresolved_llm_jobs().await?;
+    let backend = create_backend(llm_config).await
+        .map_err(|e| format!("Failed to create reconciliation LLM backend: {}", e))?;
+    let capabilities = backend.sync_request_capabilities();
+    let mut completed = 0usize;
+    let mut not_accepted = 0usize;
+    let mut still_unknown = 0usize;
+
+    for job in jobs.into_iter().filter(|job| job.status == "ambiguous") {
+        let expected_provider = format!("{:?}", llm_config.backend_type).to_lowercase();
+        if job.provider != expected_provider || job.model.as_deref() != Some(llm_config.model.as_str()) {
+            tracing::warn!("Leaving ambiguous LLM job {} unknown: persisted provider/model does not match configured backend/model", job.job_id);
+            db.record_llm_reconciliation_outcome(&job.job_id, "still_unknown").await?;
+            still_unknown += 1;
+            continue;
+        }
+
+        let lookup = if capabilities.lookup_by_request_id {
+            match job.provider_request_id.as_deref() {
+                Some(provider_request_id) if !provider_request_id.trim().is_empty() => {
+                    backend.lookup_sync_request(crate::llm::SyncRequestLookupQuery {
+                        provider_request_id: Some(provider_request_id),
+                        idempotency_key: None,
+                    }).await
+                }
+                _ => {
+                    db.record_llm_reconciliation_outcome(&job.job_id, "still_unknown").await?;
+                    still_unknown += 1;
+                    continue;
+                }
+            }
+        } else {
+            db.record_llm_reconciliation_outcome(&job.job_id, "still_unknown").await?;
+            still_unknown += 1;
+            continue;
+        };
+
+        match lookup {
+            Ok(crate::llm::SyncRequestLookup::Completed(result)) => {
+                let (parsed, parse_error) = parse_analysis_response(&result.text);
+                let result_doc = mongodb::bson::doc! {
+                    "raw_response": result.text,
+                    "provider_request_id": result.provider_request_id.or(job.provider_request_id.clone()),
+                    "idempotency_key": job.idempotency_key,
+                    "parsed": mongodb::bson::to_bson(&parsed)
+                        .map_err(|e| format!("Could not serialize reconciled LLM result: {}", e))?,
+                    "usage": result.usage.map(|usage| mongodb::bson::to_bson(&usage)
+                        .unwrap_or(mongodb::bson::Bson::Null)).unwrap_or(mongodb::bson::Bson::Null),
+                    "parse_error": parse_error,
+                    "reconciled_after_restart": true,
+                };
+                db.complete_reconciled_llm_job(&job.job_id, &result_doc).await?;
+                completed += 1;
+            }
+            Ok(crate::llm::SyncRequestLookup::NotAccepted) => {
+                db.mark_ambiguous_llm_job_not_accepted(&job.job_id).await?;
+                not_accepted += 1;
+            }
+            Ok(crate::llm::SyncRequestLookup::Pending) => {
+                db.record_llm_reconciliation_outcome(&job.job_id, "pending").await?;
+                still_unknown += 1;
+            }
+            Ok(crate::llm::SyncRequestLookup::Unknown) | Err(_) => {
+                db.record_llm_reconciliation_outcome(&job.job_id, "still_unknown").await?;
+                still_unknown += 1;
+            }
+        }
+    }
+
+    Ok((completed, not_accepted, still_unknown))
+}
+
 /// Build the text embedded for semantic search from a page's LLM analysis -
 /// title/summary/topic/type/claims/questions/answers, not the raw article
 /// text. Keeps embedding calls short and cheap regardless of source
