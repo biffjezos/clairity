@@ -609,6 +609,123 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_openai_advertises_stored_completion_lookup() {
+        let openai = OpenAiBackend::new("test".into(), "model".into(), 5);
+        let mistral = OpenAiBackend::with_base_url(
+            BackendType::Mistral,
+            "test".into(),
+            "model".into(),
+            5,
+            "https://api.mistral.ai/v1/chat/completions".into(),
+        );
+        assert_eq!(
+            openai.sync_request_capabilities(),
+            super::super::SyncRequestCapabilities {
+                lookup_by_request_id: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            mistral.sync_request_capabilities(),
+            super::super::SyncRequestCapabilities::default()
+        );
+    }
+
+    #[test]
+    fn openai_stored_completion_flag_is_not_sent_to_mistral() {
+        let openai = OpenAiRequest {
+            model: "model".into(),
+            messages: vec![],
+            max_completion_tokens: 4096,
+            prompt_cache_key: None,
+            store: Some(true),
+        };
+        let mistral = OpenAiRequest {
+            store: None,
+            ..openai
+        };
+        assert_eq!(serde_json::to_value(mistral).unwrap().get("store"), None);
+    }
+
+    #[tokio::test]
+    async fn openai_lookup_retrieves_stored_completion_and_usage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 2048];
+            let n = socket.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..n]);
+            assert!(request.starts_with(
+                "GET /v1/chat/completions/chatcmpl_test HTTP/1.1"
+            ));
+            let body = serde_json::json!({
+                "id": "chatcmpl_test",
+                "choices": [{"message": {"content": "recovered answer"}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 7}
+            }).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let backend = OpenAiBackend::new("test".into(), "model".into(), 5);
+        let backend = OpenAiBackend::with_base_url(
+            BackendType::OpenAI,
+            "test".into(),
+            "model".into(),
+            5,
+            format!("http://{}/v1/chat/completions", address),
+        );
+        let result = backend.lookup_sync_request(super::super::SyncRequestLookupQuery {
+            provider_request_id: Some("chatcmpl_test"),
+            idempotency_key: None,
+        }).await.unwrap();
+        match result {
+            super::super::SyncRequestLookup::Completed(result) => {
+                assert_eq!(result.text, "recovered answer");
+                assert_eq!(result.provider_request_id.as_deref(), Some("chatcmpl_test"));
+                assert_eq!(result.usage.unwrap().prompt_tokens, 12);
+            }
+            _ => panic!("expected completed stored completion"),
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn openai_lookup_treats_not_found_as_unknown_not_not_accepted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 1024];
+            let _ = socket.read(&mut request).await.unwrap();
+            let body = "{}";
+            let response = format!(
+                "HTTP/1.1 404 Not Found\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let backend = OpenAiBackend::with_base_url(
+            BackendType::OpenAI,
+            "test".into(),
+            "model".into(),
+            5,
+            format!("http://{}/v1/chat/completions", address),
+        );
+        let result = backend.lookup_sync_request(super::super::SyncRequestLookupQuery {
+            provider_request_id: Some("missing"),
+            idempotency_key: None,
+        }).await.unwrap();
+        assert!(matches!(result, super::super::SyncRequestLookup::Unknown));
+        server.await.unwrap();
+    }
+
+    #[test]
     fn openai_usage_converts_into_token_usage_with_cached_tokens() {
         let usage = OpenAiUsage {
             prompt_tokens: 1013,
