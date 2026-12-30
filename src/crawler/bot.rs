@@ -1267,7 +1267,7 @@ async fn submit_pending_batch(
 }
 
 /// Fetch and process every page's result from a batch job `poll_batch`
-/// already reported `Completed` for. A `custom_id` (the canonical URL - see
+/// already reported `Completed` for. A generated `custom_id` (see
 /// `submit_pending_batch`) with no matching result, or a fetch failure for
 /// the whole job, requeues the affected pages the same way a timeout does -
 /// results should never just silently vanish.
@@ -1296,7 +1296,11 @@ async fn finish_completed_batch(
         let custom_id = format!("page-{:05}", i);
         let (outcome, usage) = by_custom_id.remove(&custom_id).unwrap_or_else(|| {
             (Err("No result returned for this page in the batch".to_string()), None)
-    });
+        });
+        if let Err(e) = finish_page(state, db, &settings, page, model_name, outcome, usage).await {
+            tracing::warn!("Failed to finish batched page {}: {}", page.url, e);
+        }
+    }
 }
 
 /// Requeue every page in a batch that failed, timed out, or otherwise
