@@ -631,6 +631,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn mistral_lookup_is_explicitly_unsupported() {
+        let backend = OpenAiBackend::with_base_url(
+            BackendType::Mistral,
+            "test".into(),
+            "model".into(),
+            5,
+            "https://api.mistral.ai/v1/chat/completions".into(),
+        );
+        let result = backend.lookup_sync_request(super::super::SyncRequestLookupQuery {
+            provider_request_id: Some("provider-id"),
+            idempotency_key: None,
+        }).await;
+        assert!(matches!(result, Err(LlmError::UnsupportedBackend(_))));
+    }
+
+    #[tokio::test]
+    async fn openai_lookup_does_not_claim_idempotency_key_support() {
+        let backend = OpenAiBackend::new("test".into(), "model".into(), 5);
+        let result = backend.lookup_sync_request(super::super::SyncRequestLookupQuery {
+            provider_request_id: None,
+            idempotency_key: Some("clairity-key"),
+        }).await;
+        assert!(matches!(result, Err(LlmError::UnsupportedBackend(_))));
+    }
+
     #[test]
     fn openai_stored_completion_flag_is_not_sent_to_mistral() {
         let openai = OpenAiRequest {
