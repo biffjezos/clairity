@@ -159,6 +159,46 @@ pub struct AnalyzeResult {
     pub usage: Option<TokenUsage>,
 }
 
+/// Provider guarantees available for recovering an interrupted synchronous request.
+///
+/// These are deliberately independent: a provider may accept an idempotency key
+/// without offering a lookup endpoint, or offer lookup only when its request ID
+/// was received and durably recorded. A false value means Clairity must not
+/// assume that capability exists for this backend/model/API configuration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncRequestCapabilities {
+    /// The provider contract guarantees that repeating a request with the same
+    /// key will not create a second billable operation.
+    pub idempotency_key: bool,
+    /// The provider can retrieve the final outcome using a provider request ID.
+    pub lookup_by_request_id: bool,
+    /// The provider can retrieve the outcome using the caller's idempotency key.
+    pub lookup_by_idempotency_key: bool,
+}
+
+/// Query used to reconcile a synchronous request after an interrupted dispatch.
+///
+/// At least one identifier must be supplied. A backend must reject queries for
+/// identifiers or lookup modes it does not explicitly support.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SyncRequestLookupQuery<'a> {
+    pub provider_request_id: Option<&'a str>,
+    pub idempotency_key: Option<&'a str>,
+}
+
+/// Provider's authoritative knowledge of an interrupted synchronous request.
+///
+/// NotAccepted may be returned only when the provider can establish that the
+/// request was not accepted. Unknown is not permission to retry: it means the
+/// outcome cannot currently be established. Pending means accepted but not
+/// complete. Completed carries the original response and usage.
+pub enum SyncRequestLookup {
+    Completed(AnalyzeResult),
+    NotAccepted,
+    Pending,
+    Unknown,
+}
+
 /// Trait for LLM backends.
 ///
 /// Implementations must be thread-safe (Send + Sync) for use in Axum handlers.
@@ -190,6 +230,27 @@ pub trait LlmBackend: Send + Sync {
         config: &AnalysisConfig,
         cache_boundary: Option<usize>,
     ) -> Result<AnalyzeResult, LlmError>;
+
+    /// Report only synchronous-request recovery guarantees verified for this
+    /// provider integration. The conservative default advertises no support.
+    fn sync_request_capabilities(&self) -> SyncRequestCapabilities {
+        SyncRequestCapabilities::default()
+    }
+
+    /// Look up a previously dispatched synchronous request. Backends must
+    /// return NotAccepted only with authoritative provider evidence; an
+    /// unsupported lookup must return UnsupportedBackend, and inconclusive
+    /// results must be Unknown rather than treated as safe to retry.
+    async fn lookup_sync_request(
+        &self,
+        query: SyncRequestLookupQuery<'_>,
+    ) -> Result<SyncRequestLookup, LlmError> {
+        let _ = query;
+        Err(LlmError::UnsupportedBackend(format!(
+            "{:?} does not support synchronous request lookup",
+            self.backend_type()
+        )))
+    }
 
     /// Get the backend type.
     fn backend_type(&self) -> BackendType;
