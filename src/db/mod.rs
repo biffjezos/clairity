@@ -1459,7 +1459,7 @@ impl Store {
                     "status": status,
                     "pages": pages,
                     "submitted_at_ms": submitted_at.timestamp_millis(),
-                    "completed_page_indices": mongodb::bson::to_bson(&Vec::<i64>::new()).unwrap(),
+                    "completed_page_indices": Vec::<i64>::new(),
                 }},
             )
             .upsert(true)
