@@ -95,15 +95,37 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
                     Err(e) => tracing::error!("Provider batch {} matched {}, but MongoDB update failed: {}", batch.id, job_key, e),
                 }
             }
-            [] => tracing::warn!(
-                "Durable batch job {} remains unresolved: provider listing contained no matching correlation metadata",
-                job_key
-            ),
-            _ => tracing::error!(
-                "Durable batch job {} has {} provider matches; refusing ambiguous reconciliation",
-                job_key,
-                matches.len()
-            ),
+            [] => {
+                let reason = format!(
+                    "No provider batch exposes correlation metadata for {:?}; job remains quarantined and will not be resubmitted",
+                    backend.backend_type()
+                );
+                tracing::warn!("Durable batch job {} remains unresolved: {}", job_key, reason);
+                // Make the quarantine visible in the admin event stream as
+                // well as logs. In particular, Anthropic's batch listing
+                // omits the metadata needed to safely recover a lost ID.
+                state.events.push(
+                    "(batch)",
+                    "manual reconciliation required",
+                    Some(format!("{}: {}", job_key, reason)),
+                );
+            }
+            _ => {
+                tracing::error!(
+                    "Durable batch job {} has {} provider matches; refusing ambiguous reconciliation",
+                    job_key,
+                    matches.len()
+                );
+                state.events.push(
+                    "(batch)",
+                    "manual reconciliation required",
+                    Some(format!(
+                        "{}: {} provider matches; refusing ambiguous reconciliation",
+                        job_key,
+                        matches.len()
+                    )),
+                );
+            },
         }
     }
 }
