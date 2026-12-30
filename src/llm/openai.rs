@@ -906,7 +906,7 @@ mod tests {
                 "has_more": false
             }).to_string();
             let response = format!(
-                "HTTP/1.1 200 OK\\r\\ncontent-type: application/json\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}",
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                 body.len(), body
             );
             socket.write_all(response.as_bytes()).await.unwrap();
@@ -956,7 +956,7 @@ mod tests {
                 "has_more": false
             }).to_string();
             let response = format!(
-                "HTTP/1.1 200 OK\\r\\ncontent-type: application/json\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}",
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                 body.len(), body
             );
             socket.write_all(response.as_bytes()).await.unwrap();
