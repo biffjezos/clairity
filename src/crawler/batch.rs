@@ -13,11 +13,13 @@
 //! going straight to the LLM or into this buffer instead.
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
 /// One page's fetched-and-preprocessed content, waiting to be included in a
 /// batch submission - everything `crawl_one` needs to finish storing the
 /// page once a result comes back, since the page itself isn't stored yet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingPage {
     /// The originally-queued URL (for event logging).
     pub url: String,
@@ -40,7 +42,10 @@ pub struct PendingPage {
 }
 
 /// A batch job already submitted to the LLM provider, awaiting results.
+#[derive(Debug, Clone)]
 pub struct InFlightBatch {
+    /// Local MongoDB key for the durable job record.
+    pub job_key: String,
     pub batch_id: String,
     pub pages: Vec<PendingPage>,
     pub submitted_at: DateTime<Utc>,
@@ -211,11 +216,13 @@ mod tests {
     fn take_matching_removes_only_matching_batches() {
         let queue = BatchQueue::new();
         queue.record_in_flight(InFlightBatch {
+            job_key: "keep-job".to_string(),
             batch_id: "keep".to_string(),
             pages: vec![],
             submitted_at: Utc::now(),
         });
         queue.record_in_flight(InFlightBatch {
+            job_key: "take-job".to_string(),
             batch_id: "take".to_string(),
             pages: vec![],
             submitted_at: Utc::now(),
@@ -238,11 +245,13 @@ mod tests {
         assert_eq!(queue.in_flight_page_count(), 0);
 
         queue.record_in_flight(InFlightBatch {
+            job_key: "one-job".to_string(),
             batch_id: "one".to_string(),
             pages: vec![page("https://a.com"), page("https://b.com")],
             submitted_at: Utc::now(),
         });
         queue.record_in_flight(InFlightBatch {
+            job_key: "two-job".to_string(),
             batch_id: "two".to_string(),
             pages: vec![page("https://c.com")],
             submitted_at: Utc::now(),
