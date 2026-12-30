@@ -989,7 +989,8 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     }
 
     state.events.push(url.as_str(), "analyzing", None);
-    let (outcome, usage) = match pipeline::run_analysis(
+    let (outcome, usage) = match pipeline::run_analysis_with_store(
+        Some(db),
         llm_config,
         &cleaned_document,
         &analysis_config,
