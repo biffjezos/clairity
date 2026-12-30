@@ -3679,6 +3679,8 @@ mod tests {
             status: "completed".to_string(),
             provider: "openai".to_string(),
             execution_owner: None,
+            idempotency_key: Some("clairity-key-123".to_string()),
+            provider_request_id: Some("chatcmpl-test".to_string()),
             model: Some("gpt-test".to_string()),
             request: mongodb::bson::doc! { "input": "hello" },
             result: Some(mongodb::bson::doc! { "output": "world" }),
@@ -3693,6 +3695,8 @@ mod tests {
             .expect("deserialize durable single job");
         assert_eq!(restored.job_id, job.job_id);
         assert_eq!(restored.provider, "openai");
+        assert_eq!(restored.idempotency_key.as_deref(), Some("clairity-key-123"));
+        assert_eq!(restored.provider_request_id.as_deref(), Some("chatcmpl-test"));
         assert_eq!(restored.request, job.request);
         assert_eq!(restored.result, job.result);
         assert_eq!(restored.completed_at_ms, Some(20));
@@ -3711,6 +3715,8 @@ mod tests {
             .expect("deserialize ambiguous recovered job");
         assert_eq!(restored.status, "ambiguous");
         assert_eq!(restored.error.as_deref(), Some("provider outcome unknown"));
+        assert_eq!(restored.idempotency_key, None);
+        assert_eq!(restored.provider_request_id, None);
     }
 
     #[test]
