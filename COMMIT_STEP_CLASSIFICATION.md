@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `a553f6051c90c7f468b640e815ae996fb36c8d13`
+**Latest classified commit:** `b14b7497bd9abaeac5f1bdf25b55f46a9be8882b`
 
 ## How to read this classification
 
@@ -81,6 +81,8 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `80c660897e806f099cafd76fead09ff3299d31d9` — Reconcile ambiguous synchronous jobs without resubmission
 - `a55671c2bcd9b92218aabd53f6be08377e078232` — Run ambiguous-job reconciliation at startup
 - `a553f6051c90c7f468b640e815ae996fb36c8d13` — Test persisted reconciliation outcome fields
+- `1c44281d4a81c6a2bb5a184be56592d7e7efb659` — Record unknown when reconciliation backend is unavailable
+- `b14b7497bd9abaeac5f1bdf25b55f46a9be8882b` — Report post-reconciliation startup job states
 - TODO — Add a provider-supported idempotency or result-lookup mechanism for synchronous requests so ambiguous jobs can be reconciled without duplicate billing.
 - TODO — Add an explicit operator resolution path for ambiguous jobs when the provider cannot establish whether a request completed.
 
