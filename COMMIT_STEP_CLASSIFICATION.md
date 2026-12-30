@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `166cd7faaad29cde2658535a1225fb4a714626e8`
+**Latest classified commit:** `1df7aba2a543dbfc19daf7ea9c6a0da7dbb29e9a`
 
 ## How to read this classification
 
@@ -97,14 +97,15 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `193a36f09a5ee8cb789c9215330d34b77d895212` — Correct HTTP response framing in lookup tests
 - `166cd7faaad29cde2658535a1225fb4a714626e8` — Update unsupported-provider lookup test for the expanded query
 
-Current recovery behavior: OpenAI stored Chat Completions are retrieved by persisted provider completion ID first, then by exact `metadata.clairity_job_id` if the ID lookup is unavailable or returns 404. Metadata search is accepted only when exactly one matching completion is returned; zero or multiple matches remain unknown. Anthropic and Mistral have no supported synchronous lookup in this integration, so ambiguous jobs remain unknown rather than being retried automatically. Anthropic and Mistral have no supported synchronous lookup in this integration, so ambiguous jobs remain unknown rather than being retried automatically. The Clairity correlation key is persisted but is not sent as a provider idempotency token because no supported guarantee is established. The admin action permits an explicitly acknowledged retry, which may incur duplicate billing, or dismissal as unresolved; neither action fabricates a successful provider result.
+Current recovery behavior: OpenAI stored Chat Completions are retrieved by persisted provider completion ID first, then by exact `metadata.clairity_job_id` if the ID lookup is unavailable or returns 404. Metadata search is accepted only when exactly one matching completion is returned; zero or multiple matches remain unknown. New durable Anthropic and Mistral jobs are submitted as one-request provider batches. The Clairity job ID is the request `custom_id`; Mistral also receives it as batch metadata. The provider batch ID is persisted before polling. On restart, a persisted batch ID is polled directly; if it was not persisted before a crash, Mistral discovery uses exact batch metadata, while Anthropic discovery inspects only ended batches and requires an exact result custom-ID match. Existing ambiguous synchronous Anthropic/Mistral jobs are not retroactively converted to batches. No provider idempotency guarantee is assumed. The admin action permits an explicitly acknowledged retry, which may incur duplicate billing, or dismissal as unresolved; neither action fabricates a successful provider result.
 
 Remaining Step 3 work, in implementation order:
 
 - Completed — Attach the durable Clairity job ID as `metadata.clairity_job_id` to OpenAI stored Chat Completions on initial dispatch and queued-job resume.
 - Completed — Recover OpenAI stored completions by exact `metadata.clairity_job_id` when the provider completion ID is absent; require exactly one metadata match and leave zero/multiple matches unknown.
-- TODO — Implement and verify provider-specific recovery for Anthropic and Mistral; use their durable batch APIs for recoverable work where synchronous lookup or idempotent submission is unavailable.
-- TODO — Integrate synchronous lookup and durable-batch recovery into one startup/recovery flow, preserving unknown outcomes and retrying only when the provider authoritatively establishes that a request was not accepted.
+- Implemented (verification pending) — Route new durable Anthropic and Mistral single jobs through one-request provider batches, use the durable job ID as the request custom ID, attach Mistral batch metadata, persist the provider batch ID, and recover by that ID or provider-side batch inventory. Anthropic recovery only considers ended batches and requires an exact custom-ID result match; Mistral can correlate in-progress batches by metadata.
+- TODO — Add and run provider-specific HTTP contract tests for one-request batch dispatch, batch-ID persistence, in-progress polling, completed result mapping, and restart recovery after provider acceptance but before local batch-ID persistence.
+- TODO — Verify that startup invokes the combined reconciliation path for both persisted batch IDs and provider-side discovery, and preserve unknown outcomes whenever provider correlation is missing or ambiguous.
 
 ## Step 4 — Provider reconciliation
 
