@@ -97,6 +97,10 @@ struct ContentBlock {
 /// Anthropic API response.
 #[derive(Debug, Deserialize)]
 struct AnthropicResponse {
+    /// Provider-generated message identifier. Anthropic Messages does not
+    /// expose a corresponding retrieve endpoint in this integration.
+    #[serde(default)]
+    id: Option<String>,
     /// The type of response (should be "message").
     r#type: String,
     /// The content blocks in the response.
@@ -301,7 +305,15 @@ impl LlmBackend for AnthropicBackend {
         Ok(AnalyzeResult {
             text: text_content,
             usage: response_body.usage.map(Into::into),
+            provider_request_id: response_body.id,
         })
+    }
+
+    fn sync_request_capabilities(&self) -> super::SyncRequestCapabilities {
+        // The Messages API returns a message ID but this integration has no
+        // provider endpoint to retrieve a prior synchronous message by ID and
+        // does not assume undocumented idempotency semantics.
+        super::SyncRequestCapabilities::default()
     }
 
     fn backend_type(&self) -> BackendType {
