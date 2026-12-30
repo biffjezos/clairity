@@ -247,6 +247,22 @@ impl LlmBackend for OpenAiBackend {
     }
 
     async fn submit_batch(&self, requests: &[BatchRequest]) -> Result<String, LlmError> {
+        self.submit_batch_internal(requests, None).await
+    }
+
+    async fn submit_batch_with_metadata(
+        &self,
+        requests: &[BatchRequest],
+        metadata: &serde_json::Value,
+    ) -> Result<String, LlmError> {
+        self.submit_batch_internal(requests, Some(metadata)).await
+    }
+
+    async fn submit_batch_internal(
+        &self,
+        requests: &[BatchRequest],
+        metadata: Option<&serde_json::Value>,
+    ) -> Result<String, LlmError> {
         if !matches!(self.backend_type, BackendType::OpenAI | BackendType::Mistral) {
             return Err(LlmError::UnsupportedBackend(format!(
                 "{:?} does not support batch processing",
@@ -276,7 +292,7 @@ impl LlmBackend for OpenAiBackend {
 
         let file_id = self.upload_batch_file(jsonl).await?;
 
-        let job_body = match self.backend_type {
+        let mut job_body = match self.backend_type {
             BackendType::Mistral => serde_json::json!({
                 "input_files": [file_id],
                 "endpoint": "/v1/chat/completions",
@@ -288,6 +304,11 @@ impl LlmBackend for OpenAiBackend {
                 "completion_window": "24h",
             }),
         };
+        // OpenAI and Mistral both persist caller-supplied batch metadata and
+        // return it from their batch-listing endpoints.
+        if let Some(metadata) = metadata {
+            job_body["metadata"] = metadata.clone();
+        }
 
         let response = tokio::time::timeout(
             self.timeout,
