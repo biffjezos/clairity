@@ -192,7 +192,7 @@ impl LlmBackend for OpenAiBackend {
                 role: "user".to_string(),
                 content: prompt.to_string(),
             }],
-            max_tokens: 4096,
+            max_completion_tokens: 4096,
             prompt_cache_key: mistral_prompt_cache_key(self.backend_type, cache_boundary),
         };
 
@@ -259,7 +259,7 @@ impl LlmBackend for OpenAiBackend {
             let mut body = serde_json::json!({
                 "model": self.model,
                 "messages": [{"role": "user", "content": r.prompt}],
-                "max_tokens": 4096,
+                "max_completion_tokens": 4096,
             });
             if let Some(cache_key) = mistral_prompt_cache_key(self.backend_type, r.cache_boundary) {
                 body["prompt_cache_key"] = serde_json::json!(cache_key);
