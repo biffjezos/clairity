@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `f443a600d4f461af4826859ef1bb9b9d36ee7185`
+**Latest classified commit:** `861deae3dd3d2f8f69f1c85ec07adf18a6c06138`
 
 ## How to read this classification
 
@@ -123,8 +123,8 @@ Remaining Step 3 work, in implementation order:
 - `95cca506f16627533d37ee94dc2c0d777b1ce2c1` — Test exact-match provider batch reconciliation
 - `c29132572f16e9bb0888b763e68396ae3f322e7b` — Surface unresolved batch reconciliation in admin events
 - `33bbafb41c186883cf428bdfe61a477c92c0bb21` — Clarify provider batch correlation capabilities
-- TODO — Detect repeated or non-advancing cursors while paginating Mistral batch inventory.
-- TODO — Reconcile in-progress Anthropic batches even when provider listings omit correlation metadata.
+- `861deae3dd3d2f8f69f1c85ec07adf18a6c06138` — Detect repeated Mistral batch-list pages and stop stalled pagination.
+- TODO — Reconcile in-progress Anthropic batches only if the provider exposes a reliable correlation mechanism; current list/retrieve responses expose batch IDs, status, timestamps, and request counts, but not request custom IDs or caller metadata before the batch ends. Do not infer ownership from timestamps or counts.
 
 ## Step 5 — Persistent queue
 
