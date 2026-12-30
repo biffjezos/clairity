@@ -283,6 +283,12 @@ pub struct DurableLlmJob {
     pub provider: String,
     #[serde(default)]
     pub execution_owner: Option<String>,
+    /// Stable Clairity-generated correlation/idempotency key, committed before dispatch.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    /// Provider completion/message ID, persisted as soon as the response arrives.
+    #[serde(default)]
+    pub provider_request_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     pub request: mongodb::bson::Document,
@@ -1448,6 +1454,7 @@ impl Store {
         job_id: &str,
         provider: &str,
         model: Option<&str>,
+        idempotency_key: &str,
         request: &mongodb::bson::Document,
     ) -> Result<(), String> {
         if job_id.trim().is_empty() || provider.trim().is_empty() {
@@ -1460,6 +1467,8 @@ impl Store {
                 "status": "queued",
                 "provider": provider,
                 "model": model,
+                "idempotency_key": idempotency_key,
+                "provider_request_id": mongodb::bson::Bson::Null,
                 "request": request.clone(),
                 "result": mongodb::bson::Bson::Null,
                 "error": mongodb::bson::Bson::Null,
@@ -1476,8 +1485,12 @@ impl Store {
             .ok_or_else(|| format!("LLM job {} disappeared after upsert", job_id))?;
         let durable: DurableLlmJob = mongodb::bson::from_document(stored)
             .map_err(|e| format!("Persisted LLM job {} is invalid: {}", job_id, e))?;
-        if durable.provider != provider || durable.model.as_deref() != model || durable.request != *request {
-            return Err(format!("Durable LLM job key collision: {} identifies a different request", job_id));
+        if durable.provider != provider
+            || durable.model.as_deref() != model
+            || durable.idempotency_key.as_deref() != Some(idempotency_key)
+            || durable.request != *request
+        {
+            return Err(format!("Durable LLM job key collision: {} identifies a different request or idempotency key", job_id));
         }
         Ok(())
     }
@@ -1510,6 +1523,41 @@ impl Store {
                 "updated_at_ms": Utc::now().timestamp_millis() } },
         ).await.map_err(|e| format!("Failed to claim queued LLM job {}: {}", job_id, e))?;
         Ok(result.modified_count == 1)
+    }
+
+    /// Persist the provider's completion/message ID immediately after a successful
+    /// synchronous response and before parsing or completing the durable job.
+    /// The ID is immutable: retries may confirm the same value but cannot replace it.
+    pub async fn record_llm_provider_request_id(
+        &self,
+        job_id: &str,
+        provider_request_id: &str,
+    ) -> Result<(), String> {
+        if provider_request_id.trim().is_empty() {
+            return Err("Cannot persist an empty provider request ID".to_string());
+        }
+        let update = self.llm_jobs.update_one(
+            doc! {
+                "_id": job_id,
+                "status": "running",
+                "$or": [
+                    { "provider_request_id": { "$exists": false } },
+                    { "provider_request_id": mongodb::bson::Bson::Null },
+                    { "provider_request_id": provider_request_id },
+                ],
+            },
+            doc! { "$set": {
+                "provider_request_id": provider_request_id,
+                "updated_at_ms": Utc::now().timestamp_millis(),
+            }},
+        ).await.map_err(|e| format!("Failed to persist provider request ID for {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!(
+                "Cannot persist provider request ID for {}: job is missing, not running, or already has a different provider ID",
+                job_id
+            ));
+        }
+        Ok(())
     }
 
     /// Store the provider result before returning it to the caller.
