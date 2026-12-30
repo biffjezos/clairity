@@ -294,6 +294,13 @@ pub struct DurableLlmJob {
     pub reconciliation_outcome: Option<String>,
     #[serde(default)]
     pub reconciliation_checked_at_ms: Option<i64>,
+    /// Explicit human resolution for jobs whose provider outcome cannot be established.
+    #[serde(default)]
+    pub operator_resolution: Option<String>,
+    #[serde(default)]
+    pub operator_resolved_at_ms: Option<i64>,
+    #[serde(default)]
+    pub operator_resolved_by: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     pub request: mongodb::bson::Document,
@@ -1693,6 +1700,47 @@ impl Store {
         ).await.map_err(|e| format!("Failed to persist reconciled result for {}: {}", job_id, e))?;
         if update.matched_count == 0 {
             return Err(format!("Ambiguous LLM job {} changed state during reconciliation", job_id));
+        }
+        Ok(())
+    }
+
+    /// Resolve an ambiguous job through an explicit administrator decision.
+    /// "retry" requires an explicit duplicate-billing acknowledgement and returns
+    /// the job to the normal exclusive-claim queue. "dismiss" closes the record
+    /// as operator-resolved-unknown without pretending that the provider completed it.
+    pub async fn resolve_ambiguous_llm_job_by_operator(
+        &self,
+        job_id: &str,
+        decision: &str,
+        duplicate_billing_acknowledged: bool,
+    ) -> Result<(), String> {
+        if !matches!(decision, "retry" | "dismiss") {
+            return Err("Operator decision must be 'retry' or 'dismiss'".to_string());
+        }
+        if decision == "retry" && !duplicate_billing_acknowledged {
+            return Err("Retry requires explicit acknowledgement that duplicate provider billing is possible".to_string());
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let (status, resolution, error) = if decision == "retry" {
+            ("queued", "operator_authorized_retry", "Administrator authorized retry; original provider outcome remains unknown")
+        } else {
+            ("operator_resolved_unknown", "operator_dismissed_unknown", "Administrator closed unresolved job without asserting provider completion")
+        };
+        let update = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": "ambiguous" },
+            doc! { "$set": {
+                "status": status,
+                "operator_resolution": resolution,
+                "operator_resolved_at_ms": now_ms,
+                "operator_resolved_by": "admin",
+                "reconciliation_outcome": resolution,
+                "reconciliation_checked_at_ms": now_ms,
+                "error": error,
+                "updated_at_ms": now_ms,
+            }},
+        ).await.map_err(|e| format!("Failed to resolve ambiguous LLM job {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!("LLM job {} is not ambiguous or was already resolved", job_id));
         }
         Ok(())
     }
