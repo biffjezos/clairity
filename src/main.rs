@@ -186,6 +186,17 @@ async fn recover_single_llm_jobs(state: &SharedState) {
                     jobs.len(), queued, ambiguous
                 );
             }
+            if queued > 0 {
+                if let Some(llm_config) = state.config.llm.as_ref() {
+                    match crate::pipeline::resume_queued_single_llm_jobs(db, llm_config).await {
+                        Ok(count) if count > 0 => tracing::info!("Successfully resumed {} queued single-request LLM job(s)", count),
+                        Ok(_) => {},
+                        Err(e) => tracing::error!("Failed to resume queued single-request LLM jobs: {}", e),
+                    }
+                } else {
+                    tracing::warn!("{} queued single-request LLM job(s) cannot be resumed: no LLM configuration is available", queued);
+                }
+            }
         }
         Err(e) => tracing::error!("Failed to recover interrupted single-request LLM jobs: {}", e),
     }
