@@ -38,14 +38,6 @@ const LINK_ONLY_GC_TICK_INTERVAL: u64 = 20;
 /// link-only backlog," defeating the point of having a cap at all.
 const LINK_ONLY_REVISIT_CAP: usize = 20;
 
-/// Run the crawler loop until the process exits. Also drains
-/// `state.verify_queue` (link-liveness checks from `/api/link-check`) on
-/// the same tick - so, notably, that queue only gets processed when the
-/// crawler bot itself is enabled and configured, same as everything else
-/// here.
-///
-/// No-op if `CRAWLER_ENABLED` is not set, or if no database is configured
-/// (there would be nowhere to store results).
 /// Recover provider-accepted submissions whose IDs were lost before MongoDB
 /// could be updated. OpenAI and Mistral expose batch metadata in list APIs;
 /// Anthropic currently does not, so its ambiguous submissions remain safely
@@ -116,6 +108,14 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
     }
 }
 
+/// Run the crawler loop until the process exits. Also drains
+/// `state.verify_queue` (link-liveness checks from `/api/link-check`) on
+/// the same tick - so, notably, that queue only gets processed when the
+/// crawler bot itself is enabled and configured, same as everything else
+/// here.
+///
+/// No-op if `CRAWLER_ENABLED` is not set, or if no database is configured
+/// (there would be nowhere to store results).
 pub async fn run(state: SharedState) {
     if !state.config.crawler.enabled {
         tracing::info!("Crawler bot disabled (CRAWLER_ENABLED not set)");
