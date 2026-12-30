@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `5a3a52df70222de120dcabdbe0d3b8332d646e01`
+**Latest classified commit:** `a8a9bfa39578ff993c0f49caacfc2dc6842053ea`
 
 ## How to read this classification
 
@@ -57,6 +57,9 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `69708dc144ebaa6f29e71f818599249c4e950c43` — Recover interrupted single LLM jobs during startup
 - `3e88f1042887e407e9c0c9645bb088e79454ca11` — Classify interrupted single LLM jobs during recovery
 - `5a3a52df70222de120dcabdbe0d3b8332d646e01` — Test ambiguous single-job recovery schema
+- `219a69a40986b9adca91762eeafdcd2b7336d065` — Scope single-job recovery to other process owners
+- `e75b6583360a8d9edb532a2ba64d7637974243f4` — Tag single LLM requests with their process owner
+- `a8a9bfa39578ff993c0f49caacfc2dc6842053ea` — Avoid classifying another live instance's jobs as abandoned
 - TODO — Resume queued single-request jobs after restart through a controlled retry worker.
 - TODO — Reconcile ambiguous single-request jobs using provider request lookup or idempotency keys; do not retry blindly because that can duplicate billable calls.
 
