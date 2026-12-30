@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `981e45c3e95635a38d0de8c4c8cee5a1ea2739c3`
+**Latest classified commit:** `cbe07bf1e9edda9a7b1b34ea513453d38d3d6626`
 
 ## How to read this classification
 
@@ -26,6 +26,9 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `640d1b7e245f268a95f4fcee5ae67bf31053236b` — Harden durable batch-job persistence for step 1
 - `2927e2b149ee6dbaae3490f74ad78fc625047082` — Fix ownership of persisted batch payload BSON
 - `981e45c3e95635a38d0de8c4c8cee5a1ea2739c3` — Add durable persistence model for single LLM jobs
+- `56fd919f888626494bd93826e08d45834ac1aa03` — Add durable lifecycle handling to the shared synchronous analysis pipeline
+- `f806ac4f0c13ba9351d9e7cf6bb9b203fe809207` — Persist API single-request LLM analyses
+- `cbe07bf1e9edda9a7b1b34ea513453d38d3d6626` — Persist crawler synchronous LLM analyses
 
 ## Step 2 — Batch lifecycle
 
