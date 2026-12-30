@@ -549,6 +549,16 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn anthropic_message_lookup_is_explicitly_unsupported() {
+        let backend = AnthropicBackend::new("test".into(), "model".into(), 5);
+        let result = backend.lookup_sync_request(super::super::SyncRequestLookupQuery {
+            provider_request_id: Some("msg_test"),
+            idempotency_key: None,
+        }).await;
+        assert!(matches!(result, Err(LlmError::UnsupportedBackend(_))));
+    }
+
     #[test]
     fn anthropic_usage_sums_fresh_and_cached_tokens_into_prompt_tokens() {
         // Anthropic reports input_tokens as only the *fresh* portion -
