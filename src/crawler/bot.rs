@@ -1840,6 +1840,110 @@ mod batch_reconciliation_tests {
         assert_eq!(provider_batches_matching_job(&batches, "job-1").len(), 2);
     }
 
+
+    struct AcceptedBatchBackend {
+        batches: std::sync::Mutex<Vec<ProviderBatch>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::LlmBackend for AcceptedBatchBackend {
+        async fn analyze(
+            &self,
+            _prompt: &str,
+            _document: &crate::models::Document,
+            _config: &crate::models::AnalysisConfig,
+            _cache_boundary: Option<usize>,
+        ) -> Result<crate::llm::AnalyzeResult, crate::llm::error::LlmError> {
+            Err(crate::llm::error::LlmError::UnsupportedBackend("unused in recovery test".into()))
+        }
+
+        fn backend_type(&self) -> crate::llm::BackendType {
+            crate::llm::BackendType::OpenAI
+        }
+
+        fn model(&self) -> &str {
+            "test-model"
+        }
+
+        async fn submit_batch(
+            &self,
+            _requests: &[crate::llm::BatchRequest],
+        ) -> Result<String, crate::llm::error::LlmError> {
+            Ok("provider-accepted-before-crash".to_string())
+        }
+
+        async fn submit_batch_with_metadata(
+            &self,
+            _requests: &[crate::llm::BatchRequest],
+            metadata: &serde_json::Value,
+        ) -> Result<String, crate::llm::error::LlmError> {
+            let id = self.submit_batch(&[]).await?;
+            self.batches.lock().unwrap().push(provider_batch(&id, Some(metadata.clone())));
+            Ok(id)
+        }
+
+        async fn list_batches(&self) -> Result<Vec<ProviderBatch>, crate::llm::error::LlmError> {
+            Ok(self.batches.lock().unwrap().clone())
+        }
+    }
+
+    /// End-to-end recovery regression: MongoDB has the durable submitting
+    /// record, the mock provider accepted and exposes the exact metadata, but
+    /// the process "crashes" before persisting the returned provider ID.
+    /// Calling the same reconciliation helper used by startup must attach that
+    /// exact ID and make the job available to normal submitted-job restoration.
+    #[tokio::test]
+    async fn startup_reconciles_provider_acceptance_after_local_id_write_was_lost() {
+        let Ok(uri) = std::env::var("CLAIRITY_TEST_MONGODB_URI") else {
+            eprintln!("skipping integrated batch recovery test: CLAIRITY_TEST_MONGODB_URI is not set");
+            return;
+        };
+        let database = std::env::var("CLAIRITY_TEST_MONGODB_DATABASE")
+            .unwrap_or_else(|_| "clairity_recovery_tests".to_string());
+        let store = crate::db::Store::connect(&crate::config::DbConfig { uri, database }).await
+            .expect("connect test MongoDB");
+
+        let job_key = format!("integrated-recovery-{}", Utc::now().timestamp_nanos_opt().unwrap_or_default());
+        let page = crate::crawler::batch::PendingPage {
+            url: "https://example.test/integrated-recovery".to_string(),
+            canonical_url: "https://example.test/integrated-recovery".to_string(),
+            internal_links: Vec::new(),
+            external_links: Vec::new(),
+            word_count: 21,
+            prompt: "durable recovery test prompt".to_string(),
+            cache_boundary: None,
+            queued_at: Utc::now(),
+        };
+        store.save_batch_job(&job_key, &[page], Utc::now(), "submitting").await
+            .expect("persist durable submitting record");
+
+        let provider = AcceptedBatchBackend { batches: std::sync::Mutex::new(Vec::new()) };
+        let metadata = serde_json::json!({"clairity_job_key": job_key});
+        let accepted_id = crate::llm::LlmBackend::submit_batch_with_metadata(
+            &provider,
+            &[],
+            &metadata,
+        ).await.expect("provider accepts batch");
+
+        // Deliberately omit mark_batch_job_submitted here: this is the crash
+        // window between provider acceptance and local MongoDB acknowledgement.
+        assert_eq!(store.load_unresolved_batch_job_keys().await.unwrap(), vec![job_key.clone()]);
+        let events = std::sync::Mutex::new(Vec::<(String, String, Option<String>)>::new());
+        reconcile_unresolved_batch_jobs_with_backend(&store, &provider, |kind, message, detail| {
+            events.lock().unwrap().push((kind.to_string(), message.to_string(), detail));
+        }).await;
+
+        assert!(store.load_unresolved_batch_job_keys().await.unwrap().is_empty());
+        let restored = store.load_submitted_batch_jobs().await.unwrap();
+        let recovered = restored.iter().find(|(key, ..)| key == &job_key)
+            .expect("startup reconciliation restores submitted job");
+        assert_eq!(recovered.1, accepted_id);
+        assert!(events.lock().unwrap().iter().any(|(_, message, _)| message == "reconciled provider batch"));
+
+        store.batch_jobs.delete_one(mongodb::bson::doc! { "_id": &job_key }).await
+            .expect("clean up integrated recovery test record");
+    }
+
     #[test]
     fn missing_and_ambiguous_provider_correlation_never_selects_a_batch() {
         let missing: Vec<String> = Vec::new();
