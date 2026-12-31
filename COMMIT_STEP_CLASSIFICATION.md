@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `50b35b57c8426ad8bc359f7bf03c53e295983f05`
+**Latest classified commit:** `a0dba0fd73a1db23e57b1f380d0539f3dfc111d3`
 
 ## How to read this classification
 
