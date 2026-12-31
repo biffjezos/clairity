@@ -521,6 +521,7 @@ fn default_model_for(backend_type: BackendType) -> String {
         BackendType::OpenAI => "gpt-4".to_string(),
         BackendType::Anthropic => "claude-3-sonnet-20240229".to_string(),
         BackendType::Mistral => "mistral-small-latest".to_string(),
+        BackendType::Custom => "default".to_string(),
     }
 }
 
@@ -551,7 +552,32 @@ impl AppConfig {
             let api_key = env::var("LLM_API_KEY")
                 .map_err(|_| "LLM_API_KEY environment variable not set".to_string())?;
 
-            let model = env::var("LLM_MODEL").unwrap_or_else(|_| default_model_for(backend_type));
+            if backend_type == BackendType::Custom {
+                let origin = env::var("LLM_BACKEND_BASE_URL").map_err(|_| {
+                    "LLM_BACKEND_BASE_URL environment variable not set (required when LLM_BACKEND=custom)".to_string()
+                })?;
+                let origin = origin.trim().trim_end_matches('/');
+                let parsed = reqwest::Url::parse(origin)
+                    .map_err(|e| format!("Invalid LLM_BACKEND_BASE_URL: {}", e))?;
+                if !matches!(parsed.scheme(), "http" | "https")
+                    || parsed.host_str().is_none()
+                    || parsed.path() != "/"
+                    || parsed.query().is_some()
+                    || parsed.fragment().is_some()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                {
+                    return Err("LLM_BACKEND_BASE_URL must be an HTTP(S) origin only (for example https://llm.example.com), without a path, query, or fragment".to_string());
+                }
+            }
+
+            let model = if backend_type == BackendType::Custom {
+                env::var("LLM_MODEL").map_err(|_| {
+                    "LLM_MODEL environment variable not set (required when LLM_BACKEND=custom)".to_string()
+                })?
+            } else {
+                env::var("LLM_MODEL").unwrap_or_else(|_| default_model_for(backend_type))
+            };
 
             let timeout = env::var("LLM_TIMEOUT")
                 .unwrap_or_else(|_| "30".to_string())
