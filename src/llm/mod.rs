@@ -400,3 +400,23 @@ pub async fn create_backend(config: &LlmConfig) -> Result<Box<dyn LlmBackend>, L
         }
     }
 }
+
+
+#[cfg(test)]
+mod custom_backend_tests {
+    use super::*;
+
+    #[test]
+    fn parses_custom_backend_name_case_insensitively() {
+        assert_eq!("custom".parse::<BackendType>(), Ok(BackendType::Custom));
+        assert_eq!("CUSTOM".parse::<BackendType>(), Ok(BackendType::Custom));
+    }
+
+    #[test]
+    fn custom_backend_serializes_as_lowercase() {
+        assert_eq!(
+            serde_json::to_string(&BackendType::Custom).unwrap(),
+            "\"custom\""
+        );
+    }
+}
