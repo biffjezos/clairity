@@ -62,6 +62,16 @@ fn provider_batches_matching_job<'a>(
         .collect()
 }
 
+/// A provider batch is safe to attach only when exactly one candidate matches.
+/// The error carries the count so callers can distinguish missing from
+/// ambiguous correlation without ever selecting an arbitrary candidate.
+fn unique_provider_batch_id(ids: &[String]) -> Result<&str, usize> {
+    match ids {
+        [id] => Ok(id.as_str()),
+        _ => Err(ids.len()),
+    }
+}
+
 /// Anthropic's list/retrieve representations do not expose request custom
 /// IDs or caller metadata until a batch ends. Only ended batches have a
 /// results JSONL that can establish ownership; never use timestamps, request
@@ -205,8 +215,8 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
             }
         }
 
-        match matching_batch_ids.as_slice() {
-            [batch_id] => {
+        match unique_provider_batch_id(&matching_batch_ids) {
+            Ok(batch_id) => {
                 match db.mark_batch_job_submitted(&job_key, batch_id).await {
                     Ok(()) => {
                         tracing::warn!("Reconciled durable batch job {} to provider batch {}", job_key, batch_id);
@@ -219,7 +229,7 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
                     Err(e) => tracing::error!("Provider batch {} matched {}, but MongoDB update failed: {}", batch_id, job_key, e),
                 }
             }
-            [] => {
+            Err(0) => {
                 let reason = if result_inventory_incomplete {
                     "One or more completed Anthropic result files could not be inspected; job remains quarantined and will be retried during the next reconciliation"
                 } else if matches!(backend.backend_type(), crate::llm::BackendType::Anthropic) {
@@ -234,11 +244,11 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
                     Some(format!("{}: {}; will not resubmit automatically", job_key, reason)),
                 );
             }
-            _ => {
+            Err(match_count) => {
                 tracing::error!(
                     "Durable batch job {} has {} provider matches; refusing ambiguous reconciliation",
                     job_key,
-                    matching_batch_ids.len()
+                    match_count
                 );
                 state.events.push(
                     "(batch)",
@@ -246,7 +256,7 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
                     Some(format!(
                         "{}: {} provider matches; refusing ambiguous reconciliation",
                         job_key,
-                        matching_batch_ids.len()
+                        match_count
                     )),
                 );
             },
@@ -1809,5 +1819,36 @@ mod batch_reconciliation_tests {
         ];
 
         assert_eq!(provider_batches_matching_job(&batches, "job-1").len(), 2);
+    }
+
+    #[test]
+    fn missing_and_ambiguous_provider_correlation_never_selects_a_batch() {
+        let missing: Vec<String> = Vec::new();
+        assert_eq!(unique_provider_batch_id(&missing), Err(0));
+
+        let ambiguous = vec!["batch-a".to_string(), "batch-b".to_string()];
+        assert_eq!(unique_provider_batch_id(&ambiguous), Err(2));
+
+        let exact = vec!["batch-exact".to_string()];
+        assert_eq!(unique_provider_batch_id(&exact), Ok("batch-exact"));
+    }
+
+    #[test]
+    fn restart_inventory_finds_only_the_exact_provider_accepted_job() {
+        // Simulates the provider having accepted the request just before the
+        // process died: on restart, only provider-visible correlation metadata
+        // can recover the lost batch ID.
+        let batches = vec![
+            provider_batch("accepted-for-this-job", Some(serde_json::json!({
+                "clairity_job_key": "durable-job-42"
+            }))),
+            provider_batch("another-clairity-job", Some(serde_json::json!({
+                "clairity_job_key": "durable-job-420"
+            }))),
+            provider_batch("unrelated", None),
+        ];
+        let matches: Vec<String> = provider_batches_matching_job(&batches, "durable-job-42")
+            .iter().map(|batch| batch.id.clone()).collect();
+        assert_eq!(unique_provider_batch_id(&matches), Ok("accepted-for-this-job"));
     }
 }
