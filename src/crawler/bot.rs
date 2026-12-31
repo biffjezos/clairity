@@ -137,8 +137,53 @@ fn provider_batches_without_durable_job<'a>(
 /// could be updated. OpenAI and Mistral expose batch metadata in list APIs;
 /// Anthropic's Messages Batches API does not expose caller metadata, so its
 /// ambiguous submissions remain safely quarantined rather than guessed.
+/// Select the provider that actually owns crawler batch work. A custom primary
+/// backend is an explicit deployment-wide choice: never let an optional
+/// LLM_INDEX_* config cause batch recovery, polling, or submission to inspect
+/// a different provider's inventory.
+fn batch_backend_config<'a>(
+    primary: Option<&'a crate::config::LlmConfig>,
+    index: Option<&'a crate::config::LlmConfig>,
+) -> Option<&'a crate::config::LlmConfig> {
+    if primary.is_some_and(|config| config.backend_type == crate::llm::BackendType::Custom) {
+        primary
+    } else {
+        index.or(primary)
+    }
+}
+
+#[cfg(test)]
+mod batch_backend_config_tests {
+    use super::*;
+
+    fn config(backend_type: crate::llm::BackendType) -> crate::config::LlmConfig {
+        crate::config::LlmConfig {
+            backend_type,
+            api_key: "test".to_string(),
+            model: "test-model".to_string(),
+            timeout: 30,
+        }
+    }
+
+    #[test]
+    fn custom_primary_backend_wins_over_optional_index_backend() {
+        let primary = config(crate::llm::BackendType::Custom);
+        let index = config(crate::llm::BackendType::OpenAI);
+        let selected = batch_backend_config(Some(&primary), Some(&index)).unwrap();
+        assert_eq!(selected.backend_type, crate::llm::BackendType::Custom);
+    }
+
+    #[test]
+    fn non_custom_primary_keeps_explicit_index_backend() {
+        let primary = config(crate::llm::BackendType::OpenAI);
+        let index = config(crate::llm::BackendType::Mistral);
+        let selected = batch_backend_config(Some(&primary), Some(&index)).unwrap();
+        assert_eq!(selected.backend_type, crate::llm::BackendType::Mistral);
+    }
+}
+
 async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
-    let Some(llm_config) = state.config.llm_index.as_ref().or(state.config.llm.as_ref()) else {
+    let Some(llm_config) = batch_backend_config(state.config.llm.as_ref(), state.config.llm_index.as_ref()) else {
         match db.load_unresolved_batch_job_keys().await {
             Ok(keys) if !keys.is_empty() => tracing::warn!("{} unresolved LLM batch job(s) cannot be reconciled: no LLM backend configured", keys.len()),
             Err(e) => tracing::error!("Failed to load unresolved LLM batch jobs: {}", e),
@@ -1020,7 +1065,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     // mode (see `main.rs`), which both require `config.llm` - but this is
     // still `Option` at the type level, so handle it the same way the other
     // two call sites do rather than panicking.
-    let Some(llm_config) = state.config.llm_index.as_ref().or(state.config.llm.as_ref()) else {
+    let Some(llm_config) = batch_backend_config(state.config.llm.as_ref(), state.config.llm_index.as_ref()) else {
         return Err(
             "No LLM backend configured (SERVICE_MODE does not include an LLM backend)".to_string(),
         );
@@ -1470,7 +1515,7 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
         return;
     }
 
-    let Some(llm_config) = state.config.llm_index.as_ref().or(state.config.llm.as_ref()) else {
+    let Some(llm_config) = batch_backend_config(state.config.llm.as_ref(), state.config.llm_index.as_ref()) else {
         tracing::error!("Cannot poll batches: no LLM backend configured (SERVICE_MODE does not include an LLM backend)");
         return;
     };
@@ -1544,7 +1589,7 @@ async fn submit_pending_batch(
     mut pages: Vec<crate::crawler::batch::PendingPage>,
     reason: &str,
 ) {
-    let Some(llm_config) = state.config.llm_index.as_ref().or(state.config.llm.as_ref()) else {
+    let Some(llm_config) = batch_backend_config(state.config.llm.as_ref(), state.config.llm_index.as_ref()) else {
         tracing::error!("Cannot submit batch: no LLM backend configured (SERVICE_MODE does not include an LLM backend)");
         requeue_batch(state, pages, "no LLM backend available");
         return;
