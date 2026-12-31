@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `c7efbc25ec14d1effe4a85ae35e82eff32c3d72f`
+**Latest classified commit:** `12bfa489b4b1713a96ff05f0a1a20dc5ecd17c3e`
 
 ## How to read this classification
 
@@ -96,6 +96,17 @@ Some commits add unit tests for the feature they exercise. They are classified w
 - `9bb51ce2c14049c90dad761d9f2116723ab3eb47` — Test unique and ambiguous metadata matches
 - `193a36f09a5ee8cb789c9215330d34b77d895212` — Correct HTTP response framing in lookup tests
 - `166cd7faaad29cde2658535a1225fb4a714626e8` — Update unsupported-provider lookup test for the expanded query
+- `4ef0849c2cbf37f25e70d7fae0ac5bec34e8ed23` — Restore durable provider batches independently of crawler worker
+- `cce8d468afe1e246ec9d771c18f8aff25ca0fa03` — Coordinate single-job and batch recovery before workers start
+- `6c2310be5cf48b7aae7e867a8eaa02614739c991` — Add OpenAI batch HTTP contract coverage
+- `c992aa9d20d396963ba4e3b0450f099afeed82ed` — Correct mock HTTP response framing
+- `dd5ee75a2bfd9269e872f3a315e38705ea0ab1b3` — Add Anthropic batch HTTP contract coverage
+- `85f2dde3ca07abf5304d70c3a560a53aeb7039b1` — Correct Anthropic mock HTTP response framing
+- `18b3f949af2baef06d6039e482587af4d1014b66` — Derive Anthropic batch endpoint from configurable API root
+- `faa773787e294bc425e3e58ff3bdf8feb5f584e1` — Cover OpenAI batch detail fetch before output download
+- `bacbc33cd7e07899ee9d4aad2c28265d67074a4f` — Exercise Anthropic result status retrieval in HTTP test
+- `510144ac1b83912a5c4c59e4cbbd042357eddddf` — Add Mistral batch HTTP contract coverage
+- `12bfa489b4b1713a96ff05f0a1a20dc5ecd17c3e` — Remove brittle partial-body assertion from Anthropic mock
 
 Current recovery behavior: OpenAI stored Chat Completions are retrieved by persisted provider completion ID first, then by exact `metadata.clairity_job_id` if the ID lookup is unavailable or returns 404. Metadata search is accepted only when exactly one matching completion is returned; zero or multiple matches remain unknown. New durable Anthropic and Mistral jobs are submitted as one-request provider batches. The Clairity job ID is the request `custom_id`; Mistral also receives it as batch metadata. The provider batch ID is persisted before polling. On restart, a persisted batch ID is polled directly; if it was not persisted before a crash, Mistral discovery uses exact batch metadata, while Anthropic discovery inspects only ended batches and requires an exact result custom-ID match. Existing ambiguous synchronous Anthropic/Mistral jobs are not retroactively converted to batches. No provider idempotency guarantee is assumed. The admin action permits an explicitly acknowledged retry, which may incur duplicate billing, or dismissal as unresolved; neither action fabricates a successful provider result.
 
@@ -104,8 +115,10 @@ Remaining Step 3 work, in implementation order:
 - Completed — Attach the durable Clairity job ID as `metadata.clairity_job_id` to OpenAI stored Chat Completions on initial dispatch and queued-job resume.
 - Completed — Recover OpenAI stored completions by exact `metadata.clairity_job_id` when the provider completion ID is absent; require exactly one metadata match and leave zero/multiple matches unknown.
 - Implemented (verification pending) — Route new durable Anthropic and Mistral single jobs through one-request provider batches, use the durable job ID as the request custom ID, attach Mistral batch metadata, persist the provider batch ID, and recover by that ID or provider-side batch inventory. Anthropic recovery only considers ended batches and requires an exact custom-ID result match; Mistral can correlate in-progress batches by metadata.
-- TODO — Add and run provider-specific HTTP contract tests for one-request batch dispatch, batch-ID persistence, in-progress polling, completed result mapping, and restart recovery after provider acceptance but before local batch-ID persistence.
-- TODO — Verify that startup invokes the combined reconciliation path for both persisted batch IDs and provider-side discovery, and preserve unknown outcomes whenever provider correlation is missing or ambiguous.
+- Implemented (verification pending) — Run durable batch reconciliation and restoration from `main.rs` before the server and workers start, independently of `CRAWLER_ENABLED`; crawler execution now only handles crawl queue work.
+- Implemented (verification pending) — Add mock HTTP contract tests for OpenAI batch listing/status/output retrieval, Mistral batch listing/status and metadata, and Anthropic batch creation/listing/status/results retrieval with custom-ID mapping.
+- TODO — Add an end-to-end crash-window test for provider acceptance followed by process death before the provider batch ID is persisted, then verify restart discovers the exact matching provider batch.
+- TODO — Verify persistence of the recovered batch ID and preservation of unknown outcomes when provider correlation is missing or ambiguous.
 
 ## Step 4 — Provider reconciliation
 
