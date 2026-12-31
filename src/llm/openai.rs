@@ -729,6 +729,9 @@ mod tests {
                 ("/v1/batches/batch-1", serde_json::json!({
                     "status":"completed","output_file_id":"file-1"
                 }).to_string()),
+                ("/v1/batches/batch-1", serde_json::json!({
+                    "status":"completed","output_file_id":"file-1"
+                }).to_string()),
                 ("/v1/files/file-1/content", serde_json::json!({
                     "custom_id":"job-1","response":{"body":{"choices":[{"message":{"content":"indexed text"}}],"usage":{"prompt_tokens":8,"completion_tokens":3}}}
                 }).to_string()),
