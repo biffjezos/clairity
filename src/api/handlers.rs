@@ -161,8 +161,6 @@ pub async fn search_handler(
     State(state): State<SharedState>,
     Query(params): Query<SearchQuery>,
 ) -> impl IntoResponse {
-    state.stats.search_requests.fetch_add(1, Ordering::Relaxed);
-
     let query = params.q.trim();
     if query.is_empty() {
         return (
@@ -174,6 +172,11 @@ pub async fn search_handler(
         )
             .into_response();
     }
+
+    // Only a non-empty query is an actual search. Empty requests (including
+    // accidental calls from an unsubmitted search form) must not inflate the
+    // admin dashboard's search counter.
+    state.stats.search_requests.fetch_add(1, Ordering::Relaxed);
 
     let Some(db) = &state.db else {
         return (
