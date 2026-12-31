@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `474390d0bc13ea268a402c2816648db540118668`
+**Latest classified commit:** `50b35b57c8426ad8bc359f7bf03c53e295983f05`
 
 ## How to read this classification
 
@@ -119,7 +119,7 @@ Remaining Step 3 work, in implementation order:
 - Implemented (verification pending) — Add mock HTTP contract tests for OpenAI batch listing/status/output retrieval, Mistral batch listing/status and metadata, and Anthropic batch creation/listing/status/results retrieval with custom-ID mapping.
 - Implemented (verification pending) — Exercise restart discovery after simulated provider acceptance using exact durable job metadata; assert that only the exact accepted batch is selected and that missing or multiple matches remain unresolved.
 - Implemented (verification pending) — Add an opt-in MongoDB recovery test (`CLAIRITY_TEST_MONGODB_URI`, optional `CLAIRITY_TEST_MONGODB_DATABASE`) that starts from a durable `submitting` record, persists the recovered provider batch ID, verifies idempotent acknowledgement retry, restores the submitted job, and rejects a conflicting batch ID.
-- TODO — Add one fully integrated crash-window test that drives a mock provider's accept/list endpoints through the actual startup reconciliation function and MongoDB together. Current coverage tests exact provider inventory selection and MongoDB persistence in separate tests; it does not yet execute the complete path in one test.
+- Implemented (verification pending) — Add an opt-in integrated crash-window test (`CLAIRITY_TEST_MONGODB_URI`, optional `CLAIRITY_TEST_MONGODB_DATABASE`) that accepts a batch through a deterministic mock provider, deliberately skips the local provider-ID write to simulate process death, then invokes the same provider reconciliation helper used by startup and verifies the exact ID is persisted and the submitted job is restored. The test is in `src/crawler/bot.rs` and uses a unique durable job key.
 
 ## Step 4 — Provider reconciliation
 
