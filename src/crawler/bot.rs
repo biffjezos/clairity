@@ -239,7 +239,7 @@ where
                 match db.mark_batch_job_submitted(&job_key, batch_id).await {
                     Ok(()) => {
                         tracing::warn!("Reconciled durable batch job {} to provider batch {}", job_key, batch_id);
-                        state.events.push(
+                        emit(
                             "(batch)",
                             "reconciled provider batch",
                             Some(format!("{} -> {}", job_key, batch_id)),
@@ -257,7 +257,7 @@ where
                     "No provider batch exposes matching correlation metadata"
                 };
                 tracing::warn!("Durable batch job {} remains unresolved: {}", job_key, reason);
-                state.events.push(
+                emit(
                     "(batch)",
                     "manual reconciliation required",
                     Some(format!("{}: {}; will not resubmit automatically", job_key, reason)),
@@ -269,7 +269,7 @@ where
                     job_key,
                     match_count
                 );
-                state.events.push(
+                emit(
                     "(batch)",
                     "manual reconciliation required",
                     Some(format!(
@@ -302,7 +302,7 @@ pub async fn recover_durable_batch_jobs(state: &SharedState) {
             }
             if restored > 0 {
                 tracing::info!("Restored {} submitted LLM batch job(s) from MongoDB", restored);
-                state.events.push("(batch)", "restored persisted batches", Some(format!("{} job(s)", restored)));
+                emit("(batch)", "restored persisted batches", Some(format!("{} job(s)", restored)));
             }
         }
         Err(e) => tracing::error!("Failed to restore persisted LLM batch jobs: {}", e),
@@ -319,7 +319,7 @@ pub async fn recover_durable_batch_jobs(state: &SharedState) {
             }
             if restored > 0 {
                 tracing::info!("Restored {} pending LLM batch page(s) from MongoDB", restored);
-                state.events.push("(batch)", "restored pending pages", Some(format!("{} page(s)", restored)));
+                emit("(batch)", "restored pending pages", Some(format!("{} page(s)", restored)));
             }
         }
         Err(e) => tracing::error!("Failed to restore pending LLM batch pages: {}", e),
@@ -398,14 +398,14 @@ async fn run_one_tick(state: &SharedState, db: &Store, tick_count: u64) -> u64 {
                 match pipeline::verify_and_prune_if_dead(&db, state.semantic.as_ref(), &url).await {
                     Ok(true) => {
                         state.crawl_queue.mark_seen(&url);
-                        state.events.push(url.as_str(), "removed: dead link (confirmed via HEAD)", None);
+                        emit(url.as_str(), "removed: dead link (confirmed via HEAD)", None);
                     }
                     Ok(false) => {
-                        state.events.push(url.as_str(), "link check: still reachable", None);
+                        emit(url.as_str(), "link check: still reachable", None);
                     }
                     Err(e) => {
                         tracing::warn!("Link verify failed for {}: {}", url, e);
-                        state.events.push(url.as_str(), "link check failed", Some(e));
+                        emit(url.as_str(), "link check failed", Some(e));
                     }
                 }
             });
@@ -467,7 +467,7 @@ async fn run_one_tick(state: &SharedState, db: &Store, tick_count: u64) -> u64 {
             max_indexed_pages
         );
         if !state.crawl_queue.set_at_index_limit(true) {
-            state.events.push(
+            emit(
                 "(crawler)",
                 "crawler paused: index limit reached",
                 Some(format!(
@@ -479,7 +479,7 @@ async fn run_one_tick(state: &SharedState, db: &Store, tick_count: u64) -> u64 {
             );
         }
     } else if state.crawl_queue.set_at_index_limit(false) {
-        state.events.push("(crawler)", "crawler resumed: back under index limit", None);
+        emit("(crawler)", "crawler resumed: back under index limit", None);
     }
 
     // `llm_max_budget_usd` gets the exact same hard-ceiling treatment as
@@ -505,14 +505,14 @@ async fn run_one_tick(state: &SharedState, db: &Store, tick_count: u64) -> u64 {
             settings.llm_max_budget_usd
         );
         if !state.crawl_queue.set_at_budget_limit(true) {
-            state.events.push(
+            emit(
                 "(crawler)",
                 "crawler paused: LLM budget limit reached",
                 Some(format!("${:.4} / ${:.2}", cost_so_far, settings.llm_max_budget_usd)),
             );
         }
     } else if state.crawl_queue.set_at_budget_limit(false) {
-        state.events.push("(crawler)", "crawler resumed: back under LLM budget limit", None);
+        emit("(crawler)", "crawler resumed: back under LLM budget limit", None);
     }
 
     // `llm_daily_budget_usd` is a *daily* companion to `llm_max_budget_usd`
@@ -544,14 +544,14 @@ async fn run_one_tick(state: &SharedState, db: &Store, tick_count: u64) -> u64 {
             settings.llm_daily_budget_usd
         );
         if !state.crawl_queue.set_at_daily_budget_limit(true) {
-            state.events.push(
+            emit(
                 "(crawler)",
                 "crawler paused: daily LLM budget reached (resumes at next UTC day)",
                 Some(format!("${:.4} / ${:.2}", daily_gate.day_spend_usd, settings.llm_daily_budget_usd)),
             );
         }
     } else if state.crawl_queue.set_at_daily_budget_limit(false) {
-        state.events.push("(crawler)", "crawler resumed: new UTC day", None);
+        emit("(crawler)", "crawler resumed: new UTC day", None);
     }
 
     // All three caps block the same way: no new crawling (priority or
@@ -666,10 +666,10 @@ async fn store_pre_analysis_link_only(
     );
     page.status = crate::db::STATUS_LINK_ONLY.to_string();
     match db.upsert(&page).await {
-        Ok(()) => state.events.push(url, "stored in db (link_only)", None),
+        Ok(()) => emit(url, "stored in db (link_only)", None),
         Err(e) => {
             tracing::warn!("Failed to store link_only page {}: {}", canonical_url, e);
-            state.events.push(url, "store failed", Some(e));
+            emit(url, "store failed", Some(e));
         }
     }
 }
@@ -687,7 +687,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     let exclusions = db.list_exclusions().await.unwrap_or_default();
     if crate::crawler::is_excluded(&url, &exclusions) {
         tracing::info!("Skipping {} (matches an admin exclusion pattern)", url);
-        state.events.push(url.as_str(), "skipped: excluded", None);
+        emit(url.as_str(), "skipped: excluded", None);
         return Ok(());
     }
 
@@ -727,7 +727,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
                     report.dropped_queue_full, settings.max_queue_size
                 ));
             }
-            state.events.push(url.as_str(), "sitemap discovered", Some(detail));
+            emit(url.as_str(), "sitemap discovered", Some(detail));
         }
     }
 
@@ -738,12 +738,12 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     // an already-indexed page is never re-processed regardless of whether
     // the in-memory seen-list happens to know about it.
     if matches!(db.find_by_url(&url).await, Ok(Some(_))) {
-        state.events.push(url.as_str(), "skipped: already indexed", None);
+        emit(url.as_str(), "skipped: already indexed", None);
         return Ok(());
     }
 
     tracing::info!("Crawling {}", url);
-    state.events.push(url.as_str(), "fetching page", None);
+    emit(url.as_str(), "fetching page", None);
 
     let fetched_html = match pipeline::fetch_html(&url).await {
         Ok(f) => f,
@@ -754,18 +754,18 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
             // away, not an immediate retry) picks it back up instead of
             // losing it for good.
             tracing::info!("Rate limited fetching {}, will retry later", url);
-            state.events.push(url.as_str(), "rate limited: will retry later", None);
+            emit(url.as_str(), "rate limited: will retry later", None);
             state.crawl_queue.force_seed(&[url.clone()], settings.max_queue_size, &settings.non_html_extensions);
             return Ok(());
         }
         Err(e) => {
             tracing::warn!("Failed to fetch {}: {}", url, e);
             state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
-            state.events.push(url.as_str(), "fetch failed", Some(e.to_string()));
+            emit(url.as_str(), "fetch failed", Some(e.to_string()));
             return Ok(());
         }
     };
-    state.events.push(
+    emit(
         url.as_str(),
         "fetched page",
         Some(format!(
@@ -779,11 +779,11 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         Err(e) => {
             tracing::warn!("Failed to process {}: {}", url, e);
             state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
-            state.events.push(url.as_str(), "content extraction failed", Some(e));
+            emit(url.as_str(), "content extraction failed", Some(e));
             return Ok(());
         }
     };
-    state.events.push(
+    emit(
         url.as_str(),
         "extracted content",
         Some(format!(
@@ -817,7 +817,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     let dropped_by_exclusion =
         links_before_exclusion - (fetched.links.internal.len() + fetched.links.external.len());
     if dropped_by_exclusion > 0 {
-        state.events.push(
+        emit(
             url.as_str(),
             "links dropped by exclusion rules",
             Some(format!("{} of {}", dropped_by_exclusion, links_before_exclusion)),
@@ -866,7 +866,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
             min_content_words
         );
         state.stats.pages_skipped.fetch_add(1, Ordering::Relaxed);
-        state.events.push(
+        emit(
             url.as_str(),
             "skipped: thin content",
             Some(format!("{} words", word_count)),
@@ -893,7 +893,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
             settings.link_density_threshold
         );
         state.stats.pages_skipped.fetch_add(1, Ordering::Relaxed);
-        state.events.push(
+        emit(
             url.as_str(),
             "skipped: link-heavy content",
             Some(format!("{} links / {} words ({:.2} ratio)", link_count, word_count, link_density)),
@@ -930,7 +930,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
                 word_count,
                 effective_allowance
             );
-            state.events.push(
+            emit(
                 url.as_str(),
                 "deferred: over adaptive word budget",
                 Some(format!("{} words > current allowance {} - will retry later", word_count, effective_allowance)),
@@ -941,7 +941,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
             }
             return Ok(());
         } else if settings.oversized_document_action == "truncate" {
-            state.events.push(
+            emit(
                 url.as_str(),
                 "truncated for size",
                 Some(format!("{} words -> {}", word_count, effective_allowance)),
@@ -956,7 +956,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
                 effective_allowance
             );
             state.stats.pages_skipped.fetch_add(1, Ordering::Relaxed);
-            state.events.push(
+            emit(
                 url.as_str(),
                 "skipped: oversized document",
                 Some(format!("{} words > max {}", word_count, effective_allowance)),
@@ -1011,7 +1011,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         // Defer the actual LLM call - see `process_batches`, which submits
         // once the buffer is full (or `batch_timeout_hours` forces an
         // early submission) and finishes each page once results arrive.
-        state.events.push(
+        emit(
             url.as_str(),
             "queued for batch",
             Some(format!("{} words", word_count)),
@@ -1028,7 +1028,7 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         return Ok(());
     }
 
-    state.events.push(url.as_str(), "analyzing", None);
+    emit(url.as_str(), "analyzing", None);
     let (outcome, usage) = match pipeline::run_analysis_with_store(
         Some(db),
         llm_config,
@@ -1083,7 +1083,7 @@ async fn finish_page(
         Err(e) => {
             tracing::warn!("Failed to analyze {}: {}", url, e);
             state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
-            state.events.push(url.as_str(), "analysis failed", Some(e));
+            emit(url.as_str(), "analysis failed", Some(e));
             return Ok(());
         }
     };
@@ -1093,14 +1093,14 @@ async fn finish_page(
     if let Some(parse_error) = parse_error {
         tracing::warn!("Failed to parse analysis for {}: {}", url, parse_error);
         state.stats.pages_failed.fetch_add(1, Ordering::Relaxed);
-        state.events.push(
+        emit(
             url.as_str(),
             "received analysis: parse failed",
             Some(parse_error),
         );
         return Ok(());
     }
-    state.events.push(url.as_str(), "received analysis", None);
+    emit(url.as_str(), "received analysis", None);
 
     let mut page = StoredPage::from_analysis(
         canonical_url.clone(),
@@ -1112,24 +1112,24 @@ async fn finish_page(
     page.word_count = Some(pending.word_count);
     page.reasoning_model = Some(model_name.to_string());
     if let Some(reason) = pipeline::near_duplicate_reason(Some(db), state.semantic.as_ref(), &page, settings).await {
-        state.events.push(url.as_str(), "downgraded: near-duplicate", Some(reason));
+        emit(url.as_str(), "downgraded: near-duplicate", Some(reason));
         page.status = crate::db::STATUS_LINK_ONLY.to_string();
     }
     if let Some(reason) = pipeline::quality_floor_reason(&page, settings) {
-        state.events.push(url.as_str(), "downgraded: below quality floor", Some(reason));
+        emit(url.as_str(), "downgraded: below quality floor", Some(reason));
         page.status = crate::db::STATUS_LINK_ONLY.to_string();
     }
     db.upsert(&page).await?;
     state.stats.pages_indexed.fetch_add(1, Ordering::Relaxed);
-    state.events.push(url.as_str(), "stored in db", None);
+    emit(url.as_str(), "stored in db", None);
 
     if page.status == crate::db::STATUS_INDEXED {
         if let Some(semantic) = &state.semantic {
             match pipeline::embed_and_index(semantic, &page).await {
-                Ok(()) => state.events.push(url.as_str(), "embedded for semantic search", None),
+                Ok(()) => emit(url.as_str(), "embedded for semantic search", None),
                 Err(e) => {
                     tracing::warn!("Failed to embed {}: {}", canonical_url, e);
-                    state.events.push(url.as_str(), "embedding failed", Some(e));
+                    emit(url.as_str(), "embedding failed", Some(e));
                 }
             }
         }
@@ -1194,7 +1194,7 @@ async fn distribute_links(
                 report.dropped_domain_cap, settings.max_queue_domains
             ));
         }
-        state.events.push(url, "links dropped: queue limits", Some(detail.join(", ")));
+        emit(url, "links dropped: queue limits", Some(detail.join(", ")));
     }
     // A queue-full drop would otherwise vanish with no trace and no dedup -
     // store a link_only stub for each one so it's at least findable/known,
@@ -1364,7 +1364,7 @@ async fn run_link_only_gc(state: &SharedState, db: &Store, settings: &crate::db:
         state.crawl_queue.remove_urls(&to_delete);
     }
 
-    state.events.push(
+    emit(
         "(crawler)",
         "link-only GC ran",
         Some(format!(
@@ -1455,7 +1455,7 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
                     continue;
                 }
                 for batch in state.batch_queue.take_matching(|b| b.batch_id == batch_id) {
-                    state.events.push(
+                    emit(
                         "(batch)",
                         "batch ready",
                         Some(format!("{} ({} pages)", batch_id, batch.pages.len())),
@@ -1553,7 +1553,7 @@ async fn submit_pending_batch(
         return;
     }
 
-    state.events.push(
+    emit(
         "(batch)",
         "submitting batch",
         Some(format!("{} pages, {}", pages.len(), reason)),
@@ -1562,7 +1562,7 @@ async fn submit_pending_batch(
     let correlation_metadata = serde_json::json!({ "clairity_job_key": job_key });
     match backend.submit_batch_with_metadata(&requests, &correlation_metadata).await {
         Ok(batch_id) => {
-            state.events.push(
+            emit(
                 "(batch)",
                 "batch submitted",
                 Some(format!("{} ({} pages)", batch_id, pages.len())),
@@ -1595,7 +1595,7 @@ async fn submit_pending_batch(
                 pages.len(),
                 e
             );
-            state.events.push(
+            emit(
                 "(batch)",
                 "submission outcome ambiguous",
                 Some(format!("{} ({} pages); retained for reconciliation", job_key, pages.len())),
@@ -1718,7 +1718,7 @@ async fn finish_completed_batch(
 /// permanently" principle as the `"adaptive"` word-limit deferral.
 fn requeue_batch(state: &SharedState, pages: Vec<crate::crawler::batch::PendingPage>, reason: &str) {
     for mut page in pages {
-        state.events.push(page.url.as_str(), "deferred: batch retry", Some(reason.to_string()));
+        emit(page.url.as_str(), "deferred: batch retry", Some(reason.to_string()));
         page.queued_at = chrono::Utc::now();
         state.batch_queue.push(page);
     }
