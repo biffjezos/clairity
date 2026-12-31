@@ -151,6 +151,12 @@ Remaining Step 3 work, in implementation order:
 - `861deae3dd3d2f8f69f1c85ec07adf18a6c06138` — Detect repeated Mistral batch-list pages and stop stalled pagination.
 - `54c6e20be58477b6e7febf5ae42ee49d433315e1` — Keep in-progress Anthropic batches quarantined until reliable correlation data is available.
 
+**New outstanding Step 4 requirement — orphaned OpenAI batch import:**
+
+- TODO — Discover and recover OpenAI batch jobs that Clairity does not know about: no in-memory job and no MongoDB job record. Enumerate provider batches, inspect their request/input and completed output data, identify Clairity-owned work using reliable request-level identifiers or payload evidence, reconstruct and persist the missing job/page associations, and feed recoverable results through the normal indexing pipeline. This must work for batches submitted before the current process started and after loss of Clairity's local job state. Never claim ownership from timestamps, model, endpoint, or request counts alone; quarantine unrelated or ambiguous batches and report why they cannot be imported. Add coverage for completed and in-progress batches, missing correlation data, duplicate imports, and restart during import.
+
+This is broader than the existing orphan inventory, which detects provider batches without corresponding durable MongoDB keys but does not by itself reconstruct and import their work. OpenAI batch listing and output retrieval provide a starting point; safe import still depends on being able to recover each request's original Clairity URL/document association.
+
 **Resolved limitation (not an outstanding implementation TODO):** Anthropic's batch list/retrieve responses expose batch IDs, status, timestamps, and request counts, but do not expose request custom IDs or caller metadata while a batch is in progress. Those fields cannot establish ownership, so Clairity deliberately does not reconcile or attach in-progress Anthropic batches to unresolved durable jobs. Reconciliation inspects only ended batches and requires an exact match against the request custom IDs in the results JSONL. If the provider later exposes a reliable pre-completion correlation mechanism, this capability can be revisited. Timestamps, models, and request counts must never be used to infer ownership.
 
 ## Step 5 — Persistent queue
