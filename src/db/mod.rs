@@ -4436,4 +4436,57 @@ mod tests {
             vec!["https://a.com/1".to_string(), "https://a.com/2".to_string()]
         );
     }
+
+    /// Opt-in MongoDB-backed regression test for the provider-acceptance crash
+    /// window. Set CLAIRITY_TEST_MONGODB_URI to a disposable test instance.
+    /// The test leaves a durable "submitting" record (provider accepted, local
+    /// batch ID write lost), reconciles it after restart, and verifies that the
+    /// provider ID is persisted and restored as submitted work.
+    #[tokio::test]
+    async fn recovered_provider_batch_id_is_persisted_and_restored() {
+        let Ok(uri) = std::env::var("CLAIRITY_TEST_MONGODB_URI") else {
+            eprintln!("skipping MongoDB recovery test: CLAIRITY_TEST_MONGODB_URI is not set");
+            return;
+        };
+        let database = std::env::var("CLAIRITY_TEST_MONGODB_DATABASE")
+            .unwrap_or_else(|_| "clairity_recovery_tests".to_string());
+        let store = Store::connect(&DbConfig { uri, database }).await
+            .expect("connect test MongoDB");
+
+        let job_key = format!("recovery-test-{}", Utc::now().timestamp_nanos_opt().unwrap_or_default());
+        let page = PendingPage {
+            url: "https://example.test/article".to_string(),
+            canonical_url: "https://example.test/article".to_string(),
+            internal_links: Vec::new(),
+            external_links: Vec::new(),
+            word_count: 12,
+            prompt: "test prompt".to_string(),
+            cache_boundary: None,
+            queued_at: Utc::now(),
+        };
+
+        store.save_batch_job(&job_key, &[page], Utc::now(), "submitting").await
+            .expect("persist pre-submission durable record");
+        assert_eq!(store.load_unresolved_batch_job_keys().await.unwrap(), vec![job_key.clone()]);
+
+        // This is the restart reconciliation write: provider-side inventory
+        // found the exact durable job key and supplied its accepted batch ID.
+        store.mark_batch_job_submitted(&job_key, "provider-batch-recovered").await
+            .expect("persist recovered provider batch ID");
+        // An acknowledgement retry must remain idempotent.
+        store.mark_batch_job_submitted(&job_key, "provider-batch-recovered").await
+            .expect("repeat recovered provider batch ID write");
+
+        assert!(store.load_unresolved_batch_job_keys().await.unwrap().is_empty());
+        let restored = store.load_submitted_batch_jobs().await.unwrap();
+        let recovered = restored.iter().find(|(key, ..)| key == &job_key)
+            .expect("recovered batch is restored after restart");
+        assert_eq!(recovered.1, "provider-batch-recovered");
+
+        let conflicting = store.mark_batch_job_submitted(&job_key, "different-provider-batch").await;
+        assert!(conflicting.is_err(), "must not overwrite a previously recovered provider ID");
+        store.batch_jobs.delete_one(doc! { "_id": &job_key }).await
+            .expect("clean up recovery test record");
+    }
+
 }
