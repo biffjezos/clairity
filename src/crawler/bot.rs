@@ -254,14 +254,55 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
     }
 }
 
+/// Restore durable provider batches before the HTTP server and background
+/// workers begin accepting new work. This is deliberately independent of
+/// CRAWLER_ENABLED: API-originated durable LLM jobs also need recovery when
+/// the crawler is disabled.
+pub async fn recover_durable_batch_jobs(state: &SharedState) {
+    let Some(db) = state.db.as_ref() else { return; };
+
+    reconcile_unresolved_batch_jobs(state, db).await;
+
+    match db.load_submitted_batch_jobs().await {
+        Ok(jobs) => {
+            let restored = jobs.len();
+            for (job_key, batch_id, pages, submitted_at, completed_page_indices) in jobs {
+                state.batch_queue.record_in_flight(crate::crawler::batch::InFlightBatch {
+                    job_key, batch_id, pages, completed_page_indices, submitted_at,
+                });
+            }
+            if restored > 0 {
+                tracing::info!("Restored {} submitted LLM batch job(s) from MongoDB", restored);
+                state.events.push("(batch)", "restored persisted batches", Some(format!("{} job(s)", restored)));
+            }
+        }
+        Err(e) => tracing::error!("Failed to restore persisted LLM batch jobs: {}", e),
+    }
+
+    match db.load_pending_batch_pages().await {
+        Ok(pages) => {
+            let restored = pages.len();
+            for page in pages {
+                state.crawl_queue.remove_urls(&[page.url.clone(), page.canonical_url.clone()]);
+                state.crawl_queue.mark_seen(&page.url);
+                state.crawl_queue.mark_seen(&page.canonical_url);
+                state.batch_queue.push(page);
+            }
+            if restored > 0 {
+                tracing::info!("Restored {} pending LLM batch page(s) from MongoDB", restored);
+                state.events.push("(batch)", "restored pending pages", Some(format!("{} page(s)", restored)));
+            }
+        }
+        Err(e) => tracing::error!("Failed to restore pending LLM batch pages: {}", e),
+    }
+}
+
 /// Run the crawler loop until the process exits. Also drains
 /// `state.verify_queue` (link-liveness checks from `/api/link-check`) on
-/// the same tick - so, notably, that queue only gets processed when the
-/// crawler bot itself is enabled and configured, same as everything else
-/// here.
+/// the same tick.
 ///
-/// No-op if `CRAWLER_ENABLED` is not set, or if no database is configured
-/// (there would be nowhere to store results).
+/// Durable batch recovery is performed during application startup, even
+/// when this crawler worker is disabled.
 pub async fn run(state: SharedState) {
     if !state.config.crawler.enabled {
         tracing::info!("Crawler bot disabled (CRAWLER_ENABLED not set)");
@@ -284,46 +325,6 @@ pub async fn run(state: SharedState) {
             queued
         ),
         Err(e) => tracing::warn!("Startup queue rebuild failed: {}", e),
-    }
-
-    // First attach provider IDs to any accepted submissions whose create
-    // response was lost, then restore all known submitted jobs into memory.
-    reconcile_unresolved_batch_jobs(&state, &db).await;
-
-    match db.load_submitted_batch_jobs().await {
-        Ok(jobs) => {
-            let restored = jobs.len();
-            for (job_key, batch_id, pages, submitted_at, completed_page_indices) in jobs {
-                state.batch_queue.record_in_flight(crate::crawler::batch::InFlightBatch {
-                    job_key, batch_id, pages, completed_page_indices, submitted_at,
-                });
-            }
-            if restored > 0 {
-                tracing::info!("Restored {} submitted LLM batch job(s) from MongoDB", restored);
-                state.events.push("(batch)", "restored persisted batches", Some(format!("{} job(s)", restored)));
-            }
-        }
-        Err(e) => tracing::error!("Failed to restore persisted LLM batch jobs: {}", e),
-    }
-
-    match db.load_pending_batch_pages().await {
-        Ok(pages) => {
-            let restored = pages.len();
-            for page in pages {
-                // Startup queue rebuilding can rediscover a page whose LLM
-                // analysis is already durably buffered. Keep it out of the
-                // crawl frontier and let the restored batch entry own it.
-                state.crawl_queue.remove_urls(&[page.url.clone(), page.canonical_url.clone()]);
-                state.crawl_queue.mark_seen(&page.url);
-                state.crawl_queue.mark_seen(&page.canonical_url);
-                state.batch_queue.push(page);
-            }
-            if restored > 0 {
-                tracing::info!("Restored {} pending LLM batch page(s) from MongoDB", restored);
-                state.events.push("(batch)", "restored pending pages", Some(format!("{} page(s)", restored)));
-            }
-        }
-        Err(e) => tracing::error!("Failed to restore pending LLM batch pages: {}", e),
     }
 
     tracing::info!(
