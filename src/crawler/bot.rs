@@ -117,6 +117,38 @@ fn provider_batches_without_durable_job<'a>(
 /// Anthropic's Messages Batches API does not expose caller metadata, so its
 /// ambiguous submissions remain safely quarantined rather than guessed.
 async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
+    let Some(llm_config) = state.config.llm_index.as_ref().or(state.config.llm.as_ref()) else {
+        match db.load_unresolved_batch_job_keys().await {
+            Ok(keys) if !keys.is_empty() => tracing::warn!("{} unresolved LLM batch job(s) cannot be reconciled: no LLM backend configured", keys.len()),
+            Err(e) => tracing::error!("Failed to load unresolved LLM batch jobs: {}", e),
+            _ => {}
+        }
+        return;
+    };
+    let backend = match crate::llm::create_backend(llm_config).await {
+        Ok(backend) => backend,
+        Err(e) => {
+            tracing::warn!("Could not create LLM backend for batch reconciliation: {}", e);
+            return;
+        }
+    };
+    reconcile_unresolved_batch_jobs_with_backend(db, backend.as_ref(), |kind, message, detail| {
+        state.events.push(kind, message, detail);
+    }).await;
+}
+
+/// Reconcile durable submissions against a provider inventory. Kept separate
+/// from backend construction so tests can exercise provider acceptance followed
+/// by a lost local batch ID and startup recovery with a deterministic backend.
+async fn reconcile_unresolved_batch_jobs_with_backend<F>(
+    db: &Store,
+    backend: &dyn crate::llm::LlmBackend,
+    mut emit: F,
+)
+where
+    F: FnMut(&str, &str, Option<String>),
+{
+
     let unresolved = match db.load_unresolved_batch_job_keys().await {
         Ok(keys) => keys,
         Err(e) => {
@@ -128,19 +160,6 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
     // submissions: otherwise a provider-side Clairity batch whose Mongo
     // record was deleted is invisible unless some unrelated job is also
     // stuck in "submitting".
-    let Some(llm_config) = state.config.llm_index.as_ref().or(state.config.llm.as_ref()) else {
-        if !unresolved.is_empty() {
-            tracing::warn!("{} unresolved LLM batch job(s) cannot be reconciled: no LLM backend configured", unresolved.len());
-        }
-        return;
-    };
-    let backend = match crate::llm::create_backend(llm_config).await {
-        Ok(backend) => backend,
-        Err(e) => {
-            tracing::warn!("Could not create LLM backend for batch reconciliation: {}", e);
-            return;
-        }
-    };
     let provider_batches = match backend.list_batches().await {
         Ok(batches) => batches,
         Err(e) => {
@@ -165,7 +184,7 @@ async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
                     "Provider batch {} references missing durable Clairity job {}",
                     batch.id, key
                 );
-                state.events.push(
+                emit(
                     "(batch)",
                     "provider batch missing MongoDB record",
                     Some(format!("provider batch {} references missing job {}", batch.id, key)),
