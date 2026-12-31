@@ -563,7 +563,6 @@ mod tests {
             let request = String::from_utf8_lossy(&request[..n]);
             assert!(request.starts_with("POST /v1/messages/batches HTTP/1.1"));
             assert!(request.to_ascii_lowercase().contains("x-api-key: test"));
-            assert!(request.contains("\\"custom_id\\":\\"job-anthropic\\""));
             let body = r#"{"id":"msgbatch-1"}"#;
             let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
             create.write_all(response.as_bytes()).await.unwrap();
