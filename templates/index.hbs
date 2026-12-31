@@ -8,6 +8,8 @@
   <link href="/static/style.css?v={{git_commit}}" rel="stylesheet">
 </head>
 <body class="d-flex flex-column min-vh-100">
+  <canvas class="milky-way-canvas" id="milkyWayCanvas" aria-hidden="true"></canvas>
+
 
   <header>
     <nav class="navbar navbar-expand">
@@ -226,6 +228,142 @@
   <footer class="container py-4 text-center small">
     <p class="mb-0">Clairity — semantic document analysis <span class="text-muted">· {{git_commit}}</span></p>
   </footer>
+
+
+  <script>
+    // A restrained, procedural Milky Way: diffuse cyan/violet star clouds,
+    // a few dark dust lanes, and slowly shimmering stars. No external assets.
+    (function () {
+      var canvas = document.getElementById('milkyWayCanvas');
+      if (!canvas) return;
+      var ctx = canvas.getContext('2d', { alpha: true });
+      if (!ctx) return;
+
+      var reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      var width = 0, height = 0, dpr = 1, frame = 0, lastFrame = 0;
+      var stars = [];
+
+      function bandY(x) {
+        return 0.47 - 0.23 * x + Math.sin(x * 7.5) * 0.025;
+      }
+
+      function resize() {
+        dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+        width = window.innerWidth;
+        height = window.innerHeight;
+        canvas.width = Math.round(width * dpr);
+        canvas.height = Math.round(height * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        var count = Math.max(260, Math.min(720, Math.round(width * height / 2300)));
+        stars = [];
+        for (var i = 0; i < count; i++) {
+          var x = Math.random();
+          var nearBand = Math.random() < 0.76;
+          var spread = nearBand ? (Math.random() - 0.5) * 0.28 : (Math.random() - 0.5) * 1.15;
+          stars.push({
+            x: x,
+            y: bandY(x) + spread,
+            r: 0.25 + Math.random() * (nearBand ? 1.05 : 0.7),
+            phase: Math.random() * Math.PI * 2,
+            speed: 0.35 + Math.random() * 0.8,
+            tint: Math.random()
+          });
+        }
+      }
+
+      function glow(x, y, radius, inner, outer) {
+        var g = ctx.createRadialGradient(x, y, 0, x, y, radius);
+        g.addColorStop(0, inner);
+        g.addColorStop(1, outer);
+        ctx.fillStyle = g;
+        ctx.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+      }
+
+      function draw(time) {
+        if (!reducedMotion && time - lastFrame < 38) {
+          frame = requestAnimationFrame(draw);
+          return;
+        }
+        lastFrame = time;
+        ctx.clearRect(0, 0, width, height);
+
+        var t = reducedMotion ? 0 : time * 0.000035;
+        var drift = Math.sin(t) * width * 0.012;
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+
+        // Broad, soft galactic haze, angled like a natural band across the sky.
+        ctx.translate(width * 0.5 + drift, height * 0.47);
+        ctx.rotate(-0.23 + Math.sin(t * 0.65) * 0.008);
+        ctx.scale(1, 0.58);
+        glow(-width * 0.18, 0, width * 0.58,
+          'rgba(94,231,255,0.105)', 'rgba(94,231,255,0)');
+        glow(width * 0.12, -height * 0.015, width * 0.53,
+          'rgba(155,140,255,0.105)', 'rgba(155,140,255,0)');
+        glow(width * 0.40, height * 0.01, width * 0.42,
+          'rgba(94,231,255,0.065)', 'rgba(94,231,255,0)');
+        glow(-width * 0.48, -height * 0.03, width * 0.34,
+          'rgba(155,140,255,0.055)', 'rgba(155,140,255,0)');
+
+        // Dark, uneven dust lanes keep the luminous band cloud-like, not a stripe.
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.lineCap = 'round';
+        ctx.lineWidth = Math.max(5, width * 0.012);
+        ctx.strokeStyle = 'rgba(5,7,15,0.19)';
+        ctx.beginPath();
+        ctx.moveTo(-width * 0.72, -height * 0.055);
+        ctx.bezierCurveTo(-width * 0.35, height * 0.015, -width * 0.12, -height * 0.09, width * 0.18, -height * 0.025);
+        ctx.bezierCurveTo(width * 0.42, height * 0.025, width * 0.55, -height * 0.04, width * 0.72, -height * 0.01);
+        ctx.stroke();
+        ctx.lineWidth = Math.max(2, width * 0.004);
+        ctx.strokeStyle = 'rgba(5,7,15,0.13)';
+        ctx.beginPath();
+        ctx.moveTo(-width * 0.65, height * 0.055);
+        ctx.bezierCurveTo(-width * 0.3, height * 0.11, width * 0.05, height * 0.005, width * 0.34, height * 0.06);
+        ctx.stroke();
+        ctx.restore();
+
+        // Fine stars: denser near the galactic plane, sparse in the surrounding sky.
+        stars.forEach(function (s) {
+          var x = s.x * width + (reducedMotion ? 0 : Math.sin(t * s.speed + s.phase) * 1.8);
+          var y = s.y * height + (reducedMotion ? 0 : Math.cos(t * s.speed + s.phase) * 1.1);
+          var twinkle = reducedMotion ? 0.72 : 0.52 + 0.38 * (0.5 + 0.5 * Math.sin(time * 0.001 * s.speed + s.phase));
+          var alpha = (Math.abs(s.y - bandY(s.x)) < 0.16 ? 0.25 : 0.12) * twinkle;
+          ctx.fillStyle = s.tint > 0.52
+            ? 'rgba(155,140,255,' + alpha + ')'
+            : 'rgba(190,232,255,' + alpha + ')';
+          ctx.beginPath();
+          ctx.arc(x, y, s.r, 0, Math.PI * 2);
+          ctx.fill();
+        });
+
+        if (!reducedMotion) frame = requestAnimationFrame(draw);
+      }
+
+      function start() {
+        if (!reducedMotion && !frame) frame = requestAnimationFrame(draw);
+        else if (reducedMotion) draw(0);
+      }
+
+      window.addEventListener('resize', function () {
+        resize();
+        if (reducedMotion) draw(0);
+      }, { passive: true });
+
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden) {
+          cancelAnimationFrame(frame);
+          frame = 0;
+        } else {
+          start();
+        }
+      });
+
+      resize();
+      start();
+    })();
+  </script>
 
   <script src="/static/bootstrap.bundle.min.js?v={{git_commit}}"></script>
   <script>
