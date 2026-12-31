@@ -1903,7 +1903,7 @@ mod batch_reconciliation_tests {
         let store = crate::db::Store::connect(&crate::config::DbConfig { uri, database }).await
             .expect("connect test MongoDB");
 
-        let job_key = format!("integrated-recovery-{}", Utc::now().timestamp_nanos_opt().unwrap_or_default());
+        let job_key = format!("integrated-recovery-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default());
         let page = crate::crawler::batch::PendingPage {
             url: "https://example.test/integrated-recovery".to_string(),
             canonical_url: "https://example.test/integrated-recovery".to_string(),
@@ -1912,9 +1912,9 @@ mod batch_reconciliation_tests {
             word_count: 21,
             prompt: "durable recovery test prompt".to_string(),
             cache_boundary: None,
-            queued_at: Utc::now(),
+            queued_at: chrono::Utc::now(),
         };
-        store.save_batch_job(&job_key, &[page], Utc::now(), "submitting").await
+        store.save_batch_job(&job_key, &[page], chrono::Utc::now(), "submitting").await
             .expect("persist durable submitting record");
 
         let provider = AcceptedBatchBackend { batches: std::sync::Mutex::new(Vec::new()) };
