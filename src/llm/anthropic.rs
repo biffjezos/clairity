@@ -564,7 +564,7 @@ mod tests {
             assert!(request.to_ascii_lowercase().contains("x-api-key: test"));
             assert!(request.contains("\\"custom_id\\":\\"job-anthropic\\""));
             let body = r#"{"id":"msgbatch-1"}"#;
-            let response = format!("HTTP/1.1 200 OK\\r\\ncontent-type: application/json\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}", body.len(), body);
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
             create.write_all(response.as_bytes()).await.unwrap();
 
             let (mut list, _) = listener.accept().await.unwrap();
@@ -572,7 +572,7 @@ mod tests {
             let n = list.read(&mut request).await.unwrap();
             assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /v1/messages/batches?limit=1000 HTTP/1.1"));
             let body = r#"{"data":[{"id":"msgbatch-1","processing_status":"in_progress","request_counts":{"processing":1,"succeeded":0,"errored":0,"canceled":0,"expired":0}}],"has_more":false}"#;
-            let response = format!("HTTP/1.1 200 OK\\r\\ncontent-type: application/json\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}", body.len(), body);
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
             list.write_all(response.as_bytes()).await.unwrap();
 
             let (mut poll, _) = listener.accept().await.unwrap();
@@ -581,7 +581,7 @@ mod tests {
             assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /v1/messages/batches/msgbatch-1 HTTP/1.1"));
             let body = r#"{"processing_status":"ended","results_url":"http://PLACEHOLDER/v1/results"}"#;
             let body = body.replace("PLACEHOLDER", &address.to_string());
-            let response = format!("HTTP/1.1 200 OK\\r\\ncontent-type: application/json\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}", body.len(), body);
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
             poll.write_all(response.as_bytes()).await.unwrap();
 
             let (mut results, _) = listener.accept().await.unwrap();
@@ -589,7 +589,7 @@ mod tests {
             let n = results.read(&mut request).await.unwrap();
             assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /v1/results HTTP/1.1"));
             let body = r#"{"custom_id":"job-anthropic","result":{"type":"succeeded","message":{"type":"message","content":[{"type":"text","text":"anthropic answer"}],"usage":{"input_tokens":11,"output_tokens":4}}}}"#;
-            let response = format!("HTTP/1.1 200 OK\\r\\ncontent-type: application/jsonl\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}", body.len(), body);
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/jsonl\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
             results.write_all(response.as_bytes()).await.unwrap();
         });
         let backend = AnthropicBackend::with_base_url(
