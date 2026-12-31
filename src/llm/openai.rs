@@ -536,6 +536,20 @@ impl LlmBackend for OpenAiBackend {
     }
 
     async fn list_batches(&self) -> Result<Vec<super::ProviderBatch>, LlmError> {
+        // A custom backend is only guaranteed to implement the Chat
+        // Completions endpoint. Its base URL may be an OpenAI-compatible
+        // gateway shared by multiple applications, so /v1/batches (if it
+        // exists) is not a Clairity-owned inventory. Listing it here makes a
+        // fresh Clairity instance report unrelated provider jobs as orphaned
+        // or open batches. Batch support is deliberately limited to the
+        // providers whose batch API contract Clairity implements.
+        if !matches!(self.backend_type, BackendType::OpenAI | BackendType::Mistral) {
+            return Err(LlmError::UnsupportedBackend(format!(
+                "{:?} does not support batch listing",
+                self.backend_type
+            )));
+        }
+
         let mut batches = Vec::new();
         let mut after: Option<String> = None;
         let mut mistral_page = 0usize;

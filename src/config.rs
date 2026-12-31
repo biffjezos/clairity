@@ -544,8 +544,12 @@ impl AppConfig {
         let llm = if service_mode == ServiceMode::Ui {
             None
         } else {
+            // Never silently fall back to OpenAI: on deployments using a
+            // custom provider, a missing/mis-scoped Railway variable must
+            // fail startup rather than send provider inventory requests to
+            // api.openai.com.
             let backend_type = env::var("LLM_BACKEND")
-                .unwrap_or_else(|_| "openai".to_string())
+                .map_err(|_| "LLM_BACKEND environment variable not set".to_string())?
                 .parse::<BackendType>()
                 .map_err(|_| "Invalid LLM_BACKEND value".to_string())?;
 
@@ -678,25 +682,33 @@ impl AppConfig {
         // /api/analyze calls. All-or-nothing on LLM_INDEX_API_KEY, same
         // pattern as `db`/`semantic` above - unset means the crawler just
         // reuses `llm`, identical to behavior before this setting existed.
-        let llm_index = match env::var("LLM_INDEX_API_KEY").ok() {
-            Some(api_key) => {
-                let backend_type = env::var("LLM_INDEX_BACKEND")
-                    .unwrap_or_else(|_| "mistral".to_string())
-                    .parse::<BackendType>()
-                    .map_err(|_| "Invalid LLM_INDEX_BACKEND value".to_string())?;
-                let model = env::var("LLM_INDEX_MODEL").unwrap_or_else(|_| default_model_for(backend_type));
-                let timeout = env::var("LLM_INDEX_TIMEOUT")
-                    .unwrap_or_else(|_| "30".to_string())
-                    .parse::<u64>()
-                    .map_err(|_| "Invalid LLM_INDEX_TIMEOUT value".to_string())?;
-                Some(LlmConfig {
-                    backend_type,
-                    api_key,
-                    model,
-                    timeout,
-                })
+        // A custom primary backend is an explicit deployment-wide choice.
+        // Do not let the optional crawler-only LLM_INDEX_* override silently
+        // route crawler work (including batch reconciliation) to OpenAI or
+        // another provider. The crawler must use the same custom backend.
+        let llm_index = if llm.as_ref().is_some_and(|config| config.backend_type == BackendType::Custom) {
+            None
+        } else {
+            match env::var("LLM_INDEX_API_KEY").ok() {
+                Some(api_key) => {
+                    let backend_type = env::var("LLM_INDEX_BACKEND")
+                        .unwrap_or_else(|_| "mistral".to_string())
+                        .parse::<BackendType>()
+                        .map_err(|_| "Invalid LLM_INDEX_BACKEND value".to_string())?;
+                    let model = env::var("LLM_INDEX_MODEL").unwrap_or_else(|_| default_model_for(backend_type));
+                    let timeout = env::var("LLM_INDEX_TIMEOUT")
+                        .unwrap_or_else(|_| "30".to_string())
+                        .parse::<u64>()
+                        .map_err(|_| "Invalid LLM_INDEX_TIMEOUT value".to_string())?;
+                    Some(LlmConfig {
+                        backend_type,
+                        api_key,
+                        model,
+                        timeout,
+                    })
+                }
+                None => None,
             }
-            None => None,
         };
 
         // Admin area is only enabled when BOTH credentials are set.
