@@ -287,7 +287,7 @@ impl LlmBackend for OpenAiBackend {
             },
             // Mistral's compatible endpoint has no documented stored-completion
             // retrieval contract. Do not inherit OpenAI's capability.
-            BackendType::Mistral | BackendType::Anthropic => Default::default(),
+            BackendType::Mistral | BackendType::Custom | BackendType::Anthropic => Default::default(),
         }
     }
 
