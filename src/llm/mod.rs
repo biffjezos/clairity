@@ -51,6 +51,8 @@ pub enum BackendType {
     /// different base URL rather than a separate implementation - see
     /// `create_backend`.
     Mistral,
+    /// User-supplied OpenAI Chat Completions-compatible endpoint.
+    Custom,
 }
 
 impl FromStr for BackendType {
@@ -61,6 +63,7 @@ impl FromStr for BackendType {
             "openai" => Ok(Self::OpenAI),
             "anthropic" => Ok(Self::Anthropic),
             "mistral" => Ok(Self::Mistral),
+            "custom" => Ok(Self::Custom),
             _ => Err(format!("Unknown backend type: {}", s)),
         }
     }
@@ -72,6 +75,7 @@ impl BackendType {
             BackendType::OpenAI => "openai",
             BackendType::Anthropic => "anthropic",
             BackendType::Mistral => "mistral",
+            BackendType::Custom => "custom",
         }
     }
 }
@@ -361,6 +365,36 @@ pub async fn create_backend(config: &LlmConfig) -> Result<Box<dyn LlmBackend>, L
                 config.model.clone(),
                 config.timeout,
                 "https://api.mistral.ai/v1/chat/completions".to_string(),
+            );
+            Ok(Box::new(backend))
+        }
+        BackendType::Custom => {
+            let origin = std::env::var("LLM_BACKEND_BASE_URL").map_err(|_| {
+                LlmError::backend("LLM_BACKEND_BASE_URL is required when LLM_BACKEND=custom")
+            })?;
+            let origin = origin.trim().trim_end_matches('/');
+            let parsed = reqwest::Url::parse(origin).map_err(|e| {
+                LlmError::backend(format!("Invalid LLM_BACKEND_BASE_URL: {}", e))
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https")
+                || parsed.host_str().is_none()
+                || parsed.path() != "/"
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return Err(LlmError::backend(
+                    "LLM_BACKEND_BASE_URL must be an HTTP(S) origin only (for example https://llm.example.com), without a path, query, or fragment"
+                ));
+            }
+            let endpoint = format!("{}/v1/chat/completions", origin);
+            let backend = openai::OpenAiBackend::with_base_url(
+                BackendType::Custom,
+                config.api_key.clone(),
+                config.model.clone(),
+                config.timeout,
+                endpoint,
             );
             Ok(Box::new(backend))
         }
