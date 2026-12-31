@@ -345,6 +345,46 @@ pub async fn admin_events_stream_handler(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
+/// Form body for an explicit operator decision on an ambiguous synchronous LLM job.
+#[derive(Debug, Deserialize)]
+pub struct ResolveAmbiguousLlmJobForm {
+    pub job_id: String,
+    /// "retry" or "dismiss"; retry also requires the explicit risk acknowledgement.
+    pub decision: String,
+    #[serde(default)]
+    pub confirm_duplicate_billing: String,
+}
+
+/// Resolve an ambiguous job when provider lookup cannot establish its outcome.
+/// Retry is deliberately explicit because it may duplicate a billable request.
+pub async fn resolve_ambiguous_llm_job_handler(
+    State(state): State<SharedState>,
+    Form(form): Form<ResolveAmbiguousLlmJobForm>,
+) -> impl IntoResponse {
+    let Some(db) = &state.db else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "MongoDB is not configured").into_response();
+    };
+    let acknowledged = form.confirm_duplicate_billing == "yes";
+    match db.resolve_ambiguous_llm_job_by_operator(
+        form.job_id.trim(),
+        form.decision.trim(),
+        acknowledged,
+    ).await {
+        Ok(()) => {
+            state.events.push(
+                "(admin)",
+                "ambiguous LLM job resolved by operator",
+                Some(format!("job_id={}, decision={}", form.job_id.trim(), form.decision.trim())),
+            );
+            Redirect::to("/admin/llm").into_response()
+        }
+        Err(error) => {
+            tracing::warn!("Operator LLM job resolution rejected: {}", error);
+            (StatusCode::BAD_REQUEST, error).into_response()
+        }
+    }
+}
+
 /// Form body for adding/removing an exclusion pattern.
 #[derive(Debug, Deserialize)]
 pub struct ExclusionForm {

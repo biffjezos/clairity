@@ -634,6 +634,145 @@ pub async fn run_analysis(
     analysis_config: &AnalysisConfig,
     enable_prompt_caching: bool,
 ) -> Result<AnalysisOutcome, String> {
+    run_analysis_with_store(None, llm_config, cleaned_document, analysis_config, enable_prompt_caching).await
+}
+
+/// Stable per-process identity used to distinguish this instance's live
+/// requests from stale running records left by a previous process. This also
+/// prevents overlapping Railway deployments from misclassifying each other's
+/// active requests as abandoned.
+pub fn llm_execution_owner_id() -> &'static str {
+    static OWNER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OWNER.get_or_init(|| {
+        let mut random_id = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut random_id);
+        format!("{}-{}", std::process::id(), random_id.iter().map(|b| format!("{:02x}", b)).collect::<String>())
+    })
+}
+
+/// Submit a durable one-request provider batch for Anthropic/Mistral and wait
+/// for its terminal result. The durable job ID is the provider custom_id; Mistral
+/// also receives it as batch metadata. Persist the provider batch ID before polling
+/// so a process restart can resume without submitting duplicate work.
+async fn run_durable_provider_batch(
+    backend: &dyn crate::llm::LlmBackend,
+    db: &crate::db::Store,
+    job_id: &str,
+    prompt: &str,
+    cache_boundary: Option<usize>,
+) -> Result<crate::llm::AnalyzeResult, String> {
+    let metadata = serde_json::json!({ "clairity_job_id": job_id });
+    let requests = [crate::llm::BatchRequest {
+        custom_id: job_id.to_string(),
+        prompt: prompt.to_string(),
+        cache_boundary,
+    }];
+    let batch_id = backend.submit_batch_with_metadata(&requests, &metadata).await
+        .map_err(|e| format!("Failed to submit durable provider batch: {}", e))?;
+    db.record_llm_provider_batch_id(job_id, &batch_id).await?;
+
+    loop {
+        match backend.poll_batch(&batch_id).await
+            .map_err(|e| format!("Failed to poll durable provider batch {}: {}", batch_id, e))? {
+            crate::llm::BatchStatus::Pending => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+            crate::llm::BatchStatus::Failed(reason) => {
+                return Err(format!("Durable provider batch {} failed: {}", batch_id, reason));
+            }
+            crate::llm::BatchStatus::Completed => {
+                let results = backend.fetch_batch_results(&batch_id).await
+                    .map_err(|e| format!("Failed to fetch durable provider batch {}: {}", batch_id, e))?;
+                let matches = results.into_iter().filter(|result| result.custom_id == job_id).collect::<Vec<_>>();
+                if matches.len() != 1 {
+                    return Err(format!(
+                        "Durable provider batch {} returned {} results for job {}; expected exactly one",
+                        batch_id, matches.len(), job_id
+                    ));
+                }
+                let result = matches.into_iter().next().unwrap();
+                let text = result.response.map_err(|e| format!("Provider batch request failed: {}", e))?;
+                return Ok(crate::llm::AnalyzeResult {
+                    text,
+                    usage: result.usage,
+                    provider_request_id: None,
+                });
+            }
+        }
+    }
+}
+
+/// Recover a durable Anthropic/Mistral batch after restart. Mistral's batch-level
+/// metadata can identify even an in-progress batch. Anthropic does not expose
+/// custom IDs until results exist, so only ended batches are candidates there.
+async fn lookup_durable_provider_batch(
+    backend: &dyn crate::llm::LlmBackend,
+    db: &crate::db::Store,
+    job: &crate::db::DurableLlmJob,
+) -> Result<crate::llm::SyncRequestLookup, String> {
+    let mut batch_id = job.provider_batch_id.clone();
+    if batch_id.is_none() {
+        let batches = backend.list_batches().await
+            .map_err(|e| format!("Failed to list provider batches: {}", e))?;
+        let mut candidates = Vec::new();
+        if job.provider == "mistral" {
+            for batch in batches {
+                if batch.metadata.as_ref()
+                    .and_then(|value| value.get("clairity_job_id"))
+                    .and_then(serde_json::Value::as_str) == Some(job.job_id.as_str()) {
+                    candidates.push(batch.id);
+                }
+            }
+        } else if job.provider == "anthropic" {
+            for batch in batches.into_iter().filter(|batch| batch.status == "ended") {
+                if let Ok(results) = backend.fetch_batch_results(&batch.id).await {
+                    if results.iter().any(|result| result.custom_id == job.job_id) {
+                        candidates.push(batch.id);
+                    }
+                }
+            }
+        }
+        candidates.sort();
+        candidates.dedup();
+        if candidates.len() != 1 {
+            return Ok(crate::llm::SyncRequestLookup::Unknown);
+        }
+        batch_id = candidates.into_iter().next();
+    }
+    let batch_id = batch_id.unwrap();
+    db.record_llm_provider_batch_id(&job.job_id, &batch_id).await?;
+    match backend.poll_batch(&batch_id).await
+        .map_err(|e| format!("Failed to poll recovered provider batch {}: {}", batch_id, e))? {
+        crate::llm::BatchStatus::Pending => Ok(crate::llm::SyncRequestLookup::Pending),
+        crate::llm::BatchStatus::Failed(_) => Ok(crate::llm::SyncRequestLookup::Unknown),
+        crate::llm::BatchStatus::Completed => {
+            let results = backend.fetch_batch_results(&batch_id).await
+                .map_err(|e| format!("Failed to fetch recovered provider batch {}: {}", batch_id, e))?;
+            let matches = results.into_iter().filter(|result| result.custom_id == job.job_id).collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Ok(crate::llm::SyncRequestLookup::Unknown);
+            }
+            let result = matches.into_iter().next().unwrap();
+            match result.response {
+                Ok(text) => Ok(crate::llm::SyncRequestLookup::Completed(crate::llm::AnalyzeResult {
+                    text,
+                    usage: result.usage,
+                    provider_request_id: None,
+                })),
+                Err(_) => Ok(crate::llm::SyncRequestLookup::Unknown),
+            }
+        }
+    }
+}
+
+/// Run a synchronous LLM request with a durable ledger entry when MongoDB is
+/// configured. The full request is committed before the provider is called;
+/// the raw response and parsed result are committed before success is returned.
+pub async fn run_analysis_with_store(
+    db: Option<&crate::db::Store>,
+    llm_config: &LlmConfig,
+    cleaned_document: &Document,
+    analysis_config: &AnalysisConfig,
+    enable_prompt_caching: bool,
+) -> Result<AnalysisOutcome, String> {
     let backend = create_backend(llm_config)
         .await
         .map_err(|e| format!("Failed to create LLM backend: {}", e))?;
@@ -642,19 +781,258 @@ pub async fn run_analysis(
     let prompt = prompt_builder.build_prompt(cleaned_document, analysis_config);
     let cache_boundary = enable_prompt_caching.then(|| prompt_builder.cache_boundary(analysis_config));
 
-    let result = backend
-        .analyze(&prompt, cleaned_document, analysis_config, cache_boundary)
-        .await
-        .map_err(|e| format!("LLM error: {}", e))?;
+    // Generate independent, collision-resistant durable job and correlation IDs.
+    // The correlation key is persisted before dispatch; providers are only sent
+    // an idempotency header if a backend later advertises that exact guarantee.
+    let mut random_id = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut random_id);
+    let job_id = format!("llm-{}", random_id.iter().map(|b| format!("{:02x}", b)).collect::<String>());
+    let mut idempotency_bytes = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut idempotency_bytes);
+    let idempotency_key = format!("clairity-{}", idempotency_bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>());
+
+    if let Some(db) = db {
+        let request_doc = mongodb::bson::doc! {
+            "prompt": prompt.clone(),
+            "document": mongodb::bson::to_bson(cleaned_document)
+                .map_err(|e| format!("Could not serialize durable LLM request document: {}", e))?,
+            "analysis_config": mongodb::bson::to_bson(analysis_config)
+                .map_err(|e| format!("Could not serialize durable LLM analysis config: {}", e))?,
+            "cache_boundary": cache_boundary.map(|v| v as i64).unwrap_or(-1_i64),
+            "prompt_caching_enabled": enable_prompt_caching,
+        };
+        db.save_llm_job(&job_id, &format!("{:?}", llm_config.backend_type).to_lowercase(),
+            Some(&llm_config.model), &idempotency_key, &request_doc).await?;
+        db.mark_llm_job_running(&job_id, llm_execution_owner_id()).await?;
+    }
+
+    let correlation_metadata = db.map(|_| {
+        serde_json::json!({ "clairity_job_id": job_id })
+    });
+    let result = match if db.is_some()
+        && matches!(llm_config.backend_type, crate::llm::BackendType::Anthropic | crate::llm::BackendType::Mistral) {
+        run_durable_provider_batch(backend.as_ref(), db.unwrap(), &job_id, &prompt, cache_boundary).await
+    } else {
+        backend.analyze_with_metadata(
+            &prompt,
+            cleaned_document,
+            analysis_config,
+            cache_boundary,
+            correlation_metadata.as_ref(),
+        ).await.map_err(|error| error.to_string())
+    } {
+        Ok(result) => result,
+        Err(error) => {
+            let message = format!("LLM error: {}", error);
+            if let Some(db) = db {
+                let persist = if matches!(llm_config.backend_type, crate::llm::BackendType::Anthropic | crate::llm::BackendType::Mistral) {
+                    db.mark_llm_job_ambiguous(&job_id, &message).await
+                } else {
+                    db.fail_llm_job(&job_id, &message).await
+                };
+                if let Err(persist_error) = persist {
+                    return Err(format!("{}; additionally failed to persist job outcome: {}", message, persist_error));
+                }
+            }
+            return Err(message);
+        }
+    };
+
+    if let (Some(db), Some(provider_request_id)) = (db, result.provider_request_id.as_deref()) {
+        db.record_llm_provider_request_id(&job_id, provider_request_id).await?;
+    }
 
     let (parsed, parse_error) = parse_analysis_response(&result.text);
-
-    Ok(AnalysisOutcome {
+    let outcome = AnalysisOutcome {
         parsed,
         raw_response: result.text,
         usage: result.usage,
         parse_error,
-    })
+    };
+
+    if let Some(db) = db {
+        let result_doc = mongodb::bson::doc! {
+            "raw_response": outcome.raw_response.clone(),
+            "provider_request_id": result.provider_request_id,
+            "idempotency_key": idempotency_key,
+            "parsed": mongodb::bson::to_bson(&outcome.parsed)
+                .map_err(|e| format!("Could not serialize durable LLM result: {}", e))?,
+            "usage": outcome.usage.map(|usage| mongodb::bson::to_bson(&usage)
+                .unwrap_or(mongodb::bson::Bson::Null)).unwrap_or(mongodb::bson::Bson::Null),
+            "parse_error": outcome.parse_error.clone(),
+        };
+        db.complete_llm_job(&job_id, &result_doc).await?;
+    }
+
+    Ok(outcome)
+}
+
+/// Resume requests which were durably queued but had not yet entered the
+/// provider call when the previous process stopped. Only queued records are
+/// eligible: running records are marked ambiguous during startup and are
+/// deliberately excluded to avoid duplicate billable submissions.
+pub async fn resume_queued_single_llm_jobs(
+    db: &crate::db::Store,
+    llm_config: &LlmConfig,
+) -> Result<usize, String> {
+    let jobs = db.load_unresolved_llm_jobs().await?;
+    let backend = create_backend(llm_config).await
+        .map_err(|e| format!("Failed to create recovery LLM backend: {}", e))?;
+    let owner = llm_execution_owner_id();
+    let mut resumed = 0usize;
+
+    for job in jobs.into_iter().filter(|job| job.status == "queued") {
+        let expected_provider = format!("{:?}", llm_config.backend_type).to_lowercase();
+        if job.provider != expected_provider || job.model.as_deref() != Some(llm_config.model.as_str()) {
+            tracing::warn!("Leaving queued LLM job {} untouched: persisted provider/model ({}/{:?}) does not match configured backend/model ({}/{})",
+                job.job_id, job.provider, job.model, expected_provider, llm_config.model);
+            continue;
+        }
+        let prompt = job.request.get_str("prompt")
+            .map_err(|e| format!("Queued LLM job {} has no valid prompt: {}", job.job_id, e))?;
+        let document: Document = mongodb::bson::from_bson(job.request.get("document").cloned()
+            .ok_or_else(|| format!("Queued LLM job {} has no document", job.job_id))?)
+            .map_err(|e| format!("Queued LLM job {} has invalid document: {}", job.job_id, e))?;
+        let analysis_config: AnalysisConfig = mongodb::bson::from_bson(job.request.get("analysis_config").cloned()
+            .ok_or_else(|| format!("Queued LLM job {} has no analysis config", job.job_id))?)
+            .map_err(|e| format!("Queued LLM job {} has invalid analysis config: {}", job.job_id, e))?;
+        let cache_boundary = job.request.get_i64("cache_boundary").ok()
+            .filter(|value| *value >= 0).map(|value| value as usize);
+
+        // Only one overlapping process can claim a queued record. If a
+        // different process won the race, leave the job to that worker.
+        if !db.claim_queued_llm_job(&job.job_id, owner).await? {
+            continue;
+        }
+        let correlation_metadata = serde_json::json!({
+            "clairity_job_id": job.job_id,
+        });
+        match if matches!(llm_config.backend_type, crate::llm::BackendType::Anthropic | crate::llm::BackendType::Mistral) {
+            run_durable_provider_batch(backend.as_ref(), db, &job.job_id, prompt, cache_boundary).await
+        } else {
+            backend.analyze_with_metadata(
+                prompt,
+                &document,
+                &analysis_config,
+                cache_boundary,
+                Some(&correlation_metadata),
+            ).await.map_err(|error| error.to_string())
+        } {
+            Ok(result) => {
+                if let Some(provider_request_id) = result.provider_request_id.as_deref() {
+                    db.record_llm_provider_request_id(&job.job_id, provider_request_id).await?;
+                }
+                let (parsed, parse_error) = parse_analysis_response(&result.text);
+                let result_doc = mongodb::bson::doc! {
+                    "raw_response": result.text,
+                    "provider_request_id": result.provider_request_id,
+                    "idempotency_key": job.idempotency_key,
+                    "parsed": mongodb::bson::to_bson(&parsed)
+                        .map_err(|e| format!("Could not serialize recovered LLM result: {}", e))?,
+                    "usage": result.usage.map(|usage| mongodb::bson::to_bson(&usage)
+                        .unwrap_or(mongodb::bson::Bson::Null)).unwrap_or(mongodb::bson::Bson::Null),
+                    "parse_error": parse_error,
+                    "recovered_after_restart": true,
+                };
+                db.complete_llm_job(&job.job_id, &result_doc).await?;
+                resumed += 1;
+            }
+            Err(error) => {
+                let message = format!("Recovery batch/request interrupted: {}", error);
+                if matches!(llm_config.backend_type, crate::llm::BackendType::Anthropic | crate::llm::BackendType::Mistral) {
+                    db.mark_llm_job_ambiguous(&job.job_id, &message).await?;
+                } else {
+                    db.fail_llm_job(&job.job_id, &format!("Recovery retry failed: {}", error)).await?;
+                }
+                tracing::warn!("Queued LLM job {} did not reach a durable terminal result: {}", job.job_id, error);
+            }
+        }
+    }
+    Ok(resumed)
+}
+
+/// Reconcile ambiguous synchronous requests without resubmitting them.
+/// Only a provider's authoritative NotAccepted response returns a job to the
+/// queued retry path. Pending, unsupported, missing identifiers and lookup
+/// errors remain ambiguous and are explicitly recorded as still unknown.
+pub async fn reconcile_ambiguous_single_llm_jobs(
+    db: &crate::db::Store,
+    llm_config: &LlmConfig,
+) -> Result<(usize, usize, usize), String> {
+    let jobs = db.load_unresolved_llm_jobs().await?;
+    let backend = match create_backend(llm_config).await {
+        Ok(backend) => backend,
+        Err(error) => {
+            for job in jobs.iter().filter(|job| job.status == "ambiguous") {
+                db.record_llm_reconciliation_outcome(&job.job_id, "still_unknown").await?;
+            }
+            return Err(format!("Failed to create reconciliation LLM backend: {}", error));
+        }
+    };
+    let capabilities = backend.sync_request_capabilities();
+    let mut completed = 0usize;
+    let mut not_accepted = 0usize;
+    let mut still_unknown = 0usize;
+
+    for job in jobs.into_iter().filter(|job| job.status == "ambiguous") {
+        let expected_provider = format!("{:?}", llm_config.backend_type).to_lowercase();
+        if job.provider != expected_provider || job.model.as_deref() != Some(llm_config.model.as_str()) {
+            tracing::warn!("Leaving ambiguous LLM job {} unknown: persisted provider/model does not match configured backend/model", job.job_id);
+            db.record_llm_reconciliation_outcome(&job.job_id, "still_unknown").await?;
+            still_unknown += 1;
+            continue;
+        }
+
+        let provider_request_id = job.provider_request_id.as_deref()
+            .filter(|id| !id.trim().is_empty());
+        let lookup = if matches!(llm_config.backend_type, crate::llm::BackendType::Anthropic | crate::llm::BackendType::Mistral) {
+            lookup_durable_provider_batch(backend.as_ref(), db, &job).await
+        } else if (provider_request_id.is_some() && capabilities.lookup_by_request_id)
+            || capabilities.lookup_by_metadata {
+            backend.lookup_sync_request(crate::llm::SyncRequestLookupQuery {
+                provider_request_id,
+                clairity_job_id: capabilities.lookup_by_metadata.then_some(job.job_id.as_str()),
+                idempotency_key: None,
+            }).await.map_err(|error| error.to_string())
+        } else {
+            db.record_llm_reconciliation_outcome(&job.job_id, "still_unknown").await?;
+            still_unknown += 1;
+            continue;
+        };
+
+        match lookup {
+            Ok(crate::llm::SyncRequestLookup::Completed(result)) => {
+                let (parsed, parse_error) = parse_analysis_response(&result.text);
+                let result_doc = mongodb::bson::doc! {
+                    "raw_response": result.text,
+                    "provider_request_id": result.provider_request_id.or(job.provider_request_id.clone()),
+                    "idempotency_key": job.idempotency_key,
+                    "parsed": mongodb::bson::to_bson(&parsed)
+                        .map_err(|e| format!("Could not serialize reconciled LLM result: {}", e))?,
+                    "usage": result.usage.map(|usage| mongodb::bson::to_bson(&usage)
+                        .unwrap_or(mongodb::bson::Bson::Null)).unwrap_or(mongodb::bson::Bson::Null),
+                    "parse_error": parse_error,
+                    "reconciled_after_restart": true,
+                };
+                db.complete_reconciled_llm_job(&job.job_id, &result_doc).await?;
+                completed += 1;
+            }
+            Ok(crate::llm::SyncRequestLookup::NotAccepted) => {
+                db.mark_ambiguous_llm_job_not_accepted(&job.job_id).await?;
+                not_accepted += 1;
+            }
+            Ok(crate::llm::SyncRequestLookup::Pending) => {
+                db.record_llm_reconciliation_outcome(&job.job_id, "pending").await?;
+                still_unknown += 1;
+            }
+            Ok(crate::llm::SyncRequestLookup::Unknown) | Err(_) => {
+                db.record_llm_reconciliation_outcome(&job.job_id, "still_unknown").await?;
+                still_unknown += 1;
+            }
+        }
+    }
+
+    Ok((completed, not_accepted, still_unknown))
 }
 
 /// Build the text embedded for semantic search from a page's LLM analysis -

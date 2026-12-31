@@ -97,6 +97,10 @@ struct ContentBlock {
 /// Anthropic API response.
 #[derive(Debug, Deserialize)]
 struct AnthropicResponse {
+    /// Provider-generated message identifier. Anthropic Messages does not
+    /// expose a corresponding retrieve endpoint in this integration.
+    #[serde(default)]
+    id: Option<String>,
     /// The type of response (should be "message").
     r#type: String,
     /// The content blocks in the response.
@@ -209,13 +213,24 @@ pub struct AnthropicBackend {
 impl AnthropicBackend {
     /// Create a new Anthropic backend.
     pub fn new(api_key: String, model: String, timeout_secs: u64) -> Self {
+        Self::with_base_url(
+            api_key,
+            model,
+            timeout_secs,
+            "https://api.anthropic.com/v1/messages".to_string(),
+        )
+    }
+
+    fn with_base_url(api_key: String, model: String, timeout_secs: u64, base_url: String) -> Self {
+        let api_root = base_url.trim_end_matches("/v1/messages");
+        let batch_base_url = format!("{}/v1/messages/batches", api_root);
         Self {
             client: Client::new(),
             api_key,
             model,
             timeout: Duration::from_secs(timeout_secs),
-            base_url: "https://api.anthropic.com/v1/messages".to_string(),
-            batch_base_url: "https://api.anthropic.com/v1/messages/batches".to_string(),
+            base_url,
+            batch_base_url,
         }
     }
 
@@ -301,7 +316,15 @@ impl LlmBackend for AnthropicBackend {
         Ok(AnalyzeResult {
             text: text_content,
             usage: response_body.usage.map(Into::into),
+            provider_request_id: response_body.id,
         })
+    }
+
+    fn sync_request_capabilities(&self) -> super::SyncRequestCapabilities {
+        // The Messages API returns a message ID but this integration has no
+        // provider endpoint to retrieve a prior synchronous message by ID and
+        // does not assume undocumented idempotency semantics.
+        super::SyncRequestCapabilities::default()
     }
 
     fn backend_type(&self) -> BackendType {
@@ -368,6 +391,72 @@ impl LlmBackend for AnthropicBackend {
             "in_progress" | "canceling" => Ok(BatchStatus::Pending),
             other => Ok(BatchStatus::Failed(format!("Unexpected processing_status: {}", other))),
         }
+    }
+
+    async fn list_batches(&self) -> Result<Vec<super::ProviderBatch>, LlmError> {
+        let mut batches = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let mut url = reqwest::Url::parse(&self.batch_base_url)
+                .map_err(|e| LlmError::api(e.to_string()))?;
+            // Anthropic's current Messages Batches API allows up to 1000
+            // items per page. Use the maximum to reduce startup inventory
+            // round-trips for workspaces with a large batch history.
+            url.query_pairs_mut().append_pair("limit", "1000");
+            if let Some(cursor) = &after {
+                url.query_pairs_mut().append_pair("after_id", cursor);
+            }
+            let response = tokio::time::timeout(
+                self.timeout,
+                self.auth_headers(self.client.get(url)).send(),
+            ).await.map_err(|_| LlmError::timeout(self.timeout.as_secs()))?
+              .map_err(|e| LlmError::api(e.to_string()))?;
+            let status = response.status();
+            let body = response.text().await.map_err(|e| LlmError::api(e.to_string()))?;
+            if !status.is_success() {
+                return Err(LlmError::api(format!("Anthropic batch listing returned HTTP {}: {}", status, body)));
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| LlmError::parse(e.to_string()))?;
+            let data = parsed.get("data").and_then(|v| v.as_array())
+                .ok_or_else(|| LlmError::parse("Anthropic batch listing response has no data array"))?;
+            let count = data.len();
+            for item in data {
+                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                if id.is_empty() { continue; }
+                let counts = item.get("request_counts").cloned();
+                let total_requests = counts.as_ref().and_then(|v| v.as_object()).map(|obj| {
+                    obj.values().filter_map(|v| v.as_u64()).sum::<u64>() as usize
+                });
+                batches.push(super::ProviderBatch {
+                    id: id.to_string(),
+                    status: item.get("processing_status").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    created_at: item.get("created_at")
+                        .and_then(|v| v.as_str())
+                        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                        .map(|value| value.timestamp()),
+                    // Anthropic's batch object does not expose a batch-level model.
+                    model: None,
+                    metadata: None,
+                    request_counts: counts,
+                    total_requests,
+                });
+            }
+            let has_more = parsed.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !has_more {
+                break;
+            }
+            if count == 0 {
+                return Err(LlmError::parse("Anthropic batch listing reported has_more with an empty page"));
+            }
+            let next_cursor = parsed.get("last_id").and_then(|v| v.as_str())
+                .filter(|cursor| !cursor.is_empty())
+                .ok_or_else(|| LlmError::parse("Anthropic batch listing reported has_more without last_id"))?;
+            if after.as_deref() == Some(next_cursor) {
+                return Err(LlmError::parse("Anthropic batch listing cursor did not advance"));
+            }
+            after = Some(next_cursor.to_string());
+        }
+        Ok(batches)
     }
 
     async fn fetch_batch_results(&self, batch_id: &str) -> Result<Vec<BatchResult>, LlmError> {
@@ -461,6 +550,97 @@ impl LlmBackend for AnthropicBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn anthropic_batch_http_contract_creates_lists_polls_and_fetches_results() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut create, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 8192];
+            let n = create.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..n]);
+            assert!(request.starts_with("POST /v1/messages/batches HTTP/1.1"));
+            assert!(request.to_ascii_lowercase().contains("x-api-key: test"));
+            let body = r#"{"id":"msgbatch-1"}"#;
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+            create.write_all(response.as_bytes()).await.unwrap();
+
+            let (mut list, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = list.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /v1/messages/batches?limit=1000 HTTP/1.1"));
+            let body = r#"{"data":[{"id":"msgbatch-1","processing_status":"in_progress","request_counts":{"processing":1,"succeeded":0,"errored":0,"canceled":0,"expired":0}}],"has_more":false}"#;
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+            list.write_all(response.as_bytes()).await.unwrap();
+
+            let (mut poll, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = poll.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /v1/messages/batches/msgbatch-1 HTTP/1.1"));
+            let body = r#"{"processing_status":"ended","results_url":"http://PLACEHOLDER/v1/results"}"#;
+            let body = body.replace("PLACEHOLDER", &address.to_string());
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+            poll.write_all(response.as_bytes()).await.unwrap();
+
+            let (mut status_again, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = status_again.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /v1/messages/batches/msgbatch-1 HTTP/1.1"));
+            let body = format!(r#"{{"processing_status":"ended","results_url":"http://{}/v1/results"}}"#, address);
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+            status_again.write_all(response.as_bytes()).await.unwrap();
+
+            let (mut results, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = results.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /v1/results HTTP/1.1"));
+            let body = r#"{"custom_id":"job-anthropic","result":{"type":"succeeded","message":{"type":"message","content":[{"type":"text","text":"anthropic answer"}],"usage":{"input_tokens":11,"output_tokens":4}}}}"#;
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/jsonl\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+            results.write_all(response.as_bytes()).await.unwrap();
+        });
+        let backend = AnthropicBackend::with_base_url(
+            "test".into(), "claude-test".into(), 5,
+            format!("http://{}/v1/messages", address),
+        );
+        let batch_id = backend.submit_batch(&[BatchRequest {
+            custom_id: "job-anthropic".into(),
+            prompt: "analyze this".into(),
+            cache_boundary: None,
+        }]).await.unwrap();
+        assert_eq!(batch_id, "msgbatch-1");
+        let batches = backend.list_batches().await.unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].id, "msgbatch-1");
+        assert!(matches!(backend.poll_batch("msgbatch-1").await.unwrap(), BatchStatus::Completed));
+        let results = backend.fetch_batch_results("msgbatch-1").await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].custom_id, "job-anthropic");
+        assert_eq!(results[0].response.as_deref().unwrap(), "anthropic answer");
+        assert_eq!(results[0].usage.as_ref().unwrap().prompt_tokens, 11);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn anthropic_does_not_advertise_sync_lookup_or_idempotency() {
+        let backend = AnthropicBackend::new("test".into(), "model".into(), 5);
+        assert_eq!(
+            backend.sync_request_capabilities(),
+            super::super::SyncRequestCapabilities::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_message_lookup_is_explicitly_unsupported() {
+        let backend = AnthropicBackend::new("test".into(), "model".into(), 5);
+        let result = backend.lookup_sync_request(super::super::SyncRequestLookupQuery {
+            provider_request_id: Some("msg_test"),
+            clairity_job_id: None,
+            idempotency_key: None,
+        }).await;
+        assert!(matches!(result, Err(LlmError::UnsupportedBackend(_))));
+    }
 
     #[test]
     fn anthropic_usage_sums_fresh_and_cached_tokens_into_prompt_tokens() {

@@ -1,23 +1,21 @@
-//! In-memory buffer for LLM batch-processing mode (see
-//! `Settings.batch_processing_enabled`).
-//!
-//! Mirrors `CrawlQueue`'s own not-persisted-across-restarts tradeoff: pages
-//! waiting to be batched live only in memory - if the process restarts
-//! before a batch fills up and gets submitted, those pages are simply
-//! re-crawled next time (they were never marked stored/indexed), same as
-//! any other in-flight crawl work that gets interrupted.
+//! Runtime buffer for LLM batch-processing mode (see
+//! `Settings.batch_processing_enabled`). Pending pages are checkpointed in
+//! MongoDB by `Store` before they enter this in-memory queue, and restored by
+//! the crawler on startup. Submitted jobs are separately persisted with their
+//! provider IDs and full page payloads.
 //!
 //! `Mutex`-protected throughout, same as `CrawlQueue`: multiple concurrent
 //! crawl workers (however many `Settings.max_concurrent_domains` allows to
-//! run at once) push into the same buffer concurrently, whether they're
-//! going straight to the LLM or into this buffer instead.
+//! run at once) push into the same buffer concurrently.
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
 /// One page's fetched-and-preprocessed content, waiting to be included in a
 /// batch submission - everything `crawl_one` needs to finish storing the
 /// page once a result comes back, since the page itself isn't stored yet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingPage {
     /// The originally-queued URL (for event logging).
     pub url: String,
@@ -40,9 +38,14 @@ pub struct PendingPage {
 }
 
 /// A batch job already submitted to the LLM provider, awaiting results.
+#[derive(Debug, Clone)]
 pub struct InFlightBatch {
+    /// Local MongoDB key for the durable job record.
+    pub job_key: String,
     pub batch_id: String,
     pub pages: Vec<PendingPage>,
+    /// Zero-based result indices durably processed and checkpointed in MongoDB.
+    pub completed_page_indices: Vec<usize>,
     pub submitted_at: DateTime<Utc>,
 }
 
@@ -211,13 +214,17 @@ mod tests {
     fn take_matching_removes_only_matching_batches() {
         let queue = BatchQueue::new();
         queue.record_in_flight(InFlightBatch {
+            job_key: "keep-job".to_string(),
             batch_id: "keep".to_string(),
             pages: vec![],
+            completed_page_indices: vec![],
             submitted_at: Utc::now(),
         });
         queue.record_in_flight(InFlightBatch {
+            job_key: "take-job".to_string(),
             batch_id: "take".to_string(),
             pages: vec![],
+            completed_page_indices: vec![],
             submitted_at: Utc::now(),
         });
         let taken = queue.take_matching(|b| b.batch_id == "take");
@@ -238,13 +245,17 @@ mod tests {
         assert_eq!(queue.in_flight_page_count(), 0);
 
         queue.record_in_flight(InFlightBatch {
+            job_key: "one-job".to_string(),
             batch_id: "one".to_string(),
             pages: vec![page("https://a.com"), page("https://b.com")],
+            completed_page_indices: vec![],
             submitted_at: Utc::now(),
         });
         queue.record_in_flight(InFlightBatch {
+            job_key: "two-job".to_string(),
             batch_id: "two".to_string(),
             pages: vec![page("https://c.com")],
+            completed_page_indices: vec![],
             submitted_at: Utc::now(),
         });
         assert_eq!(queue.in_flight_page_count(), 3);

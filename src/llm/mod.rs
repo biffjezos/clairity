@@ -103,10 +103,32 @@ pub enum BatchStatus {
     Failed(String),
 }
 
+/// A provider-side batch visible through its account-level listing API.
+/// Metadata is optional because Anthropic's listing endpoint does not expose
+/// caller metadata or request custom IDs (those are available only in the
+/// results for completed batches).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProviderBatch {
+    pub id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: Option<i64>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    pub request_counts: Option<serde_json::Value>,
+    #[serde(default)]
+    pub total_requests: Option<usize>,
+}
+
 /// One request's outcome from a completed batch job - see
 /// `LlmBackend::fetch_batch_results`. `response` is `Err` for a request
 /// that itself failed (bad content, provider-side error on that one item)
 /// without the whole batch job failing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchResult {
     pub custom_id: String,
     pub response: Result<String, String>,
@@ -123,7 +145,7 @@ pub struct BatchResult {
 /// in some form; `cached_tokens` is 0 unless `Settings.
 /// llm_prompt_caching_enabled` is on and this particular call was a cache
 /// hit.
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -135,6 +157,53 @@ pub struct TokenUsage {
 pub struct AnalyzeResult {
     pub text: String,
     pub usage: Option<TokenUsage>,
+    /// Provider completion/message identifier, when the provider returns one.
+    /// This is not assumed to be retrievable unless the backend advertises it.
+    pub provider_request_id: Option<String>,
+}
+
+/// Provider guarantees available for recovering an interrupted synchronous request.
+///
+/// These are deliberately independent: a provider may accept an idempotency key
+/// without offering a lookup endpoint, or offer lookup only when its request ID
+/// was received and durably recorded. A false value means Clairity must not
+/// assume that capability exists for this backend/model/API configuration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncRequestCapabilities {
+    /// The provider contract guarantees that repeating a request with the same
+    /// key will not create a second billable operation.
+    pub idempotency_key: bool,
+    /// The provider can retrieve the final outcome using a provider request ID.
+    pub lookup_by_request_id: bool,
+    /// The provider can retrieve the outcome using caller-supplied metadata.
+    pub lookup_by_metadata: bool,
+    /// The provider can retrieve the outcome using the caller's idempotency key.
+    pub lookup_by_idempotency_key: bool,
+}
+
+/// Query used to reconcile a synchronous request after an interrupted dispatch.
+///
+/// At least one identifier must be supplied. A backend must reject queries for
+/// identifiers or lookup modes it does not explicitly support.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SyncRequestLookupQuery<'a> {
+    pub provider_request_id: Option<&'a str>,
+    /// Durable Clairity job ID embedded in provider-visible request metadata.
+    pub clairity_job_id: Option<&'a str>,
+    pub idempotency_key: Option<&'a str>,
+}
+
+/// Provider's authoritative knowledge of an interrupted synchronous request.
+///
+/// NotAccepted may be returned only when the provider can establish that the
+/// request was not accepted. Unknown is not permission to retry: it means the
+/// outcome cannot currently be established. Pending means accepted but not
+/// complete. Completed carries the original response and usage.
+pub enum SyncRequestLookup {
+    Completed(AnalyzeResult),
+    NotAccepted,
+    Pending,
+    Unknown,
 }
 
 /// Trait for LLM backends.
@@ -169,6 +238,41 @@ pub trait LlmBackend: Send + Sync {
         cache_boundary: Option<usize>,
     ) -> Result<AnalyzeResult, LlmError>;
 
+    /// Analyze while attaching provider-visible correlation metadata when supported.
+    /// The default preserves existing backend behavior.
+    async fn analyze_with_metadata(
+        &self,
+        prompt: &str,
+        document: &Document,
+        config: &AnalysisConfig,
+        cache_boundary: Option<usize>,
+        metadata: Option<&serde_json::Value>,
+    ) -> Result<AnalyzeResult, LlmError> {
+        let _ = metadata;
+        self.analyze(prompt, document, config, cache_boundary).await
+    }
+
+    /// Report only synchronous-request recovery guarantees verified for this
+    /// provider integration. The conservative default advertises no support.
+    fn sync_request_capabilities(&self) -> SyncRequestCapabilities {
+        SyncRequestCapabilities::default()
+    }
+
+    /// Look up a previously dispatched synchronous request. Backends must
+    /// return NotAccepted only with authoritative provider evidence; an
+    /// unsupported lookup must return UnsupportedBackend, and inconclusive
+    /// results must be Unknown rather than treated as safe to retry.
+    async fn lookup_sync_request(
+        &self,
+        query: SyncRequestLookupQuery<'_>,
+    ) -> Result<SyncRequestLookup, LlmError> {
+        let _ = query;
+        Err(LlmError::UnsupportedBackend(format!(
+            "{:?} does not support synchronous request lookup",
+            self.backend_type()
+        )))
+    }
+
     /// Get the backend type.
     fn backend_type(&self) -> BackendType;
 
@@ -189,11 +293,31 @@ pub trait LlmBackend: Send + Sync {
         )))
     }
 
+    /// Submit a batch with provider-visible correlation metadata when supported.
+    /// Backends without metadata support retain the conservative default.
+    async fn submit_batch_with_metadata(
+        &self,
+        requests: &[BatchRequest],
+        metadata: &serde_json::Value,
+    ) -> Result<String, LlmError> {
+        let _ = metadata;
+        self.submit_batch(requests).await
+    }
+
     /// Check a submitted batch job's status.
     async fn poll_batch(&self, batch_id: &str) -> Result<BatchStatus, LlmError> {
         let _ = batch_id;
         Err(LlmError::UnsupportedBackend(format!(
             "{:?} does not support batch processing",
+            self.backend_type()
+        )))
+    }
+
+    /// List provider-side batches for conservative recovery of submissions
+    /// whose provider ID was not persisted before a process restart.
+    async fn list_batches(&self) -> Result<Vec<ProviderBatch>, LlmError> {
+        Err(LlmError::UnsupportedBackend(format!(
+            "{:?} does not support batch listing",
             self.backend_type()
         )))
     }

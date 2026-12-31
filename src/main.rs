@@ -171,6 +171,58 @@ async fn restore_persisted_state(state: &SharedState) {
     }
 }
 
+/// Classify interrupted single-request LLM work before background workers start.
+/// Queued records are safe candidates for a future retry; running records are
+/// ambiguous because the provider may already have accepted the request.
+async fn recover_single_llm_jobs(state: &SharedState) {
+    let Some(db) = &state.db else { return; };
+    match db.recover_interrupted_llm_jobs(crate::pipeline::llm_execution_owner_id()).await {
+        Ok(jobs) => {
+            let ambiguous = jobs.iter().filter(|job| job.status == "ambiguous").count();
+            if ambiguous > 0 {
+                if let Some(llm_config) = state.config.llm.as_ref() {
+                    match crate::pipeline::reconcile_ambiguous_single_llm_jobs(db, llm_config).await {
+                        Ok((completed, not_accepted, still_unknown)) => tracing::info!(
+                            "Reconciled ambiguous single-request LLM jobs: {} completed, {} authoritatively not accepted, {} pending/unknown",
+                            completed, not_accepted, still_unknown
+                        ),
+                        Err(e) => tracing::error!("Failed to reconcile ambiguous single-request LLM jobs: {}", e),
+                    }
+                } else {
+                    tracing::warn!("{} ambiguous single-request LLM job(s) remain unknown: no LLM configuration is available", ambiguous);
+                }
+            }
+            let refreshed = match db.load_unresolved_llm_jobs().await {
+                Ok(jobs) => jobs,
+                Err(e) => {
+                    tracing::error!("Failed to reload LLM jobs after reconciliation: {}", e);
+                    jobs
+                }
+            };
+            let queued = refreshed.iter().filter(|job| job.status == "queued").count();
+            let still_ambiguous = refreshed.iter().filter(|job| job.status == "ambiguous").count();
+            if !refreshed.is_empty() {
+                tracing::warn!(
+                    "Recovered {} unresolved single-request LLM job(s): {} queued (eligible only after safe recovery checks), {} ambiguous (provider outcome remains unresolved; not automatically retried)",
+                    refreshed.len(), queued, still_ambiguous
+                );
+            }
+            if queued > 0 {
+                if let Some(llm_config) = state.config.llm.as_ref() {
+                    match crate::pipeline::resume_queued_single_llm_jobs(db, llm_config).await {
+                        Ok(count) if count > 0 => tracing::info!("Successfully resumed {} queued single-request LLM job(s)", count),
+                        Ok(_) => {},
+                        Err(e) => tracing::error!("Failed to resume queued single-request LLM jobs: {}", e),
+                    }
+                } else {
+                    tracing::warn!("{} queued single-request LLM job(s) cannot be resumed: no LLM configuration is available", queued);
+                }
+            }
+        }
+        Err(e) => tracing::error!("Failed to recover interrupted single-request LLM jobs: {}", e),
+    }
+}
+
 /// `ServiceMode::All`/`Api` startup: identical DB/semantic connection,
 /// background crawler bot, and stats-flush loop either way - the only
 /// difference is whether the public search UI is mounted (`include_ui`),
@@ -187,6 +239,10 @@ async fn run_api_or_all_mode(config: AppConfig, include_ui: bool) {
     let state = build_state(config, db, semantic, None);
 
     restore_persisted_state(&state).await;
+    // Recover durable batch submissions for API and crawler jobs before any
+    // worker starts. This must not depend on CRAWLER_ENABLED.
+    crawler::bot::recover_durable_batch_jobs(&state).await;
+    recover_single_llm_jobs(&state).await;
 
     let app = if include_ui {
         create_router(state.clone())

@@ -38,14 +38,300 @@ const LINK_ONLY_GC_TICK_INTERVAL: u64 = 20;
 /// link-only backlog," defeating the point of having a cap at all.
 const LINK_ONLY_REVISIT_CAP: usize = 20;
 
+/// Build a provider request ID that can be traced back to its durable batch job.
+/// Anthropic only reveals request custom IDs in results after a batch ends.
+fn batch_request_custom_id(job_key: &str, page_index: usize) -> String {
+    format!("{}-p{:05}", job_key, page_index)
+}
+
+/// Return only provider batches carrying an exact Clairity job-key match.
+/// Similar timestamps, models, and request counts are not sufficient evidence:
+/// guessing here could attach the wrong paid provider job to a durable payload.
+fn provider_batches_matching_job<'a>(
+    provider_batches: &'a [crate::llm::ProviderBatch],
+    job_key: &str,
+) -> Vec<&'a crate::llm::ProviderBatch> {
+    provider_batches
+        .iter()
+        .filter(|batch| {
+            batch.metadata.as_ref()
+                .and_then(|metadata| metadata.get("clairity_job_key"))
+                .and_then(serde_json::Value::as_str)
+                == Some(job_key)
+        })
+        .collect()
+}
+
+/// A provider batch is safe to attach only when exactly one candidate matches.
+/// The error carries the count so callers can distinguish missing from
+/// ambiguous correlation without ever selecting an arbitrary candidate.
+fn unique_provider_batch_id(ids: &[String]) -> Result<&str, usize> {
+    match ids {
+        [id] => Ok(id.as_str()),
+        _ => Err(ids.len()),
+    }
+}
+
+/// Anthropic's list/retrieve representations do not expose request custom
+/// IDs or caller metadata until a batch ends. Only ended batches have a
+/// results JSONL that can establish ownership; never use timestamps, request
+/// counts, or status alone to associate an in-progress batch with a job.
+fn anthropic_batches_with_results<'a>(
+    provider_batches: &'a [crate::llm::ProviderBatch],
+) -> impl Iterator<Item = &'a crate::llm::ProviderBatch> {
+    provider_batches.iter().filter(|batch| batch.status == "ended")
+}
+
+/// Match a completed Anthropic batch to a durable job using the request
+/// custom IDs embedded at submission. Require the exact job-key prefix and a
+/// numeric page suffix; approximate/prefix-only matches are not safe.
+fn anthropic_results_match_job(custom_ids: &[String], job_key: &str) -> bool {
+    let prefix = format!("{}-p", job_key);
+    custom_ids.iter().any(|custom_id| {
+        custom_id.strip_prefix(&prefix)
+            .map(|suffix| suffix.len() >= 5 && suffix.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or(false)
+    })
+}
+
+/// Return provider batches carrying a Clairity job key that has no durable
+/// MongoDB record. Only explicit provider metadata is considered; timestamps,
+/// models, and request counts are not safe identifiers.
+fn provider_batches_without_durable_job<'a>(
+    provider_batches: &'a [crate::llm::ProviderBatch],
+    durable_job_keys: &std::collections::HashSet<String>,
+) -> Vec<&'a crate::llm::ProviderBatch> {
+    provider_batches
+        .iter()
+        .filter(|batch| {
+            let key = batch.metadata.as_ref()
+                .and_then(|metadata| metadata.get("clairity_job_key"))
+                .and_then(serde_json::Value::as_str);
+            key.map(|key| !durable_job_keys.contains(key)).unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Recover provider-accepted submissions whose IDs were lost before MongoDB
+/// could be updated. OpenAI and Mistral expose batch metadata in list APIs;
+/// Anthropic's Messages Batches API does not expose caller metadata, so its
+/// ambiguous submissions remain safely quarantined rather than guessed.
+async fn reconcile_unresolved_batch_jobs(state: &SharedState, db: &Store) {
+    let Some(llm_config) = state.config.llm_index.as_ref().or(state.config.llm.as_ref()) else {
+        match db.load_unresolved_batch_job_keys().await {
+            Ok(keys) if !keys.is_empty() => tracing::warn!("{} unresolved LLM batch job(s) cannot be reconciled: no LLM backend configured", keys.len()),
+            Err(e) => tracing::error!("Failed to load unresolved LLM batch jobs: {}", e),
+            _ => {}
+        }
+        return;
+    };
+    let backend = match crate::llm::create_backend(llm_config).await {
+        Ok(backend) => backend,
+        Err(e) => {
+            tracing::warn!("Could not create LLM backend for batch reconciliation: {}", e);
+            return;
+        }
+    };
+    reconcile_unresolved_batch_jobs_with_backend(db, backend.as_ref(), |kind, message, detail| {
+        state.events.push(kind, message, detail);
+    }).await;
+}
+
+/// Reconcile durable submissions against a provider inventory. Kept separate
+/// from backend construction so tests can exercise provider acceptance followed
+/// by a lost local batch ID and startup recovery with a deterministic backend.
+async fn reconcile_unresolved_batch_jobs_with_backend<F>(
+    db: &Store,
+    backend: &dyn crate::llm::LlmBackend,
+    mut emit: F,
+)
+where
+    F: FnMut(&str, &str, Option<String>),
+{
+
+    let unresolved = match db.load_unresolved_batch_job_keys().await {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::error!("Failed to load unresolved LLM batch jobs: {}", e);
+            return;
+        }
+    };
+    // Provider inventory must run even when MongoDB has no unresolved
+    // submissions: otherwise a provider-side Clairity batch whose Mongo
+    // record was deleted is invisible unless some unrelated job is also
+    // stuck in "submitting".
+    let provider_batches = match backend.list_batches().await {
+        Ok(batches) => batches,
+        Err(e) => {
+            tracing::warn!("Could not list provider batches for reconciliation: {}", e);
+            return;
+        }
+    };
+
+    // Detect provider-side Clairity batches whose durable MongoDB record has
+    // disappeared. This is possible only for providers that return the
+    // caller-supplied correlation metadata (currently OpenAI and Mistral).
+    // Never infer ownership from approximate timestamps or request counts.
+    match db.load_all_batch_job_keys().await {
+        Ok(keys) => {
+            let durable_keys: std::collections::HashSet<String> = keys.into_iter().collect();
+            for batch in provider_batches_without_durable_job(&provider_batches, &durable_keys) {
+                let key = batch.metadata.as_ref()
+                    .and_then(|metadata| metadata.get("clairity_job_key"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                tracing::error!(
+                    "Provider batch {} references missing durable Clairity job {}",
+                    batch.id, key
+                );
+                emit(
+                    "(batch)",
+                    "provider batch missing MongoDB record",
+                    Some(format!("provider batch {} references missing job {}", batch.id, key)),
+                );
+            }
+        }
+        Err(e) => tracing::error!("Could not inventory durable batch jobs for orphan detection: {}", e),
+    }
+
+    // Anthropic does not expose custom IDs while a batch is processing, but
+    // completed batches expose them in the results JSONL. Cache each result
+    // inventory so multiple unresolved jobs don't download the same file.
+    let mut anthropic_result_ids: std::collections::HashMap<String, Option<Vec<String>>> =
+        std::collections::HashMap::new();
+
+    for job_key in unresolved {
+        let metadata_matches = provider_batches_matching_job(&provider_batches, &job_key);
+        let mut matching_batch_ids: Vec<String> =
+            metadata_matches.iter().map(|batch| batch.id.clone()).collect();
+        let mut result_inventory_incomplete = false;
+
+        if matching_batch_ids.is_empty()
+            && matches!(backend.backend_type(), crate::llm::BackendType::Anthropic)
+        {
+            for batch in anthropic_batches_with_results(&provider_batches) {
+                if !anthropic_result_ids.contains_key(&batch.id) {
+                    let ids = match backend.fetch_batch_results(&batch.id).await {
+                        Ok(results) => Some(results.into_iter().map(|result| result.custom_id).collect()),
+                        Err(e) => {
+                            tracing::warn!(
+                                "Could not inspect completed Anthropic batch {} during reconciliation: {}",
+                                batch.id, e
+                            );
+                            None
+                        }
+                    };
+                    anthropic_result_ids.insert(batch.id.clone(), ids);
+                }
+
+                match anthropic_result_ids.get(&batch.id) {
+                    Some(Some(ids)) if anthropic_results_match_job(ids, &job_key) => {
+                        matching_batch_ids.push(batch.id.clone());
+                    }
+                    Some(None) => result_inventory_incomplete = true,
+                    _ => {}
+                }
+            }
+        }
+
+        match unique_provider_batch_id(&matching_batch_ids) {
+            Ok(batch_id) => {
+                match db.mark_batch_job_submitted(&job_key, batch_id).await {
+                    Ok(()) => {
+                        tracing::warn!("Reconciled durable batch job {} to provider batch {}", job_key, batch_id);
+                        emit(
+                            "(batch)",
+                            "reconciled provider batch",
+                            Some(format!("{} -> {}", job_key, batch_id)),
+                        );
+                    }
+                    Err(e) => tracing::error!("Provider batch {} matched {}, but MongoDB update failed: {}", batch_id, job_key, e),
+                }
+            }
+            Err(0) => {
+                let reason = if result_inventory_incomplete {
+                    "One or more completed Anthropic result files could not be inspected; job remains quarantined and will be retried during the next reconciliation"
+                } else if matches!(backend.backend_type(), crate::llm::BackendType::Anthropic) {
+                    "No completed Anthropic batch result contains this job's exact request custom IDs; in-progress batches cannot yet be identified"
+                } else {
+                    "No provider batch exposes matching correlation metadata"
+                };
+                tracing::warn!("Durable batch job {} remains unresolved: {}", job_key, reason);
+                emit(
+                    "(batch)",
+                    "manual reconciliation required",
+                    Some(format!("{}: {}; will not resubmit automatically", job_key, reason)),
+                );
+            }
+            Err(match_count) => {
+                tracing::error!(
+                    "Durable batch job {} has {} provider matches; refusing ambiguous reconciliation",
+                    job_key,
+                    match_count
+                );
+                emit(
+                    "(batch)",
+                    "manual reconciliation required",
+                    Some(format!(
+                        "{}: {} provider matches; refusing ambiguous reconciliation",
+                        job_key,
+                        match_count
+                    )),
+                );
+            },
+        }
+    }
+}
+
+/// Restore durable provider batches before the HTTP server and background
+/// workers begin accepting new work. This is deliberately independent of
+/// CRAWLER_ENABLED: API-originated durable LLM jobs also need recovery when
+/// the crawler is disabled.
+pub async fn recover_durable_batch_jobs(state: &SharedState) {
+    let Some(db) = state.db.as_ref() else { return; };
+
+    reconcile_unresolved_batch_jobs(state, db).await;
+
+    match db.load_submitted_batch_jobs().await {
+        Ok(jobs) => {
+            let restored = jobs.len();
+            for (job_key, batch_id, pages, submitted_at, completed_page_indices) in jobs {
+                state.batch_queue.record_in_flight(crate::crawler::batch::InFlightBatch {
+                    job_key, batch_id, pages, completed_page_indices, submitted_at,
+                });
+            }
+            if restored > 0 {
+                tracing::info!("Restored {} submitted LLM batch job(s) from MongoDB", restored);
+                state.events.push("(batch)", "restored persisted batches", Some(format!("{} job(s)", restored)));
+            }
+        }
+        Err(e) => tracing::error!("Failed to restore persisted LLM batch jobs: {}", e),
+    }
+
+    match db.load_pending_batch_pages().await {
+        Ok(pages) => {
+            let restored = pages.len();
+            for page in pages {
+                state.crawl_queue.remove_urls(&[page.url.clone(), page.canonical_url.clone()]);
+                state.crawl_queue.mark_seen(&page.url);
+                state.crawl_queue.mark_seen(&page.canonical_url);
+                state.batch_queue.push(page);
+            }
+            if restored > 0 {
+                tracing::info!("Restored {} pending LLM batch page(s) from MongoDB", restored);
+                state.events.push("(batch)", "restored pending pages", Some(format!("{} page(s)", restored)));
+            }
+        }
+        Err(e) => tracing::error!("Failed to restore pending LLM batch pages: {}", e),
+    }
+}
+
 /// Run the crawler loop until the process exits. Also drains
 /// `state.verify_queue` (link-liveness checks from `/api/link-check`) on
-/// the same tick - so, notably, that queue only gets processed when the
-/// crawler bot itself is enabled and configured, same as everything else
-/// here.
+/// the same tick.
 ///
-/// No-op if `CRAWLER_ENABLED` is not set, or if no database is configured
-/// (there would be nowhere to store results).
+/// Durable batch recovery is performed during application startup, even
+/// when this crawler worker is disabled.
 pub async fn run(state: SharedState) {
     if !state.config.crawler.enabled {
         tracing::info!("Crawler bot disabled (CRAWLER_ENABLED not set)");
@@ -730,12 +1016,21 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
             "queued for batch",
             Some(format!("{} words", word_count)),
         );
+        if let Err(e) = db.save_pending_batch_page(&pending).await {
+            tracing::error!("Could not persist pending batch page {}: {}", canonical_url, e);
+            // Do not consider the page safely queued for LLM work when Mongo
+            // could not save it. Re-fetch it on a later crawl tick instead.
+            state.crawl_queue.force_seed(&[canonical_url.clone()], settings.max_queue_size, &settings.non_html_extensions);
+            state.crawl_queue.clear_seen(&canonical_url);
+            return Ok(());
+        }
         state.batch_queue.push(pending);
         return Ok(());
     }
 
     state.events.push(url.as_str(), "analyzing", None);
-    let (outcome, usage) = match pipeline::run_analysis(
+    let (outcome, usage) = match pipeline::run_analysis_with_store(
+        Some(db),
         llm_config,
         &cleaned_document,
         &analysis_config,
@@ -1127,7 +1422,7 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
             )
         };
         if let Some(pages) = to_submit {
-            submit_pending_batch(state, pages, &reason).await;
+            submit_pending_batch(state, db, pages, &reason).await;
         }
     }
 
@@ -1165,13 +1460,22 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
                         "batch ready",
                         Some(format!("{} ({} pages)", batch_id, batch.pages.len())),
                     );
-                    finish_completed_batch(state, db, backend.as_ref(), batch, &llm_config.model).await;
+                    if let Some(batch) = finish_completed_batch(state, db, backend.as_ref(), batch, &llm_config.model).await {
+                        // Keep both the durable record and the in-memory job so
+                        // a transient fetch/storage failure is retried next tick.
+                        state.batch_queue.record_in_flight(batch);
+                    }
                 }
             }
             Ok(crate::llm::BatchStatus::Pending) => {}
             Ok(crate::llm::BatchStatus::Failed(reason)) => {
                 tracing::warn!("Batch {} failed: {}", batch_id, reason);
                 for batch in state.batch_queue.take_matching(|b| b.batch_id == batch_id) {
+                    if let Err(e) = db.delete_batch_job(&batch.job_key).await {
+                        tracing::error!("Failed to delete failed batch record {}: {}", batch.job_key, e);
+                        state.batch_queue.record_in_flight(batch);
+                        continue;
+                    }
                     requeue_batch(state, batch.pages, &format!("batch job failed: {}", reason));
                 }
             }
@@ -1181,21 +1485,11 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
         }
     }
 
-    // A batch that's been outstanding too long gets its pages requeued for
-    // a normal crawl retry rather than waiting on it indefinitely.
-    for batch in state
-        .batch_queue
-        .take_matching(|b| chrono::Utc::now() - b.submitted_at > timeout)
-    {
-        requeue_batch(
-            state,
-            batch.pages,
-            &format!(
-                "in-flight batch job timed out after {}h (no result from LLM backend)",
-                settings.batch_timeout_hours
-            ),
-        );
-    }
+    // Do not expire/requeue provider-accepted jobs based on a local clock.
+    // A slow provider or a temporary polling outage is not proof that the
+    // remote job stopped. Deleting its durable record and resubmitting pages
+    // could create a second billable batch while the original is still running.
+    // Only a provider-reported terminal failure above is safe to requeue.
 }
 
 /// Submit one full/timed-out batch to the active LLM backend. `reason` is
@@ -1207,6 +1501,7 @@ async fn process_batches(state: &SharedState, db: &Store, settings: &crate::db::
 /// since nothing about the fetch/extraction step was at fault.
 async fn submit_pending_batch(
     state: &SharedState,
+    db: &Store,
     mut pages: Vec<crate::crawler::batch::PendingPage>,
     reason: &str,
 ) {
@@ -1229,16 +1524,34 @@ async fn submit_pending_batch(
     let mut seen = std::collections::HashSet::new();
     pages.retain(|p| seen.insert(p.canonical_url.clone()));
     
-    // Use unique IDs within this batch, independent of page URLs.
+    // The durable key is also embedded in each provider request's custom_id.
+    // OpenAI/Mistral expose batch metadata for live-job reconciliation, but
+    // Anthropic's batch listing omits metadata and request IDs. Anthropic does
+    // expose custom_ids in completed result files, so embedding the key lets
+    // us prove ownership of an ended batch without guessing from timestamps,
+    // model names, or request counts. Keep the ID within Anthropic's 64-char
+    // [a-zA-Z0-9_-] constraint.
+    let job_key = format!("batch-{}-{}", chrono::Utc::now().timestamp_millis(), rand::random::<u64>());
+    let submitted_at = chrono::Utc::now();
     let requests: Vec<crate::llm::BatchRequest> = pages
         .iter()
         .enumerate()
         .map(|(i, p)| crate::llm::BatchRequest {
-            custom_id: format!("page-{:05}", i),
+            custom_id: batch_request_custom_id(&job_key, i),
             prompt: p.prompt.clone(),
             cache_boundary: p.cache_boundary,
         })
         .collect();
+
+    // Persist the full request payload before the provider call. If the process
+    // dies after provider acceptance but before its ID is recorded, the
+    // `submitting` record is retained for reconciliation rather than silently
+    // dropping pages or blindly resubmitting a potentially billable batch.
+    if let Err(e) = db.save_batch_job(&job_key, &pages, submitted_at, "submitting").await {
+        tracing::error!("Could not durably record batch before submission: {}", e);
+        requeue_batch(state, pages, "could not persist batch job before submission");
+        return;
+    }
 
     state.events.push(
         "(batch)",
@@ -1246,22 +1559,47 @@ async fn submit_pending_batch(
         Some(format!("{} pages, {}", pages.len(), reason)),
     );
 
-    match backend.submit_batch(&requests).await {
+    let correlation_metadata = serde_json::json!({ "clairity_job_key": job_key });
+    match backend.submit_batch_with_metadata(&requests, &correlation_metadata).await {
         Ok(batch_id) => {
             state.events.push(
                 "(batch)",
                 "batch submitted",
                 Some(format!("{} ({} pages)", batch_id, pages.len())),
             );
+            if let Err(e) = db.mark_batch_job_submitted(&job_key, &batch_id).await {
+                // Keep the in-memory copy alive, but the Mongo record remains
+                // in "submitting" and will be flagged for manual reconciliation
+                // after a restart rather than risking a duplicate submission.
+                tracing::error!("Provider accepted batch {} but its ID could not be persisted: {}", batch_id, e);
+            }
             state.batch_queue.record_in_flight(crate::crawler::batch::InFlightBatch {
+                job_key,
                 batch_id,
                 pages,
-                submitted_at: chrono::Utc::now(),
+                completed_page_indices: Vec::new(),
+                submitted_at,
             });
         }
         Err(e) => {
-            tracing::warn!("Batch submission failed: {}", e);
-            requeue_batch(state, pages, &format!("batch submission failed: {}", e));
+            // A submit error is not proof that the provider rejected the job:
+            // the request may have been accepted and the response lost (or the
+            // client timed out). Keep the durable "submitting" record and do
+            // not requeue these pages, otherwise a retry can create a second
+            // billable provider job. Startup recovery deliberately leaves
+            // these records out of the pending queue until provider-side
+            // reconciliation can establish whether the submission exists.
+            tracing::error!(
+                "Batch submission outcome is ambiguous for durable job {} ({} pages): {}; retaining it for reconciliation",
+                job_key,
+                pages.len(),
+                e
+            );
+            state.events.push(
+                "(batch)",
+                "submission outcome ambiguous",
+                Some(format!("{} ({} pages); retained for reconciliation", job_key, pages.len())),
+            );
         }
     }
 }
@@ -1275,15 +1613,31 @@ async fn finish_completed_batch(
     state: &SharedState,
     db: &Store,
     backend: &dyn crate::llm::LlmBackend,
-    batch: crate::crawler::batch::InFlightBatch,
+    mut batch: crate::crawler::batch::InFlightBatch,
     model_name: &str,
-) {
-    let results = match backend.fetch_batch_results(&batch.batch_id).await {
-        Ok(r) => r,
+) -> Option<crate::crawler::batch::InFlightBatch> {
+    // Prefer the immutable MongoDB snapshot on every retry/restart. If the
+    // provider download succeeds, persist the entire response before touching
+    // any page so a later interruption never requires another result download.
+    let results = match db.load_batch_result_payload(&batch.job_key).await {
+        Ok(Some(results)) => results,
+        Ok(None) => {
+            let results = match backend.fetch_batch_results(&batch.batch_id).await {
+                Ok(results) => results,
+                Err(e) => {
+                    tracing::warn!("Failed to fetch results for batch {}: {}", batch.batch_id, e);
+                    return Some(batch);
+                }
+            };
+            if let Err(e) = db.save_batch_result_payload(&batch.job_key, &results).await {
+                tracing::error!("Fetched results for batch {} but could not persist them: {}", batch.batch_id, e);
+                return Some(batch);
+            }
+            results
+        }
         Err(e) => {
-            tracing::warn!("Failed to fetch results for batch {}: {}", batch.batch_id, e);
-            requeue_batch(state, batch.pages, &format!("failed to fetch batch results: {}", e));
-            return;
+            tracing::error!("Could not load persisted results for batch {}: {}", batch.batch_id, e);
+            return Some(batch);
         }
     };
     let mut by_custom_id: std::collections::HashMap<
@@ -1292,15 +1646,65 @@ async fn finish_completed_batch(
     > = results.into_iter().map(|r| (r.custom_id, (r.response, r.usage))).collect();
 
     let settings = db.load_settings().await.unwrap_or_default();
+    let mut finish_failed = false;
     for (i, page) in batch.pages.iter().enumerate() {
-        let custom_id = format!("page-{:05}", i);
-        let (outcome, usage) = by_custom_id.remove(&custom_id).unwrap_or_else(|| {
-            (Err("No result returned for this page in the batch".to_string()), None)
-        });
-        if let Err(e) = finish_page(state, db, &settings, page, model_name, outcome, usage).await {
-            tracing::warn!("Failed to finish batched page {}: {}", page.url, e);
+        if batch.completed_page_indices.contains(&i) {
+            continue;
+        }
+
+        // A crash can happen after the page upsert succeeds but before the
+        // checkpoint write. Detect that durable result and checkpoint it
+        // without repeating counters, semantic indexing, or the DB write.
+        match db.find_by_url(&page.canonical_url).await {
+            Ok(Some(stored)) if stored.reasoning_model.is_some() => {
+                tracing::info!("Batch page {} was already stored; checkpointing without reprocessing", page.canonical_url);
+            }
+            Ok(_) => {
+                let custom_id = batch_request_custom_id(&batch.job_key, i);
+                // Keep compatibility with batches submitted before durable job
+                // keys were embedded in custom IDs. Those jobs can survive a
+                // rolling deploy and still be restored from MongoDB.
+                let result = by_custom_id
+                    .remove(&custom_id)
+                    .or_else(|| by_custom_id.remove(&format!("page-{:05}", i)));
+                let (outcome, usage) = result.unwrap_or_else(|| {
+                    (Err("No result returned for this page in the batch".to_string()), None)
+                });
+                if let Err(e) = finish_page(state, db, &settings, page, model_name, outcome, usage).await {
+                    tracing::warn!("Failed to finish batched page {}: {}", page.url, e);
+                    finish_failed = true;
+                    continue;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Could not check whether batch page {} was already stored: {}", page.url, e);
+                finish_failed = true;
+                continue;
+            }
+        }
+
+        if let Err(e) = db.mark_batch_page_completed(&batch.job_key, i).await {
+            tracing::error!("Failed to checkpoint batch page {} ({}): {}", i, page.url, e);
+            finish_failed = true;
+        } else {
+            batch.completed_page_indices.push(i);
         }
     }
+    if finish_failed {
+        return Some(batch);
+    }
+    // Remove the durable pending copies before deleting the active batch
+    // record. If cleanup fails, retain the batch record so startup will not
+    // restore these pages as fresh pending work.
+    if let Err(e) = db.delete_pending_batch_pages(&batch.pages).await {
+        tracing::error!("Failed to clear pending copies for completed batch {}: {}", batch.job_key, e);
+        return Some(batch);
+    }
+    if let Err(e) = db.delete_batch_job(&batch.job_key).await {
+        tracing::error!("Failed to clear completed batch record {}: {}", batch.job_key, e);
+        return Some(batch);
+    }
+    None
 }
 
 /// Requeue every page in a batch that failed, timed out, or otherwise
@@ -1317,5 +1721,258 @@ fn requeue_batch(state: &SharedState, pages: Vec<crate::crawler::batch::PendingP
         state.events.push(page.url.as_str(), "deferred: batch retry", Some(reason.to_string()));
         page.queued_at = chrono::Utc::now();
         state.batch_queue.push(page);
+    }
+}
+
+#[cfg(test)]
+mod batch_reconciliation_tests {
+    use super::*;
+    use crate::llm::ProviderBatch;
+
+    fn provider_batch(id: &str, metadata: Option<serde_json::Value>) -> ProviderBatch {
+        ProviderBatch {
+            id: id.to_string(),
+            status: "in_progress".to_string(),
+            created_at: None,
+            model: None,
+            metadata,
+            request_counts: None,
+            total_requests: None,
+        }
+    }
+
+    #[test]
+    fn anthropic_custom_ids_encode_job_key_within_provider_constraints() {
+        let id = batch_request_custom_id("batch-1760000000000-18446744073709551615", 7);
+        assert_eq!(id, "batch-1760000000000-18446744073709551615-p00007");
+        assert!(id.len() <= 64);
+        assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    }
+
+    #[test]
+    fn anthropic_in_progress_batches_are_not_candidates_without_correlation_data() {
+        let mut in_progress = provider_batch("still-running", None);
+        in_progress.created_at = Some(1_760_000_000);
+        in_progress.request_counts = Some(serde_json::json!({
+            "processing": 3,
+            "succeeded": 0,
+            "errored": 0,
+            "canceled": 0,
+            "expired": 0
+        }));
+        in_progress.total_requests = Some(3);
+
+        let mut ended = provider_batch("finished", None);
+        ended.status = "ended".to_string();
+        let batches = vec![in_progress, ended];
+
+        let candidates: Vec<_> = anthropic_batches_with_results(&batches).collect();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, "finished");
+        // The in-progress batch's timestamp and counts are deliberately
+        // irrelevant: neither is a reliable ownership/correlation signal.
+    }
+
+    #[test]
+    fn anthropic_completed_results_match_exact_durable_job_custom_ids() {
+        let ids = vec![
+            "batch-123-456-p00000".to_string(),
+            "batch-123-456-p00001".to_string(),
+        ];
+        assert!(anthropic_results_match_job(&ids, "batch-123-456"));
+        assert!(!anthropic_results_match_job(&ids, "batch-123"));
+        assert!(!anthropic_results_match_job(&ids, "batch-123-45"));
+    }
+
+    #[test]
+    fn anthropic_custom_id_match_rejects_malformed_page_suffixes() {
+        let ids = vec![
+            "batch-123-456-pabcde".to_string(),
+            "batch-123-456-p0000".to_string(),
+            "batch-123-456-p00005-extra".to_string(),
+        ];
+        assert!(!anthropic_results_match_job(&ids, "batch-123-456"));
+    }
+
+    #[test]
+    fn reconciliation_requires_an_exact_job_key_match() {
+        let batches = vec![
+            provider_batch("match", Some(serde_json::json!({"clairity_job_key": "job-1"}))),
+            provider_batch("other", Some(serde_json::json!({"clairity_job_key": "job-2"}))),
+        ];
+
+        let matches = provider_batches_matching_job(&batches, "job-1");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, "match");
+    }
+
+    #[test]
+    fn provider_batches_without_metadata_are_not_guessed() {
+        // Anthropic's batch listing currently returns no correlation metadata.
+        // Even a single listed batch is not proof that it belongs to this job.
+        let batches = vec![provider_batch("anthropic-batch", None)];
+
+        assert!(provider_batches_matching_job(&batches, "job-1").is_empty());
+    }
+
+    #[test]
+    fn provider_batches_with_unknown_durable_keys_are_reported_as_orphans() {
+        let batches = vec![
+            provider_batch("known", Some(serde_json::json!({"clairity_job_key": "job-1"}))),
+            provider_batch("orphan", Some(serde_json::json!({"clairity_job_key": "job-gone"}))),
+            provider_batch("external", Some(serde_json::json!({"external_tag": "other"}))),
+            provider_batch("unmarked", None),
+        ];
+        let durable = std::collections::HashSet::from(["job-1".to_string()]);
+        let orphans = provider_batches_without_durable_job(&batches, &durable);
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].id, "orphan");
+    }
+
+    #[test]
+    fn duplicate_exact_matches_remain_ambiguous() {
+        let metadata = Some(serde_json::json!({"clairity_job_key": "job-1"}));
+        let batches = vec![
+            provider_batch("first", metadata.clone()),
+            provider_batch("second", metadata),
+        ];
+
+        assert_eq!(provider_batches_matching_job(&batches, "job-1").len(), 2);
+    }
+
+
+    struct AcceptedBatchBackend {
+        batches: std::sync::Mutex<Vec<ProviderBatch>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::LlmBackend for AcceptedBatchBackend {
+        async fn analyze(
+            &self,
+            _prompt: &str,
+            _document: &crate::models::Document,
+            _config: &crate::models::AnalysisConfig,
+            _cache_boundary: Option<usize>,
+        ) -> Result<crate::llm::AnalyzeResult, crate::llm::error::LlmError> {
+            Err(crate::llm::error::LlmError::UnsupportedBackend("unused in recovery test".into()))
+        }
+
+        fn backend_type(&self) -> crate::llm::BackendType {
+            crate::llm::BackendType::OpenAI
+        }
+
+        fn model(&self) -> &str {
+            "test-model"
+        }
+
+        async fn submit_batch(
+            &self,
+            _requests: &[crate::llm::BatchRequest],
+        ) -> Result<String, crate::llm::error::LlmError> {
+            Ok("provider-accepted-before-crash".to_string())
+        }
+
+        async fn submit_batch_with_metadata(
+            &self,
+            _requests: &[crate::llm::BatchRequest],
+            metadata: &serde_json::Value,
+        ) -> Result<String, crate::llm::error::LlmError> {
+            let id = self.submit_batch(&[]).await?;
+            self.batches.lock().unwrap().push(provider_batch(&id, Some(metadata.clone())));
+            Ok(id)
+        }
+
+        async fn list_batches(&self) -> Result<Vec<ProviderBatch>, crate::llm::error::LlmError> {
+            Ok(self.batches.lock().unwrap().clone())
+        }
+    }
+
+    /// End-to-end recovery regression: MongoDB has the durable submitting
+    /// record, the mock provider accepted and exposes the exact metadata, but
+    /// the process "crashes" before persisting the returned provider ID.
+    /// Calling the same reconciliation helper used by startup must attach that
+    /// exact ID and make the job available to normal submitted-job restoration.
+    #[tokio::test]
+    async fn startup_reconciles_provider_acceptance_after_local_id_write_was_lost() {
+        let Ok(uri) = std::env::var("CLAIRITY_TEST_MONGODB_URI") else {
+            eprintln!("skipping integrated batch recovery test: CLAIRITY_TEST_MONGODB_URI is not set");
+            return;
+        };
+        let database = std::env::var("CLAIRITY_TEST_MONGODB_DATABASE")
+            .unwrap_or_else(|_| "clairity_recovery_tests".to_string());
+        let store = crate::db::Store::connect(&crate::config::DbConfig { uri, database }).await
+            .expect("connect test MongoDB");
+
+        let job_key = format!("integrated-recovery-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default());
+        let page = crate::crawler::batch::PendingPage {
+            url: "https://example.test/integrated-recovery".to_string(),
+            canonical_url: "https://example.test/integrated-recovery".to_string(),
+            internal_links: Vec::new(),
+            external_links: Vec::new(),
+            word_count: 21,
+            prompt: "durable recovery test prompt".to_string(),
+            cache_boundary: None,
+            queued_at: chrono::Utc::now(),
+        };
+        store.save_batch_job(&job_key, &[page], chrono::Utc::now(), "submitting").await
+            .expect("persist durable submitting record");
+
+        let provider = AcceptedBatchBackend { batches: std::sync::Mutex::new(Vec::new()) };
+        let metadata = serde_json::json!({"clairity_job_key": job_key});
+        let accepted_id = crate::llm::LlmBackend::submit_batch_with_metadata(
+            &provider,
+            &[],
+            &metadata,
+        ).await.expect("provider accepts batch");
+
+        // Deliberately omit mark_batch_job_submitted here: this is the crash
+        // window between provider acceptance and local MongoDB acknowledgement.
+        assert!(store.load_unresolved_batch_job_keys().await.unwrap().contains(&job_key));
+        let events = std::sync::Mutex::new(Vec::<(String, String, Option<String>)>::new());
+        reconcile_unresolved_batch_jobs_with_backend(&store, &provider, |kind, message, detail| {
+            events.lock().unwrap().push((kind.to_string(), message.to_string(), detail));
+        }).await;
+
+        assert!(!store.load_unresolved_batch_job_keys().await.unwrap().contains(&job_key));
+        let restored = store.load_submitted_batch_jobs().await.unwrap();
+        let recovered = restored.iter().find(|(key, ..)| key == &job_key)
+            .expect("startup reconciliation restores submitted job");
+        assert_eq!(recovered.1, accepted_id);
+        assert!(events.lock().unwrap().iter().any(|(_, message, _)| message == "reconciled provider batch"));
+ 
+        // The isolated, uniquely keyed test record is harmless in the
+        // disposable integration-test database and avoids exposing a
+        // production delete API solely for test cleanup.
+    }
+
+    #[test]
+    fn missing_and_ambiguous_provider_correlation_never_selects_a_batch() {
+        let missing: Vec<String> = Vec::new();
+        assert_eq!(unique_provider_batch_id(&missing), Err(0));
+
+        let ambiguous = vec!["batch-a".to_string(), "batch-b".to_string()];
+        assert_eq!(unique_provider_batch_id(&ambiguous), Err(2));
+
+        let exact = vec!["batch-exact".to_string()];
+        assert_eq!(unique_provider_batch_id(&exact), Ok("batch-exact"));
+    }
+
+    #[test]
+    fn restart_inventory_finds_only_the_exact_provider_accepted_job() {
+        // Simulates the provider having accepted the request just before the
+        // process died: on restart, only provider-visible correlation metadata
+        // can recover the lost batch ID.
+        let batches = vec![
+            provider_batch("accepted-for-this-job", Some(serde_json::json!({
+                "clairity_job_key": "durable-job-42"
+            }))),
+            provider_batch("another-clairity-job", Some(serde_json::json!({
+                "clairity_job_key": "durable-job-420"
+            }))),
+            provider_batch("unrelated", None),
+        ];
+        let matches: Vec<String> = provider_batches_matching_job(&batches, "durable-job-42")
+            .iter().map(|batch| batch.id.clone()).collect();
+        assert_eq!(unique_provider_batch_id(&matches), Ok("accepted-for-this-job"));
     }
 }

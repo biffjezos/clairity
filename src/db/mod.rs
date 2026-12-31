@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use crate::admin::RequestStatsSnapshot;
 use crate::config::DbConfig;
 use crate::models::DocumentAnalysis;
+use crate::crawler::batch::PendingPage;
 
 /// A page stored in the index: source URL plus its structured analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +240,87 @@ pub struct ExcludedPattern {
     pub created_at: DateTime<Utc>,
 }
 
+/// Durable MongoDB representation of one provider batch job.
+///
+/// The collection remains document-backed so older records can be read
+/// compatibly, but this struct defines the persisted schema for new records.
+/// Timestamps are Unix milliseconds to keep the record independent of local
+/// timezone configuration. Missing fields default when reading older records.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DurableBatchJob {
+    #[serde(rename = "_id")]
+    pub job_key: String,
+    pub status: String,
+    #[serde(default)]
+    pub pages: Vec<PendingPage>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub submitted_at_ms: i64,
+    #[serde(default)]
+    pub completed_page_indices: Vec<i64>,
+    /// Provider result payload downloaded from the backend and persisted before page processing.
+    #[serde(default)]
+    pub result_payload: Option<Vec<crate::llm::BatchResult>>,
+    #[serde(default)]
+    pub result_fetched_at_ms: Option<i64>,
+    #[serde(default)]
+    pub schema_version: i32,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+/// Durable record for one non-batch LLM request. The request and eventual
+/// result are stored as BSON documents so the DB layer does not depend on
+/// provider-specific request/response types.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DurableLlmJob {
+    #[serde(rename = "_id")]
+    pub job_id: String,
+    pub status: String,
+    pub provider: String,
+    #[serde(default)]
+    pub execution_owner: Option<String>,
+    /// Stable Clairity-generated correlation/idempotency key, committed before dispatch.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    /// Provider completion/message ID, persisted as soon as the response arrives.
+    #[serde(default)]
+    pub provider_request_id: Option<String>,
+    /// Provider batch ID for durable Anthropic/Mistral single-request dispatch.
+    #[serde(default)]
+    pub provider_batch_id: Option<String>,
+    /// Last authoritative/inconclusive provider reconciliation classification.
+    #[serde(default)]
+    pub reconciliation_outcome: Option<String>,
+    #[serde(default)]
+    pub reconciliation_checked_at_ms: Option<i64>,
+    /// Explicit human resolution for jobs whose provider outcome cannot be established.
+    #[serde(default)]
+    pub operator_resolution: Option<String>,
+    #[serde(default)]
+    pub operator_resolved_at_ms: Option<i64>,
+    #[serde(default)]
+    pub operator_resolved_by: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub request: mongodb::bson::Document,
+    #[serde(default)]
+    pub result: Option<mongodb::bson::Document>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub completed_at_ms: Option<i64>,
+    #[serde(default)]
+    pub schema_version: i32,
+}
+
 /// MongoDB-backed store for indexed pages.
 #[derive(Clone)]
 pub struct Store {
@@ -248,6 +330,13 @@ pub struct Store {
     /// `pages`/`excluded_patterns` - currently just the persisted request
     /// counters (see `load_stats`/`save_stats`).
     meta: Collection<mongodb::bson::Document>,
+    /// Durable single-request LLM jobs, separate from provider batch jobs.
+    llm_jobs: Collection<mongodb::bson::Document>,
+    /// Durable provider batch jobs. These survive process restarts so the crawler
+    /// can resume polling and processing results after a Railway redeploy.
+    batch_jobs: Collection<mongodb::bson::Document>,
+    /// Pages buffered for a future batch submission, persisted individually.
+    batch_pending: Collection<mongodb::bson::Document>,
 }
 
 /// `_id` of the persisted request-counters document in the `meta` collection.
@@ -1356,15 +1445,707 @@ impl Store {
         let excluded_patterns: Collection<ExcludedPattern> =
             database.collection("excluded_patterns");
         let meta: Collection<mongodb::bson::Document> = database.collection("meta");
+        let llm_jobs: Collection<mongodb::bson::Document> = database.collection("llm_jobs");
+        let batch_jobs: Collection<mongodb::bson::Document> = database.collection("llm_batch_jobs");
+        let batch_pending: Collection<mongodb::bson::Document> = database.collection("llm_batch_pending");
 
         let store = Self {
             pages,
             excluded_patterns,
             meta,
+            llm_jobs,
+            batch_jobs,
+            batch_pending,
         };
         store.ensure_indexes().await?;
         store.backfill_untitled_status().await;
         Ok(store)
+    }
+
+    /// Insert a single-request LLM job before calling the provider. Repeating
+    /// the same ID is idempotent only when the original request is identical.
+    pub async fn save_llm_job(
+        &self,
+        job_id: &str,
+        provider: &str,
+        model: Option<&str>,
+        idempotency_key: &str,
+        request: &mongodb::bson::Document,
+    ) -> Result<(), String> {
+        if job_id.trim().is_empty() || provider.trim().is_empty() || idempotency_key.trim().is_empty() {
+            return Err("Cannot persist an LLM job without job ID, provider, and stable idempotency key".to_string());
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        self.llm_jobs.update_one(
+            doc! { "_id": job_id },
+            doc! { "$setOnInsert": {
+                "status": "queued",
+                "provider": provider,
+                "model": model,
+                "idempotency_key": idempotency_key,
+                "provider_request_id": mongodb::bson::Bson::Null,
+                "request": request.clone(),
+                "result": mongodb::bson::Bson::Null,
+                "error": mongodb::bson::Bson::Null,
+                "created_at_ms": now_ms,
+                "updated_at_ms": now_ms,
+                "completed_at_ms": mongodb::bson::Bson::Null,
+                "schema_version": 1_i32,
+            }},
+        ).upsert(true).await
+          .map_err(|e| format!("Failed to persist LLM job {}: {}", job_id, e))?;
+
+        let stored = self.llm_jobs.find_one(doc! { "_id": job_id }).await
+            .map_err(|e| format!("Failed to verify LLM job {}: {}", job_id, e))?
+            .ok_or_else(|| format!("LLM job {} disappeared after upsert", job_id))?;
+        let durable: DurableLlmJob = mongodb::bson::from_document(stored)
+            .map_err(|e| format!("Persisted LLM job {} is invalid: {}", job_id, e))?;
+        if durable.provider != provider
+            || durable.model.as_deref() != model
+            || durable.idempotency_key.as_deref() != Some(idempotency_key)
+            || durable.request != *request
+        {
+            return Err(format!("Durable LLM job key collision: {} identifies a different request or idempotency key", job_id));
+        }
+        Ok(())
+    }
+
+    /// Mark a single request as actively executing. Idempotent for a job
+    /// already in this state; terminal states cannot be reopened accidentally.
+    pub async fn mark_llm_job_running(&self, job_id: &str, execution_owner: &str) -> Result<(), String> {
+        let result = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": "queued" },
+            doc! { "$set": { "status": "running", "execution_owner": execution_owner, "updated_at_ms": Utc::now().timestamp_millis() } },
+        ).await.map_err(|e| format!("Failed to start LLM job {}: {}", job_id, e))?;
+        if result.matched_count == 0 {
+            let existing = self.llm_jobs.find_one(doc! { "_id": job_id }).await
+                .map_err(|e| format!("Failed to verify LLM job {}: {}", job_id, e))?;
+            if existing.as_ref().and_then(|d| d.get_str("status").ok()) == Some("running") {
+                return Ok(());
+            }
+            return Err(format!("LLM job {} is missing or is not queued", job_id));
+        }
+        Ok(())
+    }
+
+    /// Atomically claim a queued single-request job for exactly one recovery
+    /// worker. Unlike mark_llm_job_running, this deliberately does not treat an
+    /// already-running record as success: that would let two workers submit it.
+    pub async fn claim_queued_llm_job(&self, job_id: &str, execution_owner: &str) -> Result<bool, String> {
+        let result = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": "queued" },
+            doc! { "$set": { "status": "running", "execution_owner": execution_owner,
+                "updated_at_ms": Utc::now().timestamp_millis() } },
+        ).await.map_err(|e| format!("Failed to claim queued LLM job {}: {}", job_id, e))?;
+        Ok(result.modified_count == 1)
+    }
+
+    /// Persist the provider's completion/message ID immediately after a successful
+    /// synchronous response and before parsing or completing the durable job.
+    /// The ID is immutable: retries may confirm the same value but cannot replace it.
+    pub async fn record_llm_provider_request_id(
+        &self,
+        job_id: &str,
+        provider_request_id: &str,
+    ) -> Result<(), String> {
+        if provider_request_id.trim().is_empty() {
+            return Err("Cannot persist an empty provider request ID".to_string());
+        }
+        let update = self.llm_jobs.update_one(
+            doc! {
+                "_id": job_id,
+                "status": "running",
+                "$or": [
+                    { "provider_request_id": { "$exists": false } },
+                    { "provider_request_id": mongodb::bson::Bson::Null },
+                    { "provider_request_id": provider_request_id },
+                ],
+            },
+            doc! { "$set": {
+                "provider_request_id": provider_request_id,
+                "updated_at_ms": Utc::now().timestamp_millis(),
+            }},
+        ).await.map_err(|e| format!("Failed to persist provider request ID for {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!(
+                "Cannot persist provider request ID for {}: job is missing, not running, or already has a different provider ID",
+                job_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// Preserve a submitted batch as ambiguous when polling/result retrieval
+    /// is interrupted. A provider may still be processing or may have completed;
+    /// never turn that state into a failed job that can be blindly resubmitted.
+    pub async fn mark_llm_job_ambiguous(&self, job_id: &str, reason: &str) -> Result<(), String> {
+        let update = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": "running" },
+            doc! { "$set": {
+                "status": "ambiguous",
+                "error": reason,
+                "reconciliation_outcome": "still_unknown",
+                "updated_at_ms": Utc::now().timestamp_millis(),
+            }},
+        ).await.map_err(|e| format!("Failed to preserve ambiguous LLM job {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!("Cannot mark LLM job {} ambiguous: it is not running", job_id));
+        }
+        Ok(())
+    }
+
+    /// Persist the provider batch ID before polling. The ID is immutable so a
+    /// retry/reconciliation cannot silently switch a durable job to another batch.
+    pub async fn record_llm_provider_batch_id(
+        &self,
+        job_id: &str,
+        batch_id: &str,
+    ) -> Result<(), String> {
+        if batch_id.trim().is_empty() {
+            return Err("Cannot persist an empty provider batch ID".to_string());
+        }
+        let update = self.llm_jobs.update_one(
+            doc! {
+                "_id": job_id,
+                "status": { "$in": ["running", "ambiguous"] },
+                "$or": [
+                    { "provider_batch_id": { "$exists": false } },
+                    { "provider_batch_id": mongodb::bson::Bson::Null },
+                    { "provider_batch_id": batch_id },
+                ],
+            },
+            doc! { "$set": {
+                "provider_batch_id": batch_id,
+                "updated_at_ms": Utc::now().timestamp_millis(),
+            }},
+        ).await.map_err(|e| format!("Failed to persist provider batch ID for {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!(
+                "Cannot persist provider batch ID for {}: job is missing, not active, or already has a different batch ID",
+                job_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// Store the provider result before returning it to the caller.
+    pub async fn complete_llm_job(&self, job_id: &str, result_doc: &mongodb::bson::Document) -> Result<(), String> {
+        let now_ms = Utc::now().timestamp_millis();
+        let update = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": { "$in": ["queued", "running"] } },
+            doc! { "$set": { "status": "completed", "result": result_doc.clone(), "error": mongodb::bson::Bson::Null,
+                "updated_at_ms": now_ms, "completed_at_ms": now_ms } },
+        ).await.map_err(|e| format!("Failed to persist result for LLM job {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            let existing = self.llm_jobs.find_one(doc! { "_id": job_id }).await
+                .map_err(|e| format!("Failed to verify completed LLM job {}: {}", job_id, e))?;
+            if existing.as_ref().and_then(|d| d.get_str("status").ok()) == Some("completed")
+                && existing.as_ref().and_then(|d| d.get_document("result").ok()) == Some(result_doc) {
+                return Ok(());
+            }
+            return Err(format!("LLM job {} is missing, terminal, or has a conflicting result", job_id));
+        }
+        Ok(())
+    }
+
+    /// Record a terminal request error without deleting the original request.
+    pub async fn fail_llm_job(&self, job_id: &str, error: &str) -> Result<(), String> {
+        let now_ms = Utc::now().timestamp_millis();
+        let update = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": { "$in": ["queued", "running"] } },
+            doc! { "$set": { "status": "failed", "error": error, "updated_at_ms": now_ms, "completed_at_ms": now_ms } },
+        ).await.map_err(|e| format!("Failed to persist failure for LLM job {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!("LLM job {} is missing or already terminal", job_id));
+        }
+        Ok(())
+    }
+
+    /// Reconcile single-request jobs left non-terminal by a process restart.
+    /// A queued job is known not to have entered provider execution and remains
+    /// safe for a future retry. A running job is ambiguous: the provider may
+    /// have accepted/completed it before the process died, so never resubmit it
+    /// automatically (that could duplicate a billable request).
+    pub async fn recover_interrupted_llm_jobs(&self, current_owner: &str) -> Result<Vec<DurableLlmJob>, String> {
+        let now_ms = Utc::now().timestamp_millis();
+        self.llm_jobs.update_many(
+            doc! { "status": "running", "execution_owner": { "$ne": current_owner } },
+            doc! { "$set": {
+                "status": "ambiguous",
+                "error": "Process restarted while provider execution was in progress; provider outcome is unknown and automatic retry is unsafe",
+                "updated_at_ms": now_ms,
+            } },
+        ).await.map_err(|e| format!("Failed to classify interrupted LLM jobs: {}", e))?;
+
+        let mut cursor = self.llm_jobs.find(doc! { "status": { "$in": ["queued", "ambiguous"] } }).await
+            .map_err(|e| format!("Failed to load recovered LLM jobs: {}", e))?;
+        let mut jobs = Vec::new();
+        while let Some(document) = cursor.try_next().await
+            .map_err(|e| format!("Failed to read recovered LLM jobs: {}", e))? {
+            jobs.push(mongodb::bson::from_document(document)
+                .map_err(|e| format!("Invalid recovered LLM job: {}", e))?);
+        }
+        Ok(jobs)
+    }
+
+    /// Record a reconciliation observation without making an ambiguous job
+    /// eligible for dispatch. Unknown and Pending remain ambiguous.
+    pub async fn record_llm_reconciliation_outcome(
+        &self,
+        job_id: &str,
+        outcome: &str,
+    ) -> Result<(), String> {
+        if !matches!(outcome, "pending" | "still_unknown") {
+            return Err(format!("Invalid non-terminal reconciliation outcome: {}", outcome));
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let update = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": "ambiguous" },
+            doc! { "$set": {
+                "reconciliation_outcome": outcome,
+                "reconciliation_checked_at_ms": now_ms,
+                "updated_at_ms": now_ms,
+            }},
+        ).await.map_err(|e| format!("Failed to record reconciliation outcome for {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!("Ambiguous LLM job {} changed state during reconciliation", job_id));
+        }
+        Ok(())
+    }
+
+    /// Only authoritative provider evidence that a request was not accepted
+    /// may move it back to queued, where the normal single-claim retry path
+    /// can safely dispatch it.
+    pub async fn mark_ambiguous_llm_job_not_accepted(&self, job_id: &str) -> Result<(), String> {
+        let now_ms = Utc::now().timestamp_millis();
+        let update = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": "ambiguous" },
+            doc! { "$set": {
+                "status": "queued",
+                "reconciliation_outcome": "not_accepted",
+                "reconciliation_checked_at_ms": now_ms,
+                "error": "Provider reconciliation established that the original request was not accepted",
+                "updated_at_ms": now_ms,
+            }},
+        ).await.map_err(|e| format!("Failed to record not-accepted outcome for {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!("Ambiguous LLM job {} changed state during reconciliation", job_id));
+        }
+        Ok(())
+    }
+
+    /// Persist a provider-retrieved original response for an ambiguous job.
+    /// This path never re-dispatches the request.
+    pub async fn complete_reconciled_llm_job(
+        &self,
+        job_id: &str,
+        result_doc: &mongodb::bson::Document,
+    ) -> Result<(), String> {
+        let now_ms = Utc::now().timestamp_millis();
+        let update = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": "ambiguous" },
+            doc! { "$set": {
+                "status": "completed",
+                "result": result_doc.clone(),
+                "error": mongodb::bson::Bson::Null,
+                "reconciliation_outcome": "completed",
+                "reconciliation_checked_at_ms": now_ms,
+                "updated_at_ms": now_ms,
+                "completed_at_ms": now_ms,
+            }},
+        ).await.map_err(|e| format!("Failed to persist reconciled result for {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!("Ambiguous LLM job {} changed state during reconciliation", job_id));
+        }
+        Ok(())
+    }
+
+    /// Resolve an ambiguous job through an explicit administrator decision.
+    /// "retry" requires an explicit duplicate-billing acknowledgement and returns
+    /// the job to the normal exclusive-claim queue. "dismiss" closes the record
+    /// as operator-resolved-unknown without pretending that the provider completed it.
+    pub async fn resolve_ambiguous_llm_job_by_operator(
+        &self,
+        job_id: &str,
+        decision: &str,
+        duplicate_billing_acknowledged: bool,
+    ) -> Result<(), String> {
+        if !matches!(decision, "retry" | "dismiss") {
+            return Err("Operator decision must be 'retry' or 'dismiss'".to_string());
+        }
+        if decision == "retry" && !duplicate_billing_acknowledged {
+            return Err("Retry requires explicit acknowledgement that duplicate provider billing is possible".to_string());
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let (status, resolution, error) = if decision == "retry" {
+            ("queued", "operator_authorized_retry", "Administrator authorized retry; original provider outcome remains unknown")
+        } else {
+            ("operator_resolved_unknown", "operator_dismissed_unknown", "Administrator closed unresolved job without asserting provider completion")
+        };
+        let update = self.llm_jobs.update_one(
+            doc! { "_id": job_id, "status": "ambiguous" },
+            doc! { "$set": {
+                "status": status,
+                "operator_resolution": resolution,
+                "operator_resolved_at_ms": now_ms,
+                "operator_resolved_by": "admin",
+                "reconciliation_outcome": resolution,
+                "reconciliation_checked_at_ms": now_ms,
+                "error": error,
+                "updated_at_ms": now_ms,
+            }},
+        ).await.map_err(|e| format!("Failed to resolve ambiguous LLM job {}: {}", job_id, e))?;
+        if update.matched_count == 0 {
+            return Err(format!("LLM job {} is not ambiguous or was already resolved", job_id));
+        }
+        Ok(())
+    }
+
+    /// Return all single-request jobs which did not reach a terminal state.
+    pub async fn load_unresolved_llm_jobs(&self) -> Result<Vec<DurableLlmJob>, String> {
+        let mut cursor = self.llm_jobs.find(doc! { "status": { "$in": ["queued", "running", "ambiguous"] } }).await
+            .map_err(|e| format!("Failed to query unresolved LLM jobs: {}", e))?;
+        let mut jobs = Vec::new();
+        while let Some(document) = cursor.try_next().await
+            .map_err(|e| format!("Failed to read unresolved LLM jobs: {}", e))? {
+            jobs.push(mongodb::bson::from_document(document)
+                .map_err(|e| format!("Invalid durable LLM job: {}", e))?);
+        }
+        Ok(jobs)
+    }
+
+    /// Persist one fully-preprocessed page waiting for batch submission.
+    /// Canonical URL is the stable key, so duplicate crawls replace one item.
+    pub async fn save_pending_batch_page(&self, page: &PendingPage) -> Result<(), String> {
+        let canonical_url = page.canonical_url.clone();
+        let page = mongodb::bson::to_bson(page)
+            .map_err(|e| format!("Failed to serialize pending batch page: {}", e))?;
+        self.batch_pending
+            .update_one(
+                doc! { "_id": canonical_url },
+                doc! { "$set": { "page": page } },
+            )
+            .upsert(true)
+            .await
+            .map_err(|e| format!("Failed to persist pending batch page: {}", e))?;
+        Ok(())
+    }
+
+    /// Restore buffered pages, excluding any already represented by a durable
+    /// submitting/submitted batch record. This makes the handoff safe if the
+    /// process died after writing the batch record but before cleanup.
+    pub async fn load_pending_batch_pages(&self) -> Result<Vec<PendingPage>, String> {
+        let mut active = self.batch_jobs
+            .find(doc! { "status": { "$in": ["submitting", "submitted"] } })
+            .await
+            .map_err(|e| format!("Failed to query active LLM batches: {}", e))?;
+        let mut active_urls = HashSet::new();
+        while let Some(document) = active.try_next().await
+            .map_err(|e| format!("Failed to read active LLM batches: {}", e))? {
+            if let Some(value) = document.get("pages").cloned() {
+                let pages: Vec<PendingPage> = mongodb::bson::from_bson(value)
+                    .map_err(|e| format!("Failed to deserialize active batch pages: {}", e))?;
+                active_urls.extend(pages.into_iter().map(|p| p.canonical_url));
+            }
+        }
+
+        let mut cursor = self.batch_pending.find(doc! {}).await
+            .map_err(|e| format!("Failed to query pending LLM batch pages: {}", e))?;
+        let mut pages = Vec::new();
+        while let Some(document) = cursor.try_next().await
+            .map_err(|e| format!("Failed to read pending LLM batch pages: {}", e))? {
+            let Some(value) = document.get("page").cloned() else { continue; };
+            let page: PendingPage = mongodb::bson::from_bson(value)
+                .map_err(|e| format!("Failed to deserialize a pending LLM batch page: {}", e))?;
+            if !active_urls.contains(&page.canonical_url) {
+                pages.push(page);
+            }
+        }
+        Ok(pages)
+    }
+
+    /// Delete pending-buffer copies only after their corresponding batch has
+    /// completed successfully. The active batch record remains the recovery
+    /// source until this cleanup succeeds.
+    pub async fn delete_pending_batch_pages(&self, pages: &[PendingPage]) -> Result<(), String> {
+        let urls: Vec<String> = pages.iter().map(|p| p.canonical_url.clone()).collect();
+        if urls.is_empty() { return Ok(()); }
+        self.batch_pending
+            .delete_many(doc! { "_id": { "$in": urls } })
+            .await
+            .map_err(|e| format!("Failed to delete completed pending batch pages: {}", e))?;
+        Ok(())
+    }
+
+    /// Persist the complete payload for a provider batch before submitting it.
+    /// The initial `submitting` state deliberately records the pages before the
+    /// external side effect, so a crash cannot silently discard the work.
+    pub async fn save_batch_job(
+        &self,
+        job_key: &str,
+        pages: &[PendingPage],
+        submitted_at: DateTime<Utc>,
+        status: &str,
+    ) -> Result<(), String> {
+        if job_key.trim().is_empty() {
+            return Err("Cannot persist an LLM batch without a job key".to_string());
+        }
+        if pages.is_empty() {
+            return Err(format!("Cannot persist empty LLM batch {}", job_key));
+        }
+        if status != "submitting" {
+            return Err(format!(
+                "A new durable LLM batch must start in 'submitting' state, got '{}'",
+                status
+            ));
+        }
+
+        let mut page_urls = HashSet::with_capacity(pages.len());
+        for page in pages {
+            if page.canonical_url.trim().is_empty() {
+                return Err(format!("LLM batch {} contains a page without a canonical URL", job_key));
+            }
+            if !page_urls.insert(page.canonical_url.as_str()) {
+                return Err(format!(
+                    "LLM batch {} contains duplicate canonical URL {}",
+                    job_key, page.canonical_url
+                ));
+            }
+        }
+
+        let now_ms = Utc::now().timestamp_millis();
+        let pages_bson = mongodb::bson::to_bson(pages)
+            .map_err(|e| format!("Failed to serialize LLM batch pages: {}", e))?;
+
+        // This is an insert-if-absent operation, not an overwrite. In
+        // particular, retrying this method must never reset a provider ID or
+        // erase page checkpoints written after the original submission.
+        self.batch_jobs
+            .update_one(
+                doc! { "_id": job_key },
+                doc! { "$setOnInsert": {
+                    "status": "submitting",
+                    "pages": pages_bson.clone(),
+                    "submitted_at_ms": submitted_at.timestamp_millis(),
+                    "completed_page_indices": Vec::<i64>::new(),
+                    "schema_version": 1_i32,
+                    "created_at_ms": now_ms,
+                    "updated_at_ms": now_ms,
+                }},
+            )
+            .upsert(true)
+            .await
+            .map_err(|e| format!("Failed to persist LLM batch job: {}", e))?;
+
+        // A deterministic key must always refer to the same payload. Reject
+        // accidental key collisions rather than silently changing the work
+        // represented by an already-submitted provider job.
+        let existing = self.batch_jobs
+            .find_one(doc! { "_id": job_key })
+            .await
+            .map_err(|e| format!("Failed to verify persisted LLM batch {}: {}", job_key, e))?
+            .ok_or_else(|| format!("Persisted LLM batch {} disappeared after upsert", job_key))?;
+        let existing_record: DurableBatchJob = mongodb::bson::from_document(existing)
+            .map_err(|e| format!("Persisted LLM batch {} has an invalid record: {}", job_key, e))?;
+        let existing_pages = mongodb::bson::to_bson(&existing_record.pages)
+            .map_err(|e| format!("Failed to verify persisted LLM batch {}: {}", job_key, e))?;
+        if existing_pages != pages_bson {
+            return Err(format!(
+                "Durable LLM batch key collision: {} already identifies a different page payload",
+                job_key
+            ));
+        }
+        if !matches!(existing_record.status.as_str(), "submitting" | "submitted") {
+            return Err(format!(
+                "Durable LLM batch {} has unexpected state '{}'",
+                job_key, existing_record.status
+            ));
+        }
+        Ok(())
+    }
+
+    /// Return durable submissions whose provider ID was not recorded.
+    /// These are reconciled by provider metadata; they are never blindly retried.
+    pub async fn load_unresolved_batch_job_keys(&self) -> Result<Vec<String>, String> {
+        let mut cursor = self.batch_jobs
+            .find(doc! { "status": "submitting" })
+            .await
+            .map_err(|e| format!("Failed to query unresolved LLM batches: {}", e))?;
+        let mut keys = Vec::new();
+        while let Some(document) = cursor.try_next().await
+            .map_err(|e| format!("Failed to read unresolved LLM batches: {}", e))? {
+            if let Ok(key) = document.get_str("_id") {
+                if !key.is_empty() { keys.push(key.to_string()); }
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Return every durable batch job key, regardless of lifecycle state.
+    /// Used to detect provider-side Clairity jobs whose MongoDB record is missing.
+    pub async fn load_all_batch_job_keys(&self) -> Result<Vec<String>, String> {
+        let mut cursor = self.batch_jobs
+            .find(doc! {})
+            .projection(doc! { "_id": 1 })
+            .await
+            .map_err(|e| format!("Failed to query durable LLM batch jobs: {}", e))?;
+        let mut keys = Vec::new();
+        while let Some(document) = cursor.try_next().await
+            .map_err(|e| format!("Failed to read durable LLM batch jobs: {}", e))? {
+            if let Ok(key) = document.get_str("_id") {
+                if !key.is_empty() { keys.push(key.to_string()); }
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Attach the provider's batch ID only after it has accepted the job.
+    pub async fn mark_batch_job_submitted(&self, job_key: &str, batch_id: &str) -> Result<(), String> {
+        if job_key.trim().is_empty() || batch_id.trim().is_empty() {
+            return Err("Cannot mark an LLM batch submitted without both job key and provider batch ID".to_string());
+        }
+
+        let now_ms = Utc::now().timestamp_millis();
+        let result = self.batch_jobs
+            .update_one(
+                doc! { "_id": job_key, "status": "submitting" },
+                doc! { "$set": {
+                    "status": "submitted",
+                    "batch_id": batch_id,
+                    "updated_at_ms": now_ms,
+                    "schema_version": 1_i32,
+                }},
+            )
+            .await
+            .map_err(|e| format!("Failed to record provider batch ID: {}", e))?;
+
+        if result.matched_count == 0 {
+            // Make the operation safely repeatable after an uncertain MongoDB
+            // acknowledgement, but reject missing records and conflicting IDs.
+            let existing = self.batch_jobs
+                .find_one(doc! { "_id": job_key })
+                .await
+                .map_err(|e| format!("Failed to verify provider batch ID for {}: {}", job_key, e))?;
+            match existing {
+                Some(doc)
+                    if doc.get_str("status").ok() == Some("submitted")
+                        && doc.get_str("batch_id").ok() == Some(batch_id) => Ok(()),
+                Some(doc) => Err(format!(
+                    "Cannot attach provider batch ID to {}: existing state is '{}' with batch ID '{}'",
+                    job_key,
+                    doc.get_str("status").unwrap_or("unknown"),
+                    doc.get_str("batch_id").unwrap_or("missing")
+                )),
+                None => Err(format!(
+                    "Cannot attach provider batch ID to {}: durable job record does not exist",
+                    job_key
+                )),
+            }?;
+        }
+        Ok(())
+    }
+
+    /// Restore only jobs with a known provider ID. A leftover `submitting`
+    /// record is intentionally not resubmitted automatically: the provider may
+    /// have accepted it just before the process died, and blind retry could bill
+    /// twice. Such records remain in Mongo for manual reconciliation.
+    pub async fn load_submitted_batch_jobs(
+        &self,
+    ) -> Result<Vec<(String, String, Vec<PendingPage>, DateTime<Utc>, Vec<usize>)>, String> {
+        let mut cursor = self.batch_jobs
+            .find(doc! { "status": "submitted" })
+            .await
+            .map_err(|e| format!("Failed to query persisted LLM batches: {}", e))?;
+        let mut jobs = Vec::new();
+        while let Some(document) = cursor.try_next().await
+            .map_err(|e| format!("Failed to read persisted LLM batches: {}", e))? {
+            let job_key = document.get_str("_id").unwrap_or_default().to_string();
+            let batch_id = document.get_str("batch_id").unwrap_or_default().to_string();
+            let Some(pages_value) = document.get("pages").cloned() else { continue; };
+            let pages: Vec<PendingPage> = mongodb::bson::from_bson(pages_value)
+                .map_err(|e| format!("Failed to deserialize persisted batch {}: {}", job_key, e))?;
+            let submitted_ms = document.get_i64("submitted_at_ms").unwrap_or_else(|_| Utc::now().timestamp_millis());
+            let submitted_at = DateTime::<Utc>::from_timestamp_millis(submitted_ms).unwrap_or_else(Utc::now);
+            let completed_page_indices = document
+                .get_array("completed_page_indices")
+                .map(|values| values.iter().filter_map(|v| v.as_i64().map(|n| n as usize)).collect())
+                .unwrap_or_else(|_| Vec::new());
+            if !job_key.is_empty() && !batch_id.is_empty() {
+                jobs.push((job_key, batch_id, pages, submitted_at, completed_page_indices));
+            }
+        }
+        Ok(jobs)
+    }
+
+    /// Persist the complete provider response before processing any page.
+    /// Existing payloads are immutable: a retry must consume the same snapshot.
+    pub async fn save_batch_result_payload(
+        &self,
+        job_key: &str,
+        results: &[crate::llm::BatchResult],
+    ) -> Result<(), String> {
+        let payload = mongodb::bson::to_bson(results)
+            .map_err(|e| format!("Failed to serialize results for batch {}: {}", job_key, e))?;
+        let now_ms = Utc::now().timestamp_millis();
+        self.batch_jobs.update_one(
+            doc! { "_id": job_key, "status": "submitted", "result_payload": { "$exists": false } },
+            doc! { "$set": { "result_payload": payload.clone(), "result_fetched_at_ms": now_ms, "updated_at_ms": now_ms } },
+        ).await.map_err(|e| format!("Failed to persist results for batch {}: {}", job_key, e))?;
+
+        let stored = self.batch_jobs.find_one(doc! { "_id": job_key }).await
+            .map_err(|e| format!("Failed to verify persisted results for batch {}: {}", job_key, e))?
+            .ok_or_else(|| format!("Batch {} disappeared after result persistence", job_key))?;
+        let stored_payload = stored.get("result_payload")
+            .ok_or_else(|| format!("Batch {} has no persisted result payload", job_key))?;
+        if *stored_payload != payload {
+            return Err(format!("Batch {} already has a different persisted result payload", job_key));
+        }
+        Ok(())
+    }
+
+    /// Load the immutable result snapshot, if the provider results were fetched before.
+    pub async fn load_batch_result_payload(
+        &self,
+        job_key: &str,
+    ) -> Result<Option<Vec<crate::llm::BatchResult>>, String> {
+        let stored = self.batch_jobs.find_one(doc! { "_id": job_key, "status": "submitted" }).await
+            .map_err(|e| format!("Failed to load results for batch {}: {}", job_key, e))?;
+        let Some(stored) = stored else { return Ok(None); };
+        let Some(payload) = stored.get("result_payload").cloned() else { return Ok(None); };
+        mongodb::bson::from_bson(payload)
+            .map(Some)
+            .map_err(|e| format!("Persisted result payload for batch {} is invalid: {}", job_key, e))
+    }
+
+    /// Durably checkpoint one page after its result is stored (or a terminal
+    /// per-page analysis error is recorded). The set update makes duplicate
+    /// acknowledgements harmless.
+    pub async fn mark_batch_page_completed(&self, job_key: &str, page_index: usize) -> Result<(), String> {
+        let result = self.batch_jobs
+            .update_one(
+                doc! { "_id": job_key, "status": "submitted" },
+                doc! { "$addToSet": { "completed_page_indices": page_index as i64 },
+                       "$set": { "updated_at_ms": Utc::now().timestamp_millis() } },
+            )
+            .await
+            .map_err(|e| format!("Failed to checkpoint batch page {} in {}: {}", page_index, job_key, e))?;
+        if result.matched_count == 0 {
+            return Err(format!(
+                "Cannot checkpoint page {}: submitted LLM batch {} was not found",
+                page_index, job_key
+            ));
+        }
+        Ok(())
+    }
+
+    /// Remove a durable job only after it has been completed or deliberately
+    /// moved back to the crawler's retry path.
+    pub async fn delete_batch_job(&self, job_key: &str) -> Result<(), String> {
+        self.batch_jobs
+            .delete_one(doc! { "_id": job_key })
+            .await
+            .map_err(|e| format!("Failed to delete persisted LLM batch {}: {}", job_key, e))?;
+        Ok(())
     }
 
     /// Load the persisted request counters, if any (defaults to all zero
@@ -1939,6 +2720,33 @@ impl Store {
             .create_index(unique_pattern_index)
             .await
             .map_err(|e| format!("Failed to create pattern index: {}", e))?;
+
+        let llm_job_status_index = IndexModel::builder()
+            .keys(doc! { "status": 1, "created_at_ms": 1 })
+            .build();
+        self.llm_jobs.create_index(llm_job_status_index).await
+            .map_err(|e| format!("Failed to create LLM job status index: {}", e))?;
+
+        // Recovery frequently filters by lifecycle status and looks up a
+        // provider batch ID. These indexes keep that reconciliation bounded
+        // as the durable-job collection grows. MongoDB already provides the
+        // unique _id index for the stable Clairity job key.
+        let batch_status_index = IndexModel::builder()
+            .keys(doc! { "status": 1, "submitted_at_ms": 1 })
+            .build();
+        self.batch_jobs
+            .create_index(batch_status_index)
+            .await
+            .map_err(|e| format!("Failed to create LLM batch status index: {}", e))?;
+
+        let provider_batch_index = IndexModel::builder()
+            .keys(doc! { "batch_id": 1 })
+            .options(IndexOptions::builder().sparse(true).build())
+            .build();
+        self.batch_jobs
+            .create_index(provider_batch_index)
+            .await
+            .map_err(|e| format!("Failed to create LLM provider batch ID index: {}", e))?;
 
         Ok(())
     }
@@ -3046,6 +3854,159 @@ mod tests {
     use crate::models::DocumentAnalysis;
 
     #[test]
+    fn durable_single_llm_job_schema_round_trips_request_and_result() {
+        let job = DurableLlmJob {
+            job_id: "single-test".to_string(),
+            status: "completed".to_string(),
+            provider: "openai".to_string(),
+            execution_owner: None,
+            idempotency_key: Some("clairity-key-123".to_string()),
+            provider_request_id: Some("chatcmpl-test".to_string()),
+            provider_batch_id: Some("batch-test".to_string()),
+            reconciliation_outcome: Some("completed".to_string()),
+            reconciliation_checked_at_ms: Some(20),
+            operator_resolution: None,
+            operator_resolved_at_ms: None,
+            operator_resolved_by: None,
+            model: Some("gpt-test".to_string()),
+            request: mongodb::bson::doc! { "input": "hello" },
+            result: Some(mongodb::bson::doc! { "output": "world" }),
+            error: None,
+            created_at_ms: 10,
+            updated_at_ms: 20,
+            completed_at_ms: Some(20),
+            schema_version: 1,
+        };
+        let document = mongodb::bson::to_document(&job).expect("serialize durable single job");
+        let restored: DurableLlmJob = mongodb::bson::from_document(document)
+            .expect("deserialize durable single job");
+        assert_eq!(restored.job_id, job.job_id);
+        assert_eq!(restored.provider, "openai");
+        assert_eq!(restored.idempotency_key.as_deref(), Some("clairity-key-123"));
+        assert_eq!(restored.provider_request_id.as_deref(), Some("chatcmpl-test"));
+        assert_eq!(restored.provider_batch_id.as_deref(), Some("batch-test"));
+        assert_eq!(restored.reconciliation_outcome.as_deref(), Some("completed"));
+        assert_eq!(restored.reconciliation_checked_at_ms, Some(20));
+        assert_eq!(restored.request, job.request);
+        assert_eq!(restored.result, job.result);
+        assert_eq!(restored.completed_at_ms, Some(20));
+    }
+
+    #[test]
+    fn durable_single_llm_job_schema_round_trips_ambiguous_restart_state() {
+        let document = mongodb::bson::doc! {
+            "_id": "interrupted-single",
+            "status": "ambiguous",
+            "provider": "openai",
+            "request": { "input": "hello" },
+            "error": "provider outcome unknown",
+        };
+        let restored: DurableLlmJob = mongodb::bson::from_document(document)
+            .expect("deserialize ambiguous recovered job");
+        assert_eq!(restored.status, "ambiguous");
+        assert_eq!(restored.error.as_deref(), Some("provider outcome unknown"));
+        assert_eq!(restored.idempotency_key, None);
+        assert_eq!(restored.provider_request_id, None);
+        assert_eq!(restored.reconciliation_outcome, None);
+        assert_eq!(restored.reconciliation_checked_at_ms, None);
+    }
+
+    #[test]
+    fn durable_single_llm_job_schema_reads_legacy_minimal_records() {
+        let document = mongodb::bson::doc! {
+            "_id": "legacy-single",
+            "status": "running",
+            "provider": "openai",
+            "request": { "input": "hello" },
+        };
+        let restored: DurableLlmJob = mongodb::bson::from_document(document)
+            .expect("deserialize legacy single job");
+        assert_eq!(restored.job_id, "legacy-single");
+        assert_eq!(restored.model, None);
+        assert_eq!(restored.result, None);
+        assert_eq!(restored.error, None);
+        assert_eq!(restored.schema_version, 0);
+    }
+
+    #[test]
+    fn durable_batch_job_schema_round_trips_persisted_lifecycle_fields() {
+        let job = DurableBatchJob {
+            job_key: "clairity-batch-test".to_string(),
+            status: "submitted".to_string(),
+            pages: Vec::new(),
+            batch_id: Some("provider-batch-123".to_string()),
+            submitted_at_ms: 1_735_689_600_000,
+            completed_page_indices: vec![0, 2],
+            result_payload: None,
+            result_fetched_at_ms: None,
+            schema_version: 1,
+            created_at_ms: 1_735_689_599_000,
+            updated_at_ms: 1_735_689_601_000,
+        };
+
+        let document = mongodb::bson::to_document(&job).expect("serialize durable batch job");
+        let restored: DurableBatchJob =
+            mongodb::bson::from_document(document).expect("deserialize durable batch job");
+
+        assert_eq!(restored.job_key, job.job_key);
+        assert_eq!(restored.status, job.status);
+        assert_eq!(restored.batch_id, job.batch_id);
+        assert_eq!(restored.submitted_at_ms, job.submitted_at_ms);
+        assert_eq!(restored.completed_page_indices, vec![0, 2]);
+        assert_eq!(restored.schema_version, 1);
+        assert_eq!(restored.created_at_ms, job.created_at_ms);
+        assert_eq!(restored.updated_at_ms, job.updated_at_ms);
+    }
+
+    #[test]
+    fn durable_batch_result_payload_round_trips_success_error_and_usage() {
+        let results = vec![
+            crate::llm::BatchResult {
+                custom_id: "job-p00000".to_string(),
+                response: Ok("{\"title\":\"A\"}".to_string()),
+                usage: Some(crate::llm::TokenUsage { prompt_tokens: 10, completion_tokens: 5, cached_tokens: 2 }),
+            },
+            crate::llm::BatchResult {
+                custom_id: "job-p00001".to_string(),
+                response: Err("provider item failed".to_string()),
+                usage: None,
+            },
+        ];
+        let payload = mongodb::bson::to_bson(&results).expect("serialize provider results");
+        let restored: Vec<crate::llm::BatchResult> = mongodb::bson::from_bson(payload)
+            .expect("deserialize provider results");
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].custom_id, "job-p00000");
+        assert_eq!(restored[0].response.as_ref().unwrap(), "{\"title\":\"A\"}");
+        let usage = restored[0].usage.expect("usage should round-trip");
+        assert_eq!(usage.prompt_tokens, 10);
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(usage.cached_tokens, 2);
+        assert_eq!(restored[1].custom_id, "job-p00001");
+        assert_eq!(restored[1].response.as_ref().unwrap_err(), "provider item failed");
+        assert!(restored[1].usage.is_none());
+    }
+
+    #[test]
+    fn durable_batch_job_schema_reads_older_records_without_new_metadata() {
+        let document = mongodb::bson::doc! {
+            "_id": "legacy-job",
+            "status": "submitting",
+            "pages": [],
+            "submitted_at_ms": 1_735_689_600_000_i64,
+        };
+
+        let restored: DurableBatchJob =
+            mongodb::bson::from_document(document).expect("deserialize legacy durable batch job");
+
+        assert_eq!(restored.job_key, "legacy-job");
+        assert_eq!(restored.status, "submitting");
+        assert_eq!(restored.batch_id, None);
+        assert!(restored.completed_page_indices.is_empty());
+        assert_eq!(restored.schema_version, 0);
+    }
+
+    #[test]
     fn topic_part_matches_focus_passes_everything_when_focus_list_is_empty() {
         assert!(topic_part_matches_focus("finance", &[]));
     }
@@ -3475,4 +4436,57 @@ mod tests {
             vec!["https://a.com/1".to_string(), "https://a.com/2".to_string()]
         );
     }
+
+    /// Opt-in MongoDB-backed regression test for the provider-acceptance crash
+    /// window. Set CLAIRITY_TEST_MONGODB_URI to a disposable test instance.
+    /// The test leaves a durable "submitting" record (provider accepted, local
+    /// batch ID write lost), reconciles it after restart, and verifies that the
+    /// provider ID is persisted and restored as submitted work.
+    #[tokio::test]
+    async fn recovered_provider_batch_id_is_persisted_and_restored() {
+        let Ok(uri) = std::env::var("CLAIRITY_TEST_MONGODB_URI") else {
+            eprintln!("skipping MongoDB recovery test: CLAIRITY_TEST_MONGODB_URI is not set");
+            return;
+        };
+        let database = std::env::var("CLAIRITY_TEST_MONGODB_DATABASE")
+            .unwrap_or_else(|_| "clairity_recovery_tests".to_string());
+        let store = Store::connect(&DbConfig { uri, database }).await
+            .expect("connect test MongoDB");
+
+        let job_key = format!("recovery-test-{}", Utc::now().timestamp_nanos_opt().unwrap_or_default());
+        let page = PendingPage {
+            url: "https://example.test/article".to_string(),
+            canonical_url: "https://example.test/article".to_string(),
+            internal_links: Vec::new(),
+            external_links: Vec::new(),
+            word_count: 12,
+            prompt: "test prompt".to_string(),
+            cache_boundary: None,
+            queued_at: Utc::now(),
+        };
+
+        store.save_batch_job(&job_key, &[page], Utc::now(), "submitting").await
+            .expect("persist pre-submission durable record");
+        assert_eq!(store.load_unresolved_batch_job_keys().await.unwrap(), vec![job_key.clone()]);
+
+        // This is the restart reconciliation write: provider-side inventory
+        // found the exact durable job key and supplied its accepted batch ID.
+        store.mark_batch_job_submitted(&job_key, "provider-batch-recovered").await
+            .expect("persist recovered provider batch ID");
+        // An acknowledgement retry must remain idempotent.
+        store.mark_batch_job_submitted(&job_key, "provider-batch-recovered").await
+            .expect("repeat recovered provider batch ID write");
+
+        assert!(store.load_unresolved_batch_job_keys().await.unwrap().is_empty());
+        let restored = store.load_submitted_batch_jobs().await.unwrap();
+        let recovered = restored.iter().find(|(key, ..)| key == &job_key)
+            .expect("recovered batch is restored after restart");
+        assert_eq!(recovered.1, "provider-batch-recovered");
+
+        let conflicting = store.mark_batch_job_submitted(&job_key, "different-provider-batch").await;
+        assert!(conflicting.is_err(), "must not overwrite a previously recovered provider ID");
+        store.batch_jobs.delete_one(doc! { "_id": &job_key }).await
+            .expect("clean up recovery test record");
+    }
+
 }
