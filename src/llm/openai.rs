@@ -722,7 +722,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let responses = [
-                ("/v1/batches", serde_json::json!({
+                ("/v1/batches?limit=100", serde_json::json!({
                     "data": [{"id":"batch-1","status":"in_progress","metadata":{"clairity_job_key":"job-1"},"request_counts":{"total":1}}],
                     "has_more": false
                 }).to_string()),
