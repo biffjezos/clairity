@@ -222,7 +222,8 @@ impl AnthropicBackend {
     }
 
     fn with_base_url(api_key: String, model: String, timeout_secs: u64, base_url: String) -> Self {
-        let batch_base_url = format!("{}/batches", base_url.trim_end_matches("/messages"));
+        let api_root = base_url.trim_end_matches("/v1/messages");
+        let batch_base_url = format!("{}/v1/messages/batches", api_root);
         Self {
             client: Client::new(),
             api_key,
