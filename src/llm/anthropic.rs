@@ -213,13 +213,23 @@ pub struct AnthropicBackend {
 impl AnthropicBackend {
     /// Create a new Anthropic backend.
     pub fn new(api_key: String, model: String, timeout_secs: u64) -> Self {
+        Self::with_base_url(
+            api_key,
+            model,
+            timeout_secs,
+            "https://api.anthropic.com/v1/messages".to_string(),
+        )
+    }
+
+    fn with_base_url(api_key: String, model: String, timeout_secs: u64, base_url: String) -> Self {
+        let batch_base_url = format!("{}/batches", base_url.trim_end_matches("/messages"));
         Self {
             client: Client::new(),
             api_key,
             model,
             timeout: Duration::from_secs(timeout_secs),
-            base_url: "https://api.anthropic.com/v1/messages".to_string(),
-            batch_base_url: "https://api.anthropic.com/v1/messages/batches".to_string(),
+            base_url,
+            batch_base_url,
         }
     }
 
@@ -539,6 +549,70 @@ impl LlmBackend for AnthropicBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn anthropic_batch_http_contract_creates_lists_polls_and_fetches_results() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut create, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 8192];
+            let n = create.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..n]);
+            assert!(request.starts_with("POST /v1/messages/batches HTTP/1.1"));
+            assert!(request.to_ascii_lowercase().contains("x-api-key: test"));
+            assert!(request.contains("\\"custom_id\\":\\"job-anthropic\\""));
+            let body = r#"{"id":"msgbatch-1"}"#;
+            let response = format!("HTTP/1.1 200 OK\\r\\ncontent-type: application/json\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}", body.len(), body);
+            create.write_all(response.as_bytes()).await.unwrap();
+
+            let (mut list, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = list.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /v1/messages/batches?limit=1000 HTTP/1.1"));
+            let body = r#"{"data":[{"id":"msgbatch-1","processing_status":"in_progress","request_counts":{"processing":1,"succeeded":0,"errored":0,"canceled":0,"expired":0}}],"has_more":false}"#;
+            let response = format!("HTTP/1.1 200 OK\\r\\ncontent-type: application/json\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}", body.len(), body);
+            list.write_all(response.as_bytes()).await.unwrap();
+
+            let (mut poll, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = poll.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /v1/messages/batches/msgbatch-1 HTTP/1.1"));
+            let body = r#"{"processing_status":"ended","results_url":"http://PLACEHOLDER/v1/results"}"#;
+            let body = body.replace("PLACEHOLDER", &address.to_string());
+            let response = format!("HTTP/1.1 200 OK\\r\\ncontent-type: application/json\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}", body.len(), body);
+            poll.write_all(response.as_bytes()).await.unwrap();
+
+            let (mut results, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = results.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /v1/results HTTP/1.1"));
+            let body = r#"{"custom_id":"job-anthropic","result":{"type":"succeeded","message":{"type":"message","content":[{"type":"text","text":"anthropic answer"}],"usage":{"input_tokens":11,"output_tokens":4}}}}"#;
+            let response = format!("HTTP/1.1 200 OK\\r\\ncontent-type: application/jsonl\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}", body.len(), body);
+            results.write_all(response.as_bytes()).await.unwrap();
+        });
+        let backend = AnthropicBackend::with_base_url(
+            "test".into(), "claude-test".into(), 5,
+            format!("http://{}/v1/messages", address),
+        );
+        let batch_id = backend.submit_batch(&[BatchRequest {
+            custom_id: "job-anthropic".into(),
+            prompt: "analyze this".into(),
+            cache_boundary: None,
+        }]).await.unwrap();
+        assert_eq!(batch_id, "msgbatch-1");
+        let batches = backend.list_batches().await.unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].id, "msgbatch-1");
+        assert!(matches!(backend.poll_batch("msgbatch-1").await.unwrap(), BatchStatus::Completed));
+        let results = backend.fetch_batch_results("msgbatch-1").await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].custom_id, "job-anthropic");
+        assert_eq!(results[0].response.as_deref().unwrap(), "anthropic answer");
+        assert_eq!(results[0].usage.as_ref().unwrap().prompt_tokens, 11);
+        server.await.unwrap();
+    }
 
     #[test]
     fn anthropic_does_not_advertise_sync_lookup_or_idempotency() {
