@@ -142,9 +142,9 @@ fn provider_batches_without_durable_job<'a>(
 /// LLM_INDEX_* config cause batch recovery, polling, or submission to inspect
 /// a different provider's inventory.
 fn batch_backend_config<'a>(
-    primary: Option<&'a crate::config::LlmConfig>,
-    index: Option<&'a crate::config::LlmConfig>,
-) -> Option<&'a crate::config::LlmConfig> {
+    primary: Option<&'a crate::llm::LlmConfig>,
+    index: Option<&'a crate::llm::LlmConfig>,
+) -> Option<&'a crate::llm::LlmConfig> {
     if primary.is_some_and(|config| config.backend_type == crate::llm::BackendType::Custom) {
         primary
     } else {
@@ -156,8 +156,8 @@ fn batch_backend_config<'a>(
 mod batch_backend_config_tests {
     use super::*;
 
-    fn config(backend_type: crate::llm::BackendType) -> crate::config::LlmConfig {
-        crate::config::LlmConfig {
+    fn config(backend_type: crate::llm::BackendType) -> crate::llm::LlmConfig {
+        crate::llm::LlmConfig {
             backend_type,
             api_key: "test".to_string(),
             model: "test-model".to_string(),
