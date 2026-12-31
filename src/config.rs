@@ -544,8 +544,12 @@ impl AppConfig {
         let llm = if service_mode == ServiceMode::Ui {
             None
         } else {
+            // Never silently fall back to OpenAI: on deployments using a
+            // custom provider, a missing/mis-scoped Railway variable must
+            // fail startup rather than send provider inventory requests to
+            // api.openai.com.
             let backend_type = env::var("LLM_BACKEND")
-                .unwrap_or_else(|_| "openai".to_string())
+                .map_err(|_| "LLM_BACKEND environment variable not set".to_string())?
                 .parse::<BackendType>()
                 .map_err(|_| "Invalid LLM_BACKEND value".to_string())?;
 
