@@ -585,6 +585,14 @@ mod tests {
             let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
             poll.write_all(response.as_bytes()).await.unwrap();
 
+            let (mut status_again, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = status_again.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /v1/messages/batches/msgbatch-1 HTTP/1.1"));
+            let body = format!(r#"{{"processing_status":"ended","results_url":"http://{}/v1/results"}}"#, address);
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+            status_again.write_all(response.as_bytes()).await.unwrap();
+
             let (mut results, _) = listener.accept().await.unwrap();
             let mut request = vec![0; 4096];
             let n = results.read(&mut request).await.unwrap();
