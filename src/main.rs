@@ -239,6 +239,9 @@ async fn run_api_or_all_mode(config: AppConfig, include_ui: bool) {
     let state = build_state(config, db, semantic, None);
 
     restore_persisted_state(&state).await;
+    // Recover durable batch submissions for API and crawler jobs before any
+    // worker starts. This must not depend on CRAWLER_ENABLED.
+    crawler::bot::recover_durable_batch_jobs(&state).await;
     recover_single_llm_jobs(&state).await;
 
     let app = if include_ui {
