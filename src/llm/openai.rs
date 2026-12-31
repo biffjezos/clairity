@@ -762,6 +762,40 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn mistral_batch_http_contract_uses_mistral_paths_and_metadata() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut list, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = list.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..n]);
+            assert!(request.starts_with("GET /v1/batch/jobs?page=0&page_size=100&order_by=-created HTTP/1.1"));
+            let body = r#"{"data":[{"id":"mistral-batch","status":"RUNNING","metadata":{"clairity_job_key":"job-mistral"},"total_requests":1}]}"#;
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+            list.write_all(response.as_bytes()).await.unwrap();
+
+            let (mut poll, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let n = poll.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /v1/batch/jobs/mistral-batch HTTP/1.1"));
+            let body = r#"{"status":"RUNNING"}"#;
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+            poll.write_all(response.as_bytes()).await.unwrap();
+        });
+        let backend = OpenAiBackend::with_base_url(
+            BackendType::Mistral, "test".into(), "model".into(), 5,
+            format!("http://{}/v1/chat/completions", address),
+        );
+        let batches = backend.list_batches().await.unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].metadata.as_ref().unwrap()["clairity_job_key"], "job-mistral");
+        assert!(matches!(backend.poll_batch("mistral-batch").await.unwrap(), BatchStatus::Pending));
+        server.await.unwrap();
+    }
+
     #[test]
     fn mistral_batch_page_progress_rejects_repeated_full_pages() {
         let mut seen = std::collections::HashSet::new();
