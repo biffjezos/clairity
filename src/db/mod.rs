@@ -451,6 +451,9 @@ pub struct Settings {
     /// case-insensitively. A page whose language couldn't be determined is
     /// never filtered out by this - only a confidently-known mismatch is.
     pub allowed_languages: Vec<String>,
+    /// Require a declared, allowed root HTML language before crawler LLM analysis.
+    /// Skipped pages remain link_only after their links have been extracted.
+    pub require_html_lang_match: bool,
     /// Word-count ceiling on a cleaned document before it's sent to the
     /// LLM. 0 means unlimited. Applies to both `/analyze` and the crawler.
     pub max_content_words: usize,
@@ -1175,6 +1178,7 @@ impl Default for Settings {
             respect_robots_txt: true,
             link_density_threshold: 0.0,
             allowed_languages: Vec::new(),
+            require_html_lang_match: false,
             max_content_words: 8000,
             min_content_words: 0,
             oversized_document_action: "skip".to_string(),
@@ -2311,6 +2315,7 @@ impl Store {
                 .unwrap_or(defaults.link_density_threshold)
                 .max(0.0),
             allowed_languages,
+            require_html_lang_match: doc.get_bool("require_html_lang_match").unwrap_or(defaults.require_html_lang_match),
             max_content_words: doc
                 .get_i64("max_content_words")
                 .unwrap_or(defaults.max_content_words as i64)
@@ -2562,6 +2567,7 @@ impl Store {
                     "respect_robots_txt": settings.respect_robots_txt,
                     "link_density_threshold": settings.link_density_threshold,
                     "allowed_languages": settings.allowed_languages.join(", "),
+                    "require_html_lang_match": settings.require_html_lang_match,
                     "max_content_words": settings.max_content_words as i64,
                     "min_content_words": settings.min_content_words as i64,
                     "oversized_document_action": &settings.oversized_document_action,

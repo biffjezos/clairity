@@ -7,12 +7,33 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use scraper::{Html, Selector};
+
 use crate::api::SharedState;
 use crate::config::CrawlScope;
 use crate::db::{Store, StoredPage};
 use crate::models::{AnalysisConfig, Document, DocumentAnalysis};
 use crate::pipeline;
 use crate::prompt::PromptBuilder;
+
+/// Read the declared language from the document's root <html lang="...">
+/// attribute. This deliberately does not guess from prose: the opt-in
+/// pre-analysis gate is based only on publisher-supplied HTML metadata.
+fn declared_html_language(html: &str) -> Option<String> {
+    let document = Html::parse_document(html);
+    let selector = Selector::parse("html").ok()?;
+    document.select(&selector).next()?.value().attr("lang")
+        .map(str::trim).filter(|lang| !lang.is_empty()).map(str::to_ascii_lowercase)
+}
+
+/// A base allow-list code (en) accepts regional variants (en-US); a
+/// region-specific entry requires an exact tag.
+fn html_language_matches(declared: &str, allowed: &str) -> bool {
+    let declared = declared.trim().to_ascii_lowercase();
+    let allowed = allowed.trim().to_ascii_lowercase();
+    declared == allowed || (!allowed.contains('-') &&
+        declared.strip_prefix(&allowed).is_some_and(|suffix| suffix.starts_with('-')))
+}
 
 /// Max link-liveness checks (see `pipeline::verify_and_prune_if_dead`)
 /// processed per crawler tick. Small and fixed - unlike crawling, a verify
@@ -774,6 +795,9 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
         )),
     );
 
+    // Preserve publisher-declared language before HTML extraction consumes the response.
+    let html_language = declared_html_language(&fetched_html.html);
+
     let mut fetched = match pipeline::process_html_blocking(fetched_html, settings.non_html_extensions.clone()).await {
         Ok(f) => f,
         Err(e) => {
@@ -832,6 +856,21 @@ async fn crawl_one(state: &SharedState, db: &Store, url: String, from_priority: 
     // synchronously analyzed) shares this one call instead of each having
     // its own.
     distribute_links(state, db, &url, &fetched.links.internal, &fetched.links.external, from_priority, &settings).await;
+
+    // Apply the opt-in metadata gate after link extraction, but before any LLM call.
+    if settings.require_html_lang_match && !html_language.as_deref().is_some_and(|declared| {
+        settings.allowed_languages.iter().any(|allowed| html_language_matches(declared, allowed))
+    }) {
+        let detail = match html_language.as_deref() {
+            Some(language) => format!("HTML lang={} does not match allowed languages: {}", language, settings.allowed_languages.join(", ")),
+            None => format!("missing <html lang> tag; allowed languages: {}", settings.allowed_languages.join(", ")),
+        };
+        tracing::info!("Skipping {} ({}) - storing as link_only without LLM analysis", url, detail);
+        state.stats.pages_skipped.fetch_add(1, Ordering::Relaxed);
+        state.events.push(url.as_str(), "skipped: HTML language not allowed", Some(detail));
+        store_pre_analysis_link_only(state, db, &url, &canonical_url, &fetched.links, &settings).await;
+        return Ok(());
+    }
 
     let document = Document {
         text: fetched.content,
@@ -1974,5 +2013,31 @@ mod batch_reconciliation_tests {
         let matches: Vec<String> = provider_batches_matching_job(&batches, "durable-job-42")
             .iter().map(|batch| batch.id.clone()).collect();
         assert_eq!(unique_provider_batch_id(&matches), Ok("accepted-for-this-job"));
+    }
+}
+
+#[cfg(test)]
+mod html_language_gate_tests {
+    use super::*;
+    #[test]
+    fn reads_root_html_lang_case_insensitively() {
+        assert_eq!(declared_html_language(r#"<!doctype html><HTML LANG="en-US"><head></head></HTML>"#), Some("en-us".to_string()));
+    }
+    #[test]
+    fn missing_or_blank_html_lang_is_not_a_match() {
+        assert_eq!(declared_html_language("<html><head></head></html>"), None);
+        assert_eq!(declared_html_language(r#"<html lang="  "></html>"#), None);
+    }
+    #[test]
+    fn base_language_allows_regional_variant() {
+        assert!(html_language_matches("en-US", "en"));
+        assert!(html_language_matches("DE", "de"));
+        assert!(!html_language_matches("en-US", "de"));
+    }
+    #[test]
+    fn regional_allow_list_requires_exact_tag() {
+        assert!(html_language_matches("en-US", "en-us"));
+        assert!(!html_language_matches("en", "en-US"));
+        assert!(!html_language_matches("en-GB", "en-US"));
     }
 }

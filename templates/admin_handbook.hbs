@@ -237,6 +237,19 @@
           couldn't be determined is never filtered out by this setting.
         </p>
 
+        <h6 id="crawler-html-language-gate" class="mt-3">Require an HTML language tag before LLM analysis</h6>
+        <p class="hero-tagline small mb-0">
+          <strong>Default: off.</strong> When enabled, the crawler checks the fetched document's
+          root <code>&lt;html lang="..."&gt;</code> attribute against the comma-separated
+          <strong>Allowed languages</strong> list before sending page content to the LLM. A base
+          code such as <code>en</code> accepts regional tags such as <code>en-US</code>; a
+          region-specific entry requires an exact tag. Missing or non-matching tags are stored as
+          <code>link_only</code> without analysis, while extracted links are still queued. This
+          checks declared metadata, not language detection, and applies to background crawling,
+          not direct <code>/api/analyze</code> requests. The existing post-analysis language filter
+          remains a separate content-based check.
+        </p>
+
         <h6 id="crawler-random-order" class="mt-3">Random order</h6>
         <p class="hero-tagline small mb-0">
           <strong>Default: off</strong> (strict FIFO). On, both <em>which domains</em> and <em>which
