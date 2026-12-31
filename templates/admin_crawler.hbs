@@ -79,6 +79,14 @@
               <input type="text" id="allowed-languages" name="allowed_languages"
                      class="form-control form-control-sm" placeholder="e.g. en, de"
                      value="{{allowed_languages}}">
+              <div class="form-check mt-2">
+                <input type="checkbox" class="form-check-input" id="require-html-lang-match"
+                       name="require_html_lang_match" value="true" {{#if require_html_lang_match}}checked{{/if}}>
+                <label class="form-check-label hero-tagline small" for="require-html-lang-match">
+                  Only analyze / index pages whose &lt;html lang&gt; tag matches an allowed language
+                </label>
+                <div class="form-text">Missing or non-matching tags are skipped before the LLM call. Enter allowed language codes above.</div>
+              </div>
             </div>
             <div class="col-md-6">
               <label for="crawl-interval-secs" class="form-label hero-tagline small mb-1">
