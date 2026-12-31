@@ -136,16 +136,15 @@ impl OpenAiBackend {
     }
 
     fn files_url(&self) -> String {
-        match self.backend_type {
-            BackendType::Mistral => "https://api.mistral.ai/v1/files".to_string(),
-            _ => "https://api.openai.com/v1/files".to_string(),
-        }
+        let root = self.base_url.trim_end_matches("/chat/completions");
+        format!("{}/files", root)
     }
 
     fn batch_jobs_url(&self) -> String {
+        let root = self.base_url.trim_end_matches("/chat/completions");
         match self.backend_type {
-            BackendType::Mistral => "https://api.mistral.ai/v1/batch/jobs".to_string(),
-            _ => "https://api.openai.com/v1/batches".to_string(),
+            BackendType::Mistral => format!("{}/batch/jobs", root),
+            _ => format!("{}/batches", root),
         }
     }
 
@@ -715,6 +714,50 @@ impl LlmBackend for OpenAiBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn openai_batch_http_contract_lists_polls_and_maps_results() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                ("/v1/batches", serde_json::json!({
+                    "data": [{"id":"batch-1","status":"in_progress","metadata":{"clairity_job_key":"job-1"},"request_counts":{"total":1}}],
+                    "has_more": false
+                }).to_string()),
+                ("/v1/batches/batch-1", serde_json::json!({
+                    "status":"completed","output_file_id":"file-1"
+                }).to_string()),
+                ("/v1/files/file-1/content", serde_json::json!({
+                    "custom_id":"job-1","response":{"body":{"choices":[{"message":{"content":"indexed text"}}],"usage":{"prompt_tokens":8,"completion_tokens":3}}}
+                }).to_string()),
+            ];
+            for (path, body) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 4096];
+                let n = socket.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..n]);
+                assert!(request.starts_with(&format!("GET {} ", path)), "unexpected request: {}", request);
+                let response = format!("HTTP/1.1 200 OK\\r\\ncontent-type: application/json\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{}", body.len(), body);
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let backend = OpenAiBackend::with_base_url(
+            BackendType::OpenAI, "test".into(), "model".into(), 5,
+            format!("http://{}/v1/chat/completions", address),
+        );
+        let batches = backend.list_batches().await.unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].metadata.as_ref().unwrap()["clairity_job_key"], "job-1");
+        assert!(matches!(backend.poll_batch("batch-1").await.unwrap(), BatchStatus::Completed));
+        let results = backend.fetch_batch_results("batch-1").await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].custom_id, "job-1");
+        assert_eq!(results[0].response.as_deref().unwrap(), "indexed text");
+        assert_eq!(results[0].usage.as_ref().unwrap().prompt_tokens, 8);
+        server.await.unwrap();
+    }
 
     #[test]
     fn mistral_batch_page_progress_rejects_repeated_full_pages() {
