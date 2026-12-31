@@ -3,7 +3,7 @@
 This document maps every commit on `durable-llm-batch-jobs` that is ahead of `dev` to the ordered implementation plan. It includes subsequent Step 1 persistence work and compiler-fix commits.
 
 **Branch:** `durable-llm-batch-jobs`  
-**Latest classified commit:** `12bfa489b4b1713a96ff05f0a1a20dc5ecd17c3e`
+**Latest classified commit:** `474390d0bc13ea268a402c2816648db540118668`
 
 ## How to read this classification
 
@@ -117,8 +117,9 @@ Remaining Step 3 work, in implementation order:
 - Implemented (verification pending) — Route new durable Anthropic and Mistral single jobs through one-request provider batches, use the durable job ID as the request custom ID, attach Mistral batch metadata, persist the provider batch ID, and recover by that ID or provider-side batch inventory. Anthropic recovery only considers ended batches and requires an exact custom-ID result match; Mistral can correlate in-progress batches by metadata.
 - Implemented (verification pending) — Run durable batch reconciliation and restoration from `main.rs` before the server and workers start, independently of `CRAWLER_ENABLED`; crawler execution now only handles crawl queue work.
 - Implemented (verification pending) — Add mock HTTP contract tests for OpenAI batch listing/status/output retrieval, Mistral batch listing/status and metadata, and Anthropic batch creation/listing/status/results retrieval with custom-ID mapping.
-- TODO — Add an end-to-end crash-window test for provider acceptance followed by process death before the provider batch ID is persisted, then verify restart discovers the exact matching provider batch.
-- TODO — Verify persistence of the recovered batch ID and preservation of unknown outcomes when provider correlation is missing or ambiguous.
+- Implemented (verification pending) — Exercise restart discovery after simulated provider acceptance using exact durable job metadata; assert that only the exact accepted batch is selected and that missing or multiple matches remain unresolved.
+- Implemented (verification pending) — Add an opt-in MongoDB recovery test (`CLAIRITY_TEST_MONGODB_URI`, optional `CLAIRITY_TEST_MONGODB_DATABASE`) that starts from a durable `submitting` record, persists the recovered provider batch ID, verifies idempotent acknowledgement retry, restores the submitted job, and rejects a conflicting batch ID.
+- TODO — Add one fully integrated crash-window test that drives a mock provider's accept/list endpoints through the actual startup reconciliation function and MongoDB together. Current coverage tests exact provider inventory selection and MongoDB persistence in separate tests; it does not yet execute the complete path in one test.
 
 ## Step 4 — Provider reconciliation
 
