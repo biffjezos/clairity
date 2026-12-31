@@ -124,6 +124,7 @@ Remaining Step 3 work, in implementation order:
 ## Step 4 — Provider reconciliation
 
 
+- TODO — Discover and import orphaned OpenAI batches that have no matching in-memory or MongoDB Clairity job record. Independently inventory the configured OpenAI account (including when there are no unresolved local jobs), identify Clairity-owned requests only through explicit, durable request markers such as the Clairity batch `custom_id` convention or request metadata, retrieve completed output/error files, reconstruct the original page/request association, and create durable local records/checkpoints before processing results. Do not claim or import unrelated batches; never infer ownership from timestamps, model, endpoint, or request counts. If a batch's requests lack sufficient identifiers to map results safely to original Clairity pages, report/quarantine it for operator review rather than guessing. Cover completed and in-progress batches where the provider exposes enough reliable correlation data, and document provider-specific limitations.
 - `739ae0881ffa7ed800f3dff74bba9d5c7a61c02c` — Add provider batch listing APIs for recovery
 - `f50c0e17374f7cbee1e5020c261f6a6c36ee03be` — Add provider batch listing APIs for recovery
 - `c02a34f8c7d7a965bbaf5f13d9f2df6b36602e06` — Add provider batch listing APIs for recovery
